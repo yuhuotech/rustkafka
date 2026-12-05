@@ -1,0 +1,263 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for dry-run build artifacts (e.g. v0.1.0-test)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  verify:
+    name: Verify (clippy + tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            musl_alpine: false
+            smoke_test: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            musl_alpine: false
+            smoke_test: true
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            musl_alpine: true
+            smoke_test: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            musl_alpine: true
+            smoke_test: true
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            musl_alpine: false
+            smoke_test: true
+          - os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            musl_alpine: false
+            smoke_test: false
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            musl_alpine: false
+            smoke_test: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version label
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "version=${{ inputs.version || 'dev' }}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Setup Rust toolchain
+        if: ${{ !matrix.musl_alpine }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        if: ${{ !matrix.musl_alpine }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux glibc build tools
+        if: ${{ runner.os == 'Linux' && !matrix.musl_alpine }}
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
+
+      - name: Install Windows NASM for aws-lc-sys
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build static Linux musl binary (Alpine container)
+        if: ${{ matrix.musl_alpine }}
+        shell: bash
+        run: |
+          mkdir -p dist-bin
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/tmp/rk-target \
+            -e CARGO_PROFILE_RELEASE_LTO=thin \
+            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+            -e CARGO_PROFILE_RELEASE_STRIP=symbols \
+            -e RUSTFLAGS="-C target-feature=+crt-static" \
+            rust:alpine sh -euxc "
+              apk add --no-cache musl-dev gcc g++ make cmake perl linux-headers
+              cargo build --release --locked --bin rustkafka --target ${{ matrix.target }}
+              cp /tmp/rk-target/${{ matrix.target }}/release/rustkafka /work/dist-bin/rustkafka
+              chmod 755 /work/dist-bin/rustkafka
+            "
+          file dist-bin/rustkafka
+
+      - name: Build release binary (Unix)
+        if: ${{ runner.os != 'Windows' && !matrix.musl_alpine }}
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked --bin rustkafka --target ${{ matrix.target }}
+          mkdir -p dist-bin
+          cp "target/${{ matrix.target }}/release/rustkafka" dist-bin/rustkafka
+          chmod 755 dist-bin/rustkafka
+          file dist-bin/rustkafka
+
+      - name: Build release binary (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin rustkafka --target ${{ matrix.target }}
+          New-Item -ItemType Directory -Force -Path dist-bin | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\rustkafka.exe" "dist-bin\rustkafka.exe"
+
+      - name: Verify binary (Unix)
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          if [[ "${{ matrix.smoke_test }}" == "true" ]]; then
+            ./dist-bin/rustkafka --version
+            ./dist-bin/rustkafka doctor
+          else
+            # Cross-compiled macOS x86_64 binary on ARM64 runner: verify Mach-O architecture
+            file dist-bin/rustkafka | grep -q "x86_64"
+          fi
+
+      - name: Verify binary (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          .\dist-bin\rustkafka.exe --version
+          .\dist-bin\rustkafka.exe doctor
+
+      - name: Package release archive (Unix)
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          PKG_NAME="rustkafka-${VERSION}-${{ matrix.target }}"
+          mkdir -p "release-assets" "staging/${PKG_NAME}"
+          cp dist-bin/rustkafka "staging/${PKG_NAME}/rustkafka"
+          cp README.md LICENSE "staging/${PKG_NAME}/"
+          tar -C staging -czf "release-assets/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          (
+            cd release-assets
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+            else
+              shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+            fi
+          )
+          ls -lh release-assets/
+
+      - name: Package release archive (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $pkgName = "rustkafka-$version-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "release-assets", "staging\$pkgName" | Out-Null
+          Copy-Item "dist-bin\rustkafka.exe" "staging\$pkgName\rustkafka.exe"
+          Copy-Item "README.md", "LICENSE" "staging\$pkgName\"
+          Compress-Archive -Path "staging\$pkgName" -DestinationPath "release-assets\$pkgName.zip" -Force
+          $hash = (Get-FileHash -Path "release-assets\$pkgName.zip" -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText(
+            (Join-Path (Get-Location) "release-assets\$pkgName.zip.sha256"),
+            "$hash  $pkgName.zip`n"
+          )
+          Get-ChildItem release-assets
+
+      - name: Upload release asset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd artifacts
+          cat *.sha256 | tr -d '\r' | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Detect prerelease tag
+        id: tag_info
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "RustKafka ${{ github.ref_name }}"
+          draft: false
+          prerelease: ${{ steps.tag_info.outputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            artifacts/*
