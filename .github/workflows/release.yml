@@ -46,36 +46,43 @@ jobs:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            artifact_suffix: linux-amd64
             archive: tar.gz
             musl_alpine: false
             smoke_test: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            artifact_suffix: linux-arm64
             archive: tar.gz
             musl_alpine: false
             smoke_test: true
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
+            artifact_suffix: linux-amd64-musl
             archive: tar.gz
             musl_alpine: true
             smoke_test: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            artifact_suffix: linux-arm64-musl
             archive: tar.gz
             musl_alpine: true
             smoke_test: true
           - os: macos-latest
             target: aarch64-apple-darwin
+            artifact_suffix: macos-arm64
             archive: tar.gz
             musl_alpine: false
             smoke_test: true
           - os: macos-latest
             target: x86_64-apple-darwin
+            artifact_suffix: macos-amd64
             archive: tar.gz
             musl_alpine: false
             smoke_test: false
           - os: windows-2022
             target: x86_64-pc-windows-msvc
+            artifact_suffix: windows-amd64
             archive: zip
             musl_alpine: false
             smoke_test: true
@@ -181,7 +188,7 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ steps.meta.outputs.version }}"
-          PKG_NAME="rustkafka-${VERSION}-${{ matrix.target }}"
+          PKG_NAME="rustkafka-${VERSION}-${{ matrix.artifact_suffix }}"
           mkdir -p "release-assets" "staging/${PKG_NAME}"
           cp dist-bin/rustkafka "staging/${PKG_NAME}/rustkafka"
           cp README.md LICENSE "staging/${PKG_NAME}/"
@@ -201,7 +208,7 @@ jobs:
         shell: pwsh
         run: |
           $version = "${{ steps.meta.outputs.version }}"
-          $pkgName = "rustkafka-$version-${{ matrix.target }}"
+          $pkgName = "rustkafka-$version-${{ matrix.artifact_suffix }}"
           New-Item -ItemType Directory -Force -Path "release-assets", "staging\$pkgName" | Out-Null
           Copy-Item "dist-bin\rustkafka.exe" "staging\$pkgName\rustkafka.exe"
           Copy-Item "README.md", "LICENSE" "staging\$pkgName\"
@@ -216,7 +223,7 @@ jobs:
       - name: Upload release asset artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.artifact_suffix }}
           path: release-assets/*
           if-no-files-found: error
 
