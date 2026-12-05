@@ -1563,6 +1563,42 @@ mod tests {
             }),
         )
         .await;
+        // Before EndTxn completes, READ_COMMITTED consumers must see LSO held at 0 and zero records
+        let ResponseBody::Fetch(pre_end_fetch) = rpc(
+            &mut s,
+            12,
+            201,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 10,
+                min_bytes: 1,
+                max_bytes: 1024 * 1024,
+                isolation_level: 1, // READ_COMMITTED
+                topics: vec![FetchTopic {
+                    topic: "ext-topic".into(),
+                    partitions: vec![FetchPartition {
+                        partition: 1,
+                        fetch_offset: 0,
+                        partition_max_bytes: 1024 * 1024,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        let pre_part = &pre_end_fetch.responses[0].partitions[0];
+        assert_eq!(pre_part.high_watermark, 1);
+        assert_eq!(pre_part.last_stable_offset, 0);
+        assert!(
+            pre_part.records.as_deref().unwrap_or_default().is_empty(),
+            "uncommitted transactional records must not be visible to READ_COMMITTED consumers"
+        );
+
         let _ = rpc(
             &mut s,
             3,

@@ -332,6 +332,18 @@ pub async fn handle_produce(
                     single_isr,
                 );
                 if let Ok(ref ar) = res {
+                    // Advance HW before computing LSO so set_high_watermark() does not
+                    // clobber the open-transaction LSO hold-back back up to HW.
+                    if single_isr {
+                        log.set_high_watermark(ar.next_offset);
+                    } else {
+                        let mut lst = inner.leader_states.entry(tp.clone()).or_insert_with(|| {
+                            LeaderReplicaState::from_metadata(pmeta, ar.base_offset, now_ms)
+                        });
+                        let new_hw = lst.update_leader_leo(ar.next_offset);
+                        log.set_high_watermark(new_hw);
+                    }
+
                     if any_idempotent {
                         let mut psm = inner.producer_states.entry(tp.clone()).or_default();
                         let mut cur_off = ar.base_offset;
@@ -355,16 +367,6 @@ pub async fn handle_produce(
                     } else if let Some(psm) = inner.producer_states.get(&tp) {
                         let lso = psm.compute_lso(log.high_watermark());
                         log.set_last_stable_offset(lso);
-                    }
-
-                    if single_isr {
-                        log.set_high_watermark(ar.next_offset);
-                    } else {
-                        let mut lst = inner.leader_states.entry(tp.clone()).or_insert_with(|| {
-                            LeaderReplicaState::from_metadata(pmeta, ar.base_offset, now_ms)
-                        });
-                        let new_hw = lst.update_leader_leo(ar.next_offset);
-                        log.set_high_watermark(new_hw);
                     }
                 }
                 let ls = log.log_start_offset();
