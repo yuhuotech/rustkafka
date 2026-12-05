@@ -1,0 +1,304 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use rk_common::{ErrorCode, LeaderEpoch, NodeId, Offset, RkError, RkResult, TimestampMs, TopicPartition};
+use rk_metadata::{ClusterMetadata, PartitionMetadata};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowerProgress {
+    pub broker_id: NodeId,
+    pub log_end_offset: Offset,
+    pub last_fetch_ms: TimestampMs,
+}
+
+/// Leader-side replication state tracking follower LEOs, High Watermark (HW), and ISR shrink/expand.
+#[derive(Debug, Clone)]
+pub struct LeaderReplicaState {
+    pub leader_id: NodeId,
+    pub leader_epoch: LeaderEpoch,
+    pub replicas: Vec<NodeId>,
+    pub isr: BTreeSet<NodeId>,
+    pub leader_leo: Offset,
+    pub high_watermark: Offset,
+    pub followers: BTreeMap<NodeId, FollowerProgress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsrChangeDecision {
+    pub new_isr: Vec<NodeId>,
+    pub new_high_watermark: Offset,
+}
+
+impl LeaderReplicaState {
+    pub fn from_metadata(part: &PartitionMetadata, leader_leo: Offset, now_ms: TimestampMs) -> Self {
+        let mut followers = BTreeMap::new();
+        for &r in &part.replicas {
+            if r != part.leader {
+                followers.insert(
+                    r,
+                    FollowerProgress {
+                        broker_id: r,
+                        log_end_offset: if part.isr.contains(&r) { leader_leo } else { 0 },
+                        last_fetch_ms: now_ms,
+                    },
+                );
+            }
+        }
+        let isr: BTreeSet<NodeId> = part.isr.iter().copied().collect();
+        let hw = Self::compute_hw_inner(part.leader, leader_leo, &isr, &followers);
+        Self {
+            leader_id: part.leader,
+            leader_epoch: part.leader_epoch,
+            replicas: part.replicas.clone(),
+            isr,
+            leader_leo,
+            high_watermark: hw,
+            followers,
+        }
+    }
+
+    pub fn update_leader_leo(&mut self, new_leo: Offset) -> Offset {
+        self.leader_leo = new_leo;
+        self.recompute_hw()
+    }
+
+    /// Validates `min.insync.replicas` before accepting `acks=all` produce requests.
+    pub fn check_min_insync_replicas(&self, min_isr: i16) -> RkResult<()> {
+        if (self.isr.len() as i16) < min_isr {
+            return Err(RkError::kafka(
+                ErrorCode::NotEnoughReplicas,
+                format!(
+                    "ISR size {} is below min.insync.replicas {min_isr}",
+                    self.isr.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Updates a follower's replicated LEO upon receiving a replica `FetchRequest`.
+    /// Returns `Some(IsrChangeDecision)` if ISR should expand (follower caught up to HW/LEO).
+    pub fn on_follower_fetch(
+        &mut self,
+        follower_id: NodeId,
+        follower_leo: Offset,
+        now_ms: TimestampMs,
+    ) -> (Offset, Option<IsrChangeDecision>) {
+        if let Some(entry) = self.followers.get_mut(&follower_id) {
+            entry.log_end_offset = follower_leo.min(self.leader_leo);
+            entry.last_fetch_ms = now_ms;
+        }
+        let mut isr_changed = false;
+        if self.replicas.contains(&follower_id)
+            && !self.isr.contains(&follower_id)
+            && follower_leo >= self.high_watermark
+        {
+            self.isr.insert(follower_id);
+            isr_changed = true;
+        }
+        let new_hw = self.recompute_hw();
+        let decision = if isr_changed {
+            Some(IsrChangeDecision {
+                new_isr: self.isr.iter().copied().collect(),
+                new_high_watermark: new_hw,
+            })
+        } else {
+            None
+        };
+        (new_hw, decision)
+    }
+
+    /// Detects lagging followers exceeding `replica_lag_time_max_ms` and shrinks ISR safely.
+    pub fn check_isr_shrink(
+        &mut self,
+        now_ms: TimestampMs,
+        replica_lag_time_max_ms: i64,
+    ) -> Option<IsrChangeDecision> {
+        let mut out_of_sync = Vec::new();
+        for (&fid, prog) in &self.followers {
+            if self.isr.contains(&fid)
+                && prog.log_end_offset < self.leader_leo
+                && now_ms.saturating_sub(prog.last_fetch_ms) > replica_lag_time_max_ms
+            {
+                out_of_sync.push(fid);
+            }
+        }
+        if out_of_sync.is_empty() {
+            return None;
+        }
+        for fid in out_of_sync {
+            self.isr.remove(&fid);
+        }
+        let new_hw = self.recompute_hw();
+        Some(IsrChangeDecision {
+            new_isr: self.isr.iter().copied().collect(),
+            new_high_watermark: new_hw,
+        })
+    }
+
+    fn recompute_hw(&mut self) -> Offset {
+        let candidate =
+            Self::compute_hw_inner(self.leader_id, self.leader_leo, &self.isr, &self.followers);
+        if candidate > self.high_watermark {
+            self.high_watermark = candidate;
+        }
+        self.high_watermark
+    }
+
+    fn compute_hw_inner(
+        leader_id: NodeId,
+        leader_leo: Offset,
+        isr: &BTreeSet<NodeId>,
+        followers: &BTreeMap<NodeId, FollowerProgress>,
+    ) -> Offset {
+        let mut hw = leader_leo;
+        for &member in isr {
+            if member == leader_id {
+                continue;
+            }
+            if let Some(f) = followers.get(&member) {
+                hw = hw.min(f.log_end_offset);
+            }
+        }
+        hw
+    }
+}
+
+/// Computes exact KIP-101 truncation target on a Follower after `OffsetsForLeaderEpoch`.
+pub fn compute_follower_truncation(
+    local_leo: Offset,
+    local_last_epoch: LeaderEpoch,
+    leader_response_epoch: LeaderEpoch,
+    leader_end_offset: Offset,
+) -> Option<Offset> {
+    if leader_response_epoch < 0 || leader_end_offset < 0 {
+        return None;
+    }
+    if leader_response_epoch < local_last_epoch || leader_end_offset < local_leo {
+        Some(leader_end_offset.min(local_leo))
+    } else {
+        None
+    }
+}
+
+/// Plans controlled leadership transfers away from a broker prior to graceful shutdown.
+pub fn plan_controlled_shutdown_transfers(
+    meta: &ClusterMetadata,
+    shutting_down_node: NodeId,
+) -> Vec<(TopicPartition, NodeId)> {
+    let active_others: BTreeSet<NodeId> = meta
+        .active_brokers()
+        .into_iter()
+        .map(|b| b.node_id)
+        .filter(|&id| id != shutting_down_node)
+        .collect();
+    let mut plan = Vec::new();
+    for topic in meta.topics.values() {
+        for part in topic.partitions.values() {
+            if part.leader == shutting_down_node {
+                let next_leader = part
+                    .isr
+                    .iter()
+                    .find(|id| active_others.contains(id))
+                    .or_else(|| part.elr.iter().find(|id| active_others.contains(id)))
+                    .copied();
+                if let Some(target) = next_leader {
+                    plan.push((TopicPartition::new(&topic.name, part.partition_id), target));
+                }
+            }
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use rk_metadata::{BrokerInfo, MetadataCommand};
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn sample_part() -> PartitionMetadata {
+        PartitionMetadata {
+            partition_id: 0,
+            leader: 1,
+            leader_epoch: 2,
+            replicas: vec![1, 2, 3],
+            isr: vec![1, 2, 3],
+            elr: vec![],
+            last_known_elr: vec![],
+            adding_replicas: vec![],
+            removing_replicas: vec![],
+            offline_replicas: vec![],
+        }
+    }
+
+    #[test]
+    fn leader_hw_advances_with_isr_and_shrinks_then_expands() {
+        let mut st = LeaderReplicaState::from_metadata(&sample_part(), 0, 1000);
+        st.check_min_insync_replicas(2).unwrap();
+
+        // Leader appends 10 records: HW stays 0 until followers fetch
+        assert_eq!(st.update_leader_leo(10), 0);
+
+        // Follower 2 catches up to 10; follower 3 still at 0 -> HW still 0
+        let (hw, dec) = st.on_follower_fetch(2, 10, 2000);
+        assert_eq!(hw, 0);
+        assert!(dec.is_none());
+
+        // Follower 3 lags past replica_lag_time_max_ms -> shrunk from ISR, HW jumps to 10!
+        let shrink = st.check_isr_shrink(35_000, 30_000).unwrap();
+        assert_eq!(shrink.new_isr, vec![1, 2]);
+        assert_eq!(shrink.new_high_watermark, 10);
+        st.check_min_insync_replicas(2).unwrap();
+
+        // If follower 2 also lags -> ISR becomes [1] -> min.insync.replicas=2 rejects produce
+        assert_eq!(st.update_leader_leo(20), 10);
+        let shrink2 = st.check_isr_shrink(70_000, 30_000).unwrap();
+        assert_eq!(shrink2.new_isr, vec![1]);
+        assert!(st.check_min_insync_replicas(2).is_err());
+
+        // Follower 3 catches up to 20 -> re-joins ISR automatically
+        let (hw2, expand) = st.on_follower_fetch(3, 20, 71_000);
+        assert_eq!(hw2, 20);
+        assert_eq!(expand.unwrap().new_isr, vec![1, 3]);
+    }
+
+    #[test]
+    fn kip101_epoch_truncation_and_controlled_shutdown_plan() {
+        // Divergent uncommitted tail at offset 15 when new leader ended old epoch at offset 12
+        assert_eq!(compute_follower_truncation(15, 2, 2, 12), Some(12));
+        // Completely synced -> no truncation
+        assert_eq!(compute_follower_truncation(12, 2, 2, 12), None);
+        // Unknown epoch -> no truncation
+        assert_eq!(compute_follower_truncation(12, 2, -1, -1), None);
+
+        let mut meta = ClusterMetadata::new("c1");
+        for id in 1..=3 {
+            meta.apply(MetadataCommand::RegisterBroker(BrokerInfo {
+                node_id: id,
+                host: "127.0.0.1".into(),
+                port: 9090 + id,
+                cluster_addr: format!("127.0.0.1:{}", 9190 + id),
+                rack: None,
+                epoch: 1,
+                fenced: false,
+                last_heartbeat_ms: 1000,
+            }));
+        }
+        meta.apply(MetadataCommand::CreateTopic {
+            name: "events".into(),
+            topic_id: Uuid::new_v4(),
+            num_partitions: 3,
+            replication_factor: 3,
+            manual_assignments: None,
+            configs: BTreeMap::new(),
+            is_internal: false,
+        });
+
+        let transfers = plan_controlled_shutdown_transfers(&meta, 1);
+        assert_eq!(transfers.len(), 1);
+        assert_ne!(transfers[0].1, 1);
+    }
+}

@@ -1,0 +1,390 @@
+pub mod group;
+pub mod idempotent;
+pub mod transaction;
+
+pub use group::{
+    ClassicGroup, ClassicMember, CommittedOffset, GroupCoordinator, GroupState, JoinBarrierAction,
+    JoinGroupInput, JoinGroupOutput, Kip848Group, Kip848HeartbeatInput, Kip848HeartbeatOutput,
+    Kip848Member,
+};
+pub use idempotent::{BatchSeqEntry, ProducerEntry, ProducerStateManager, SequenceCheckResult};
+pub use transaction::{EndTxnPlan, TransactionCoordinator, TxnMetadata, TxnState};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use bytes::Bytes;
+    use rk_common::{ErrorCode, TopicPartition};
+    use rk_metadata::{BrokerInfo, ClusterMetadata, MetadataCommand};
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[test]
+    fn classic_consumer_group_lifecycle_static_membership_and_offsets() {
+        let mut coord = GroupCoordinator::new(1000, 60_000);
+
+        // First JoinGroup with empty member_id under KIP-394 returns MemberIdRequired
+        let first = coord.join_group(JoinGroupInput {
+            group_id: "g1".into(),
+            member_id: String::new(),
+            group_instance_id: None,
+            client_id: "c1".into(),
+            client_host: "127.0.0.1".into(),
+            session_timeout_ms: 10_000,
+            rebalance_timeout_ms: 10_000,
+            protocol_type: "consumer".into(),
+            protocols: vec![("range".into(), Bytes::from_static(b"meta"))],
+            require_known_member_id: true,
+            now_ms: 1000,
+        });
+        assert_eq!(first.error_code, ErrorCode::MemberIdRequired);
+        assert!(!first.member_id.is_empty());
+
+        // Re-join with assigned member_id -> becomes leader
+        let joined = coord.join_group(JoinGroupInput {
+            group_id: "g1".into(),
+            member_id: first.member_id.clone(),
+            group_instance_id: Some("inst-1".into()),
+            client_id: "c1".into(),
+            client_host: "127.0.0.1".into(),
+            session_timeout_ms: 10_000,
+            rebalance_timeout_ms: 10_000,
+            protocol_type: "consumer".into(),
+            protocols: vec![("range".into(), Bytes::from_static(b"meta"))],
+            require_known_member_id: true,
+            now_ms: 1100,
+        });
+        assert_eq!(joined.error_code, ErrorCode::None);
+        assert_eq!(joined.leader_id, joined.member_id);
+        assert_eq!(joined.members.len(), 1);
+
+        // SyncGroup uploads assignment -> Stable
+        let (_, proto, assigned) = coord
+            .sync_group(
+                "g1",
+                joined.generation_id,
+                &joined.member_id,
+                vec![(joined.member_id.clone(), Bytes::from_static(b"assign-p0"))],
+            )
+            .unwrap();
+        assert_eq!(proto, "range");
+        assert_eq!(assigned, Bytes::from_static(b"assign-p0"));
+        assert_eq!(
+            coord.describe_classic_group("g1").unwrap().state,
+            GroupState::Stable
+        );
+
+        // Heartbeat works, wrong generation rejected, wrong static instance fenced
+        assert_eq!(
+            coord.heartbeat("g1", joined.generation_id, &joined.member_id, Some("inst-1"), 2000),
+            ErrorCode::None
+        );
+        assert_eq!(
+            coord.heartbeat("g1", 999, &joined.member_id, Some("inst-1"), 2100),
+            ErrorCode::IllegalGeneration
+        );
+        assert_eq!(
+            coord.heartbeat("g1", joined.generation_id, "other", Some("inst-1"), 2100),
+            ErrorCode::FencedInstanceId
+        );
+
+        // Commit & fetch offsets
+        let tp = TopicPartition::new("orders", 0);
+        coord.commit_offsets(
+            "g1",
+            vec![(
+                tp.clone(),
+                CommittedOffset {
+                    offset: 42,
+                    leader_epoch: 1,
+                    metadata: Some("ok".into()),
+                    commit_timestamp_ms: 2200,
+                },
+            )],
+        );
+        let fetched = coord.fetch_offsets("g1", Some(std::slice::from_ref(&tp)));
+        assert_eq!(fetched[&tp].offset, 42);
+
+        // Cannot delete non-empty group; leave -> empty -> delete succeeds
+        assert_eq!(coord.delete_group("g1"), ErrorCode::NonEmptyGroup);
+        let leave = coord.leave_group("g1", &[joined.member_id]);
+        assert_eq!(leave[0].1, ErrorCode::None);
+        assert_eq!(coord.delete_offsets("g1", &[tp]), ErrorCode::None);
+        assert_eq!(coord.delete_group("g1"), ErrorCode::None);
+    }
+
+    #[test]
+    fn kip848_server_side_uniform_and_range_rebalance() {
+        let mut meta = ClusterMetadata::new("c1");
+        meta.apply(MetadataCommand::RegisterBroker(BrokerInfo {
+            node_id: 1,
+            host: "127.0.0.1".into(),
+            port: 9092,
+            cluster_addr: "127.0.0.1:9093".into(),
+            rack: None,
+            epoch: 1,
+            fenced: false,
+            last_heartbeat_ms: 1000,
+        }));
+        let tid = Uuid::new_v4();
+        meta.apply(MetadataCommand::CreateTopic {
+            name: "events".into(),
+            topic_id: tid,
+            num_partitions: 4,
+            replication_factor: 1,
+            manual_assignments: None,
+            configs: BTreeMap::new(),
+            is_internal: false,
+        });
+
+        let mut coord = GroupCoordinator::new(1000, 60_000);
+        let r1 = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "g848".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                now_ms: 1000,
+            },
+            &meta,
+        );
+        assert_eq!(r1.error_code, ErrorCode::None);
+        assert_eq!(r1.assignment.as_ref().unwrap()[&tid].len(), 4);
+
+        // Second member joins -> partitions balanced 2 & 2 automatically
+        let r2 = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "g848".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                now_ms: 1100,
+            },
+            &meta,
+        );
+        assert_eq!(r2.error_code, ErrorCode::None);
+        assert_eq!(r2.assignment.as_ref().unwrap()[&tid].len(), 2);
+        assert_eq!(coord.list_groups().len(), 1);
+
+        // Member 2 leaves cleanly
+        let leave = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "g848".into(),
+                member_id: r2.member_id,
+                member_epoch: -1,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: None,
+                server_assignor: None,
+                now_ms: 1200,
+            },
+            &meta,
+        );
+        assert_eq!(leave.error_code, ErrorCode::None);
+        assert_eq!(coord.describe_kip848_group("g848").unwrap().members.len(), 1);
+    }
+
+    #[test]
+    fn idempotent_sliding_window_and_eos_transaction_lifecycle() {
+        let mut psm = ProducerStateManager::new();
+        assert_eq!(
+            psm.validate_batch(100, 0, 0, 2).unwrap(),
+            SequenceCheckResult::Accept
+        );
+        psm.record_batch(100, 0, 0, 10, 12, 1000, true);
+        // LSO held back at open txn's first_offset=10 even if HW is 50
+        assert_eq!(psm.compute_lso(50), 10);
+
+        // Duplicate batch returns original base offset 10
+        assert_eq!(
+            psm.validate_batch(100, 0, 0, 2).unwrap(),
+            SequenceCheckResult::Duplicate {
+                existing_base_offset: 10
+            }
+        );
+        // Out-of-order rejected
+        assert!(psm.validate_batch(100, 0, 5, 0).is_err());
+        // Stale epoch rejected
+        assert!(psm.validate_batch(100, -1, 3, 0).is_err());
+        // Complete txn advances LSO to HW=50
+        assert_eq!(psm.complete_txn(100), Some(10));
+        assert_eq!(psm.compute_lso(50), 50);
+
+        // Transaction coordinator two-phase commit & zombie fencing
+        let mut tc = TransactionCoordinator::new(500);
+        let (pid, ep0) = tc.init_producer_id(Some("txn-orders"), 30_000, -1, -1, 1000).unwrap();
+        assert_eq!(ep0, 0);
+
+        let tp = TopicPartition::new("orders", 0);
+        tc.add_partitions_to_txn("txn-orders", pid, ep0, std::slice::from_ref(&tp), 1100)
+            .unwrap();
+        tc.add_offsets_to_txn("txn-orders", pid, ep0, "g1", 1150).unwrap();
+        tc.stage_txn_offsets(
+            "txn-orders",
+            pid,
+            ep0,
+            "g1",
+            vec![(
+                tp.clone(),
+                CommittedOffset {
+                    offset: 99,
+                    leader_epoch: 1,
+                    metadata: None,
+                    commit_timestamp_ms: 1200,
+                },
+            )],
+            1200,
+        )
+        .unwrap();
+
+        let plan = tc.prepare_end_txn("txn-orders", pid, ep0, true, 1300).unwrap();
+        assert!(plan.is_commit);
+        assert_eq!(plan.partitions, vec![tp]);
+        assert_eq!(plan.group_offsets_to_commit["g1"][0].1.offset, 99);
+        tc.complete_end_txn("txn-orders", true, 1400);
+        assert_eq!(tc.describe("txn-orders").unwrap().state, TxnState::CompleteCommit);
+
+        // New producer with same transactional_id bumps epoch and fences zombie ep0
+        let (pid2, ep1) = tc.init_producer_id(Some("txn-orders"), 30_000, -1, -1, 1500).unwrap();
+        assert_eq!(pid2, pid);
+        assert_eq!(ep1, 1);
+        assert!(tc.add_partitions_to_txn("txn-orders", pid, ep0, &[], 1600).is_err());
+
+        // Abort transaction path + idempotent re-abort + ephemeral InitProducerId
+        let tp2 = TopicPartition::new("orders", 1);
+        tc.add_partitions_to_txn("txn-orders", pid2, ep1, std::slice::from_ref(&tp2), 1700)
+            .unwrap();
+        let abort_plan = tc
+            .prepare_end_txn("txn-orders", pid2, ep1, false, 1800)
+            .unwrap();
+        assert!(!abort_plan.is_commit);
+        tc.complete_end_txn("txn-orders", false, 1900);
+        let idemp_abort = tc
+            .prepare_end_txn("txn-orders", pid2, ep1, false, 2000)
+            .unwrap();
+        assert!(idemp_abort.partitions.is_empty());
+        assert_eq!(tc.list().len(), 1);
+        let (epid, eep) = tc.init_producer_id(None, 0, -1, -1, 2100).unwrap();
+        assert!(epid > 0 && eep == 0);
+        assert!(tc.init_producer_id(Some("t"), -1, -1, -1, 2100).is_err());
+    }
+
+    #[test]
+    fn kip848_range_assignor_fencing_and_session_expiry() {
+        let mut meta = ClusterMetadata::new("c2");
+        meta.apply(MetadataCommand::RegisterBroker(BrokerInfo {
+            node_id: 1,
+            host: "127.0.0.1".into(),
+            port: 9092,
+            cluster_addr: "127.0.0.1:9093".into(),
+            rack: None,
+            epoch: 1,
+            fenced: false,
+            last_heartbeat_ms: 1000,
+        }));
+        let tid = Uuid::new_v4();
+        meta.apply(MetadataCommand::CreateTopic {
+            name: "logs".into(),
+            topic_id: tid,
+            num_partitions: 3,
+            replication_factor: 1,
+            manual_assignments: None,
+            configs: BTreeMap::new(),
+            is_internal: false,
+        });
+
+        let mut coord = GroupCoordinator::new(1000, 60_000);
+        // Classic member session timeout expiry
+        let j = coord.join_group(JoinGroupInput {
+            group_id: "exp-grp".into(),
+            member_id: "m1".into(),
+            group_instance_id: None,
+            client_id: "c1".into(),
+            client_host: "127.0.0.1".into(),
+            session_timeout_ms: 2000,
+            rebalance_timeout_ms: 2000,
+            protocol_type: "consumer".into(),
+            protocols: vec![("range".into(), Bytes::new())],
+            require_known_member_id: false,
+            now_ms: 1000,
+        });
+        assert_eq!(j.error_code, ErrorCode::None);
+        assert_eq!(coord.expire_timed_out_members(5000), 1);
+        assert_eq!(
+            coord.describe_classic_group("exp-grp").unwrap().state,
+            GroupState::Empty
+        );
+
+        // KIP-848 range assignor & fenced epoch error
+        let r1 = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "range-g".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["logs".into()]),
+                server_assignor: Some("range".into()),
+                now_ms: 1000,
+            },
+            &meta,
+        );
+        assert_eq!(r1.error_code, ErrorCode::None);
+        let fenced = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "range-g".into(),
+                member_id: r1.member_id.clone(),
+                member_epoch: 99,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: None,
+                server_assignor: Some("range".into()),
+                now_ms: 1100,
+            },
+            &meta,
+        );
+        assert_eq!(fenced.error_code, ErrorCode::FencedMemberEpoch);
+
+        // Unsupported assignor rejected
+        let bad = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "range-g".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: Some(vec!["logs".into()]),
+                server_assignor: Some("custom-bad".into()),
+                now_ms: 1200,
+            },
+            &meta,
+        );
+        assert_eq!(bad.error_code, ErrorCode::UnsupportedAssignor);
+    }
+}

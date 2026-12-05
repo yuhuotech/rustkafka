@@ -1,0 +1,176 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use dashmap::DashMap;
+use parking_lot::RwLock;
+use rk_common::{RkError, RkResult, TopicPartition};
+
+use crate::io::{PosixIo, StorageIo};
+use crate::log::{PartitionLog, PartitionLogConfig};
+
+/// JBOD multi-data-directory storage manager with bad-disk isolation and clean-shutdown markers.
+#[derive(Debug)]
+pub struct StorageManager {
+    data_dirs: Vec<PathBuf>,
+    offline_dirs: RwLock<HashSet<PathBuf>>,
+    io: Arc<dyn StorageIo>,
+    default_log_config: PartitionLogConfig,
+    partitions: DashMap<TopicPartition, Arc<RwLock<PartitionLog>>>,
+    partition_dirs: DashMap<TopicPartition, PathBuf>,
+}
+
+impl StorageManager {
+    pub fn open(
+        data_dirs: Vec<PathBuf>,
+        default_log_config: PartitionLogConfig,
+    ) -> RkResult<Self> {
+        Self::open_with_io(data_dirs, default_log_config, Arc::new(PosixIo))
+    }
+
+    pub fn open_with_io(
+        data_dirs: Vec<PathBuf>,
+        default_log_config: PartitionLogConfig,
+        io: Arc<dyn StorageIo>,
+    ) -> RkResult<Self> {
+        if data_dirs.is_empty() {
+            return Err(RkError::Config("at least one data_dir required".into()));
+        }
+        for dir in &data_dirs {
+            io.create_dir_all(dir)?;
+            let marker = dir.join(".rustkafka_cleanshutdown");
+            let _ = io.remove_file(&marker);
+        }
+
+        let mgr = Self {
+            data_dirs,
+            offline_dirs: RwLock::new(HashSet::new()),
+            io,
+            default_log_config,
+            partitions: DashMap::new(),
+            partition_dirs: DashMap::new(),
+        };
+        mgr.discover_existing_partitions()?;
+        Ok(mgr)
+    }
+
+    fn discover_existing_partitions(&self) -> RkResult<()> {
+        for base_dir in &self.data_dirs {
+            for entry in std::fs::read_dir(base_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some((topic, part_str)) = name.rsplit_once('-')
+                    && let Ok(partition) = part_str.parse::<i32>()
+                    && !topic.is_empty()
+                    && topic != rk_common::INTERNAL_CLUSTER_METADATA_TOPIC
+                {
+                    let tp = TopicPartition::new(topic, partition);
+                    let log = PartitionLog::open(
+                        entry.path(),
+                        self.default_log_config.clone(),
+                        Arc::clone(&self.io),
+                    )?;
+                    self.partitions
+                        .insert(tp.clone(), Arc::new(RwLock::new(log)));
+                    self.partition_dirs.insert(tp, base_dir.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_or_create_partition(
+        &self,
+        tp: &TopicPartition,
+    ) -> RkResult<Arc<RwLock<PartitionLog>>> {
+        if let Some(existing) = self.partitions.get(tp) {
+            return Ok(Arc::clone(existing.value()));
+        }
+        let target_base = self.choose_healthy_dir()?;
+        let part_dir = target_base.join(tp.to_string());
+        let log = PartitionLog::open(
+            part_dir,
+            self.default_log_config.clone(),
+            Arc::clone(&self.io),
+        )?;
+        let arc = Arc::new(RwLock::new(log));
+        self.partitions.insert(tp.clone(), Arc::clone(&arc));
+        self.partition_dirs.insert(tp.clone(), target_base);
+        Ok(arc)
+    }
+
+    pub fn get_partition(&self, tp: &TopicPartition) -> Option<Arc<RwLock<PartitionLog>>> {
+        self.partitions.get(tp).map(|r| Arc::clone(r.value()))
+    }
+
+    pub fn delete_partition(&self, tp: &TopicPartition) -> RkResult<()> {
+        self.partitions.remove(tp);
+        if let Some((_, base)) = self.partition_dirs.remove(tp) {
+            let dir = base.join(tp.to_string());
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list_partitions(&self) -> Vec<TopicPartition> {
+        self.partitions.iter().map(|e| e.key().clone()).collect()
+    }
+
+    pub fn data_dirs(&self) -> &[PathBuf] {
+        &self.data_dirs
+    }
+
+    pub fn mark_dir_offline(&self, dir: PathBuf) -> Vec<TopicPartition> {
+        self.offline_dirs.write().insert(dir.clone());
+        let affected: Vec<TopicPartition> = self
+            .partition_dirs
+            .iter()
+            .filter(|e| e.value() == &dir)
+            .map(|e| e.key().clone())
+            .collect();
+        for tp in &affected {
+            self.partitions.remove(tp);
+        }
+        affected
+    }
+
+    pub fn is_dir_offline(&self, dir: &PathBuf) -> bool {
+        self.offline_dirs.read().contains(dir)
+    }
+
+    fn choose_healthy_dir(&self) -> RkResult<PathBuf> {
+        let offline = self.offline_dirs.read();
+        let healthy: Vec<&PathBuf> = self
+            .data_dirs
+            .iter()
+            .filter(|d| !offline.contains(*d))
+            .collect();
+        if healthy.is_empty() {
+            return Err(RkError::Io(std::io::Error::other(
+                "all storage data directories are offline",
+            )));
+        }
+        // Round-robin balance across healthy JBOD disks based on partition count
+        let idx = self.partitions.len() % healthy.len();
+        Ok(healthy[idx].clone())
+    }
+
+    pub fn flush_all_and_mark_clean_shutdown(&self) -> RkResult<()> {
+        for entry in self.partitions.iter() {
+            entry.value().read().flush()?;
+        }
+        let offline = self.offline_dirs.read();
+        for dir in &self.data_dirs {
+            if !offline.contains(dir) {
+                self.io
+                    .write_all_overwrite(&dir.join(".rustkafka_cleanshutdown"), b"clean\n")?;
+            }
+        }
+        Ok(())
+    }
+}

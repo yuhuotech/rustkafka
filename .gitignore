@@ -1,0 +1,16 @@
+/target
+tests/compat/rust/target
+tests/compat/java/target
+tests/compat/python/.venv
+tests/compat/python/__pycache__
+tests/compat/node/node_modules
+.pytest_cache
+*.profraw
+*.profdata
+lcov.info
+coverage/
+data/
+.local-cluster-3node/
+.DS_Store
+*.swp
+*.log

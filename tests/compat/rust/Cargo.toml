@@ -1,0 +1,12 @@
+[package]
+name = "rk-compat-rust"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+futures = "0.3"
+rdkafka = { version = "0.37", features = ["cmake-build", "ssl", "zstd", "tokio"] }
+tokio = { version = "1.43", features = ["full"] }
+uuid = { version = "1.11", features = ["v4"] }

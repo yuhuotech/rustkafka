@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RustKafka Console</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--border); background: #0b1220; }
+    header h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+    .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(34,197,94,.18); color: var(--ok); border: 1px solid rgba(34,197,94,.4); }
+    main { max-width: 1280px; margin: 0 auto; padding: 20px 24px; display: grid; gap: 20px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
+    .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+    .card .val { font-size: 24px; font-weight: 700; margin-top: 6px; color: var(--accent); }
+    section { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+    section h2 { margin: 0 0 12px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    input, button { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
+    button { background: var(--accent); color: #0b1220; font-weight: 600; cursor: pointer; border: none; }
+    button:hover { opacity: .9; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    pre { background: #0b1220; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; max-height: 240px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>RustKafka Console <span class="badge" id="status-badge">ONLINE</span></h1>
+    <div class="row">
+      <a href="/metrics" target="_blank" style="color:var(--accent);font-size:13px;">Prometheus /metrics</a>
+      <button onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+  <main>
+    <div class="cards" id="kpi-cards"></div>
+
+    <section>
+      <h2>
+        <span>Topics</span>
+        <span class="row">
+          <input id="new-topic-name" placeholder="topic name" />
+          <input id="new-topic-parts" type="number" value="3" min="1" style="width:72px" />
+          <button onclick="createTopic()">Create Topic</button>
+        </span>
+      </h2>
+      <table>
+        <thead><tr><th>Topic</th><th>Partitions</th><th>Replicas</th><th>Messages (LEO)</th><th>Action</th></tr></thead>
+        <tbody id="topics-body"></tbody>
+      </table>
+      <div id="msg-preview" style="margin-top:12px;display:none;">
+        <h3 style="margin:0 0 6px;font-size:14px;" id="msg-preview-title"></h3>
+        <pre id="msg-preview-body"></pre>
+      </div>
+    </section>
+
+    <section>
+      <h2><span>Brokers</span></h2>
+      <table>
+        <thead><tr><th>Node ID</th><th>Endpoint</th><th>Cluster RPC</th><th>Rack</th><th>Status</th></tr></thead>
+        <tbody id="brokers-body"></tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2><span>Consumer Groups (Classic &amp; KIP-848)</span></h2>
+      <table>
+        <thead><tr><th>Group ID</th><th>Protocol</th><th>State</th><th>Type</th></tr></thead>
+        <tbody id="groups-body"></tbody>
+      </table>
+    </section>
+  </main>
+  <script>
+    async function refreshAll() {
+      const [ov, topics, groups] = await Promise.all([
+        fetch('/api/v1/overview').then(r => r.json()),
+        fetch('/api/v1/topics').then(r => r.json()),
+        fetch('/api/v1/groups').then(r => r.json())
+      ]);
+      const m = ov.metrics;
+      const cards = [
+        ['Cluster ID', ov.cluster_id.slice(0, 14)],
+        ['Brokers', ov.brokers.length],
+        ['Topics', topics.length],
+        ['Messages In', m.messages_in_total],
+        ['Active Conns', m.active_connections],
+        ['Hot-Tail Hits', m.hot_tail_hits_total],
+        ['Requests', m.requests_total]
+      ];
+      document.getElementById('kpi-cards').innerHTML = cards.map(
+        ([k, v]) => `<div class="card"><div class="label">${k}</div><div class="val">${v}</div></div>`
+      ).join('');
+      document.getElementById('brokers-body').innerHTML = ov.brokers.map(b =>
+        `<tr><td>${b.node_id}</td><td>${b.host}:${b.port}</td><td>${b.cluster_addr}</td><td>${b.rack || '-'}</td><td>${b.fenced ? 'Fenced' : 'Online'}</td></tr>`
+      ).join('');
+      document.getElementById('topics-body').innerHTML = topics.map(t =>
+        `<tr><td>${t.name}</td><td>${t.partitions.length}</td><td>${t.replication_factor}</td><td>${t.total_messages}</td><td><button onclick="inspectTopic('${t.name}')">Preview</button></td></tr>`
+      ).join('') || '<tr><td colspan="5" style="color:var(--muted)">No topics yet</td></tr>';
+      document.getElementById('groups-body').innerHTML = groups.map(g =>
+        `<tr><td>${g.group_id}</td><td>${g.protocol_type}</td><td>${g.state}</td><td>${g.group_type}</td></tr>`
+      ).join('') || '<tr><td colspan="4" style="color:var(--muted)">No consumer groups</td></tr>';
+    }
+    async function createTopic() {
+      const name = document.getElementById('new-topic-name').value.trim();
+      const num_partitions = parseInt(document.getElementById('new-topic-parts').value, 10) || 1;
+      if (!name) return;
+      await fetch('/api/v1/topics', { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ name, num_partitions }) });
+      document.getElementById('new-topic-name').value = '';
+      refreshAll();
+    }
+    async function inspectTopic(name) {
+      const msgs = await fetch(`/api/v1/topics/${encodeURIComponent(name)}/messages`).then(r => r.json());
+      document.getElementById('msg-preview').style.display = 'block';
+      document.getElementById('msg-preview-title').textContent = `Latest messages in "${name}" (${msgs.length})`;
+      document.getElementById('msg-preview-body').textContent = JSON.stringify(msgs, null, 2);
+    }
+    refreshAll();
+    setInterval(refreshAll, 5000);
+  </script>
+</body>
+</html>

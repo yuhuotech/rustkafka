@@ -1,0 +1,19 @@
+[package]
+name = "rk-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rustkafka"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+rk-cli = { workspace = true }
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }

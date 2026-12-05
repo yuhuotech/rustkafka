@@ -1,0 +1,11 @@
+{
+  "name": "rk-compat-node",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test compat.test.mjs"
+  },
+  "dependencies": {
+    "kafkajs": "^2.2.4"
+  }
+}

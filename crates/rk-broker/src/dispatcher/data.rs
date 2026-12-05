@@ -1,0 +1,860 @@
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::BytesMut;
+use rk_common::{Acks, ErrorCode, IsolationLevel, NO_PRODUCER_ID, Offset, RkResult, TopicPartition};
+use rk_coordinator::SequenceCheckResult;
+use rk_metadata::MetadataCommand;
+use rk_protocol::ResponseBody;
+use rk_protocol::messages::delete_records_request::DeleteRecordsRequest;
+use rk_protocol::messages::delete_records_response::{
+    DeleteRecordsPartitionResult, DeleteRecordsResponse, DeleteRecordsTopicResult,
+};
+use rk_protocol::messages::fetch_request::FetchRequest;
+use rk_protocol::messages::fetch_response::{
+    AbortedTransaction, FetchResponse, FetchableTopicResponse, PartitionData,
+};
+use rk_protocol::messages::list_offsets_request::ListOffsetsRequest;
+use rk_protocol::messages::list_offsets_response::{
+    ListOffsetsPartitionResponse, ListOffsetsResponse, ListOffsetsTopicResponse,
+};
+use rk_protocol::messages::offset_for_leader_epoch_request::OffsetForLeaderEpochRequest;
+use rk_protocol::messages::offset_for_leader_epoch_response::{
+    EpochEndOffset, OffsetForLeaderEpochResponse, OffsetForLeaderTopicResult,
+};
+use rk_protocol::messages::produce_request::ProduceRequest;
+use rk_protocol::messages::produce_response::{
+    LeaderIdAndEpoch, PartitionProduceResponse, ProduceResponse, TopicProduceResponse,
+};
+use rk_protocol::split_raw_batches;
+use rk_replication::LeaderReplicaState;
+use rk_security::{OP_READ, OP_WRITE, RESOURCE_TOPIC};
+
+use crate::broker::BrokerInner;
+use crate::connection::ConnectionContext;
+use crate::purgatory::Purgatory;
+
+pub async fn handle_produce(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    client_id: Option<&str>,
+    api_version: i16,
+    req: ProduceRequest,
+) -> RkResult<Option<ResponseBody>> {
+    inner
+        .metrics
+        .produce_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    let now_ms = inner.clock.now_ms();
+    let acks = Acks::from_i16(req.acks).unwrap_or(Acks::All);
+    let meta = inner.metadata_cache.load();
+
+    let total_payload_bytes: usize = req
+        .topic_data
+        .iter()
+        .flat_map(|t| t.partition_data.iter())
+        .filter_map(|p| p.records.as_ref())
+        .map(|b| b.len())
+        .sum();
+    let throttle_time_ms = inner.quotas.record_and_throttle(
+        Some(&conn.principal),
+        client_id,
+        "producer_byte_rate",
+        total_payload_bytes,
+        now_ms,
+        &meta.client_quotas,
+    );
+    if throttle_time_ms > 0 {
+        inner
+            .metrics
+            .throttled_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    let mut pending_hw_waits: Vec<(TopicPartition, Offset)> = Vec::new();
+    let mut topic_responses = Vec::with_capacity(req.topic_data.len());
+
+    for topic_req in req.topic_data {
+        let mut part_resps = Vec::with_capacity(topic_req.partition_data.len());
+        let authorized = inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &topic_req.name,
+            OP_WRITE,
+            &meta.acls,
+        );
+
+        let topic_meta = meta.topics.get(&topic_req.name);
+        let min_isr: i16 = topic_meta
+            .and_then(|t| t.configs.get("min.insync.replicas"))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(inner.config.defaults.min_insync_replicas);
+
+        for part_req in topic_req.partition_data {
+            let pid = part_req.index;
+            if !authorized {
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(pmeta) = topic_meta.and_then(|t| t.partitions.get(&pid)) else {
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                    ..Default::default()
+                });
+                continue;
+            };
+            if pmeta.leader != inner.config.node_id {
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: ErrorCode::NotLeaderOrFollower.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                    current_leader: LeaderIdAndEpoch {
+                        leader_id: pmeta.leader,
+                        leader_epoch: pmeta.leader_epoch,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                continue;
+            }
+
+            let Some(records) = part_req.records else {
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: ErrorCode::None.code(),
+                    base_offset: 0,
+                    log_append_time_ms: -1,
+                    log_start_offset: 0,
+                    ..Default::default()
+                });
+                continue;
+            };
+
+            let topic_max_bytes = topic_meta
+                .and_then(|t| t.configs.get("max.message.bytes"))
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(inner.max_message_bytes);
+            if records.len() > topic_max_bytes {
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: ErrorCode::MessageTooLarge.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                    ..Default::default()
+                });
+                continue;
+            }
+
+            let tp = TopicPartition::new(&topic_req.name, pid);
+
+            // Enforce min.insync.replicas for acks=all
+            if acks == Acks::All && (pmeta.isr.len() as i16) < min_isr {
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: ErrorCode::NotEnoughReplicas.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                    ..Default::default()
+                });
+                continue;
+            }
+
+            // Parse headers for idempotent / transactional sequence validation
+            let parsed_batches = match split_raw_batches(records.clone()) {
+                Ok(b) => b,
+                Err(e) => {
+                    part_resps.push(PartitionProduceResponse {
+                        index: pid,
+                        error_code: e.to_error_code().code(),
+                        base_offset: -1,
+                        log_append_time_ms: -1,
+                        log_start_offset: -1,
+                        error_message: Some(e.to_string()),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            };
+
+            let mut dup_base_offset = None;
+            let mut seq_error = None;
+            {
+                let tc = inner.txn_coordinator.read();
+                for (hdr, _) in &parsed_batches {
+                    if hdr.producer_id != NO_PRODUCER_ID
+                        && (req.transactional_id.is_some() || hdr.is_transactional())
+                        && let Err(e) = tc.validate_producer_epoch(
+                            req.transactional_id.as_deref(),
+                            hdr.producer_id,
+                            hdr.producer_epoch,
+                        )
+                    {
+                        seq_error = Some(e);
+                        break;
+                    }
+                }
+            }
+            if seq_error.is_none() {
+                let psm = inner
+                    .producer_states
+                    .entry(tp.clone())
+                    .or_default();
+                for (hdr, _) in &parsed_batches {
+                    if hdr.producer_id != NO_PRODUCER_ID {
+                        match psm.validate_batch(
+                            hdr.producer_id,
+                            hdr.producer_epoch,
+                            hdr.base_sequence,
+                            hdr.last_offset_delta,
+                        ) {
+                            Ok(SequenceCheckResult::Accept) => {}
+                            Ok(SequenceCheckResult::Duplicate {
+                                existing_base_offset,
+                            }) => {
+                                dup_base_offset = Some(existing_base_offset);
+                                break;
+                            }
+                            Err(e) => {
+                                seq_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(e) = seq_error {
+                let raw_code = e.to_error_code();
+                let code = if raw_code == ErrorCode::ProducerFenced && api_version < 8 {
+                    ErrorCode::InvalidProducerEpoch.code()
+                } else {
+                    raw_code.code()
+                };
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: code,
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                    error_message: Some(e.to_string()),
+                    ..Default::default()
+                });
+                continue;
+            }
+
+            if let Some(existing_base) = dup_base_offset {
+                let log_start = inner
+                    .storage
+                    .get_partition(&tp)
+                    .map(|l| l.read().log_start_offset())
+                    .unwrap_or(0);
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: ErrorCode::None.code(),
+                    base_offset: existing_base,
+                    log_append_time_ms: -1,
+                    log_start_offset: log_start,
+                    ..Default::default()
+                });
+                continue;
+            }
+
+            let log_arc = match inner.storage.get_or_create_partition(&tp) {
+                Ok(l) => l,
+                Err(e) => {
+                    part_resps.push(PartitionProduceResponse {
+                        index: pid,
+                        error_code: e.to_error_code().code(),
+                        base_offset: -1,
+                        log_append_time_ms: -1,
+                        log_start_offset: -1,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            };
+
+            let single_isr = pmeta.isr.len() <= 1;
+            let append_res = {
+                let mut log = log_arc.write();
+                let res = log.append_raw(
+                    records.clone(),
+                    pmeta.leader_epoch,
+                    now_ms,
+                    single_isr,
+                );
+                if let Ok(ref ar) = res {
+                    let mut psm = inner.producer_states.entry(tp.clone()).or_default();
+                    let mut cur_off = ar.base_offset;
+                    for (hdr, _) in &parsed_batches {
+                        let last_off = cur_off + i64::from(hdr.last_offset_delta);
+                        if hdr.producer_id != NO_PRODUCER_ID {
+                            psm.record_batch(
+                                hdr.producer_id,
+                                hdr.producer_epoch,
+                                hdr.base_sequence,
+                                cur_off,
+                                last_off,
+                                hdr.max_timestamp,
+                                hdr.is_transactional(),
+                            );
+                        }
+                        cur_off = last_off + 1;
+                    }
+                    let lso = psm.compute_lso(log.high_watermark());
+                    log.set_last_stable_offset(lso);
+
+                    let mut lst = inner.leader_states.entry(tp.clone()).or_insert_with(|| {
+                        LeaderReplicaState::from_metadata(pmeta, ar.base_offset, now_ms)
+                    });
+                    let new_hw = lst.update_leader_leo(ar.next_offset);
+                    if single_isr {
+                        log.set_high_watermark(ar.next_offset);
+                    } else {
+                        log.set_high_watermark(new_hw);
+                    }
+                }
+                res
+            };
+
+            match append_res {
+                Ok(ar) => {
+                    inner
+                        .metrics
+                        .messages_in_total
+                        .fetch_add(ar.records_appended as u64, Ordering::Relaxed);
+                    inner
+                        .metrics
+                        .bytes_in_total
+                        .fetch_add(records.len() as u64, Ordering::Relaxed);
+                    inner.purgatory.notify_new_data(&tp);
+
+                    if acks == Acks::All && !single_isr {
+                        pending_hw_waits.push((tp.clone(), ar.next_offset));
+                    }
+
+                    let log_start = log_arc.read().log_start_offset();
+                    part_resps.push(PartitionProduceResponse {
+                        index: pid,
+                        error_code: ErrorCode::None.code(),
+                        base_offset: ar.base_offset,
+                        log_append_time_ms: ar.log_append_time,
+                        log_start_offset: log_start,
+                        ..Default::default()
+                    });
+                }
+                Err(e) => {
+                    part_resps.push(PartitionProduceResponse {
+                        index: pid,
+                        error_code: e.to_error_code().code(),
+                        base_offset: -1,
+                        log_append_time_ms: -1,
+                        log_start_offset: -1,
+                        error_message: Some(e.to_string()),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        topic_responses.push(TopicProduceResponse {
+            name: topic_req.name,
+            partition_responses: part_resps,
+            ..Default::default()
+        });
+    }
+
+    // Per Kafka spec: acks=0 sends NO response on the wire!
+    if acks == Acks::None {
+        return Ok(None);
+    }
+
+    // Wait in Purgatory for multi-replica HW advancement when acks=all
+    if !pending_hw_waits.is_empty() {
+        let timeout = Duration::from_millis(req.timeout_ms.clamp(100, 30_000) as u64);
+        let deadline = tokio::time::Instant::now() + timeout;
+        for (tp, required_hw) in pending_hw_waits {
+            loop {
+                let current_hw = inner
+                    .storage
+                    .get_partition(&tp)
+                    .map(|l| l.read().high_watermark())
+                    .unwrap_or(0);
+                if current_hw >= required_hw {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    for tr in &mut topic_responses {
+                        if tr.name == tp.topic {
+                            for pr in &mut tr.partition_responses {
+                                if pr.index == tp.partition && pr.error_code == 0 {
+                                    pr.error_code = ErrorCode::RequestTimedOut.code();
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                let notifier = inner.purgatory.hw_notifier(&tp);
+                let _ = Purgatory::wait_with_timeout(notifier, remaining).await;
+            }
+        }
+    }
+
+    Ok(Some(ResponseBody::Produce(ProduceResponse {
+        responses: topic_responses,
+        throttle_time_ms,
+        ..Default::default()
+    })))
+}
+
+pub async fn handle_fetch(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    client_id: Option<&str>,
+    req: FetchRequest,
+) -> FetchResponse {
+    inner
+        .metrics
+        .fetch_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    let replica_id = if req.replica_state.replica_id >= 0 {
+        req.replica_state.replica_id
+    } else {
+        req.replica_id
+    };
+    let is_follower = replica_id >= 0;
+    let read_committed = IsolationLevel::from_i8(req.isolation_level) == IsolationLevel::ReadCommitted;
+    let max_bytes = if req.max_bytes > 0 {
+        req.max_bytes as usize
+    } else {
+        1024 * 1024
+    };
+    let min_bytes = req.min_bytes.max(1) as usize;
+    let max_wait = Duration::from_millis(req.max_wait_ms.clamp(0, 10_000) as u64);
+    let deadline = tokio::time::Instant::now() + max_wait;
+
+    // First attempt + optional long-poll Purgatory wait if consumer requested min_bytes > 0
+    loop {
+        let (responses, total_bytes, first_wait_tp, isr_expand_cmds) =
+            execute_fetch_pass(inner, conn, &req, replica_id, is_follower, read_committed, max_bytes);
+
+        for cmd in isr_expand_cmds {
+            let _ = inner.raft.propose(cmd).await;
+        }
+
+        if total_bytes >= min_bytes || is_follower || tokio::time::Instant::now() >= deadline {
+            inner
+                .metrics
+                .bytes_out_total
+                .fetch_add(total_bytes as u64, Ordering::Relaxed);
+            let meta = inner.metadata_cache.load();
+            let throttle_time_ms = if is_follower {
+                0
+            } else {
+                inner.quotas.record_and_throttle(
+                    Some(&conn.principal),
+                    client_id,
+                    "consumer_byte_rate",
+                    total_bytes,
+                    inner.clock.now_ms(),
+                    &meta.client_quotas,
+                )
+            };
+            return FetchResponse {
+                throttle_time_ms,
+                error_code: ErrorCode::None.code(),
+                session_id: req.session_id,
+                responses,
+                ..Default::default()
+            };
+        }
+
+        let Some(wait_tp) = first_wait_tp else {
+            return FetchResponse {
+                throttle_time_ms: 0,
+                error_code: ErrorCode::None.code(),
+                session_id: req.session_id,
+                responses,
+                ..Default::default()
+            };
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return FetchResponse {
+                throttle_time_ms: 0,
+                error_code: ErrorCode::None.code(),
+                session_id: req.session_id,
+                responses,
+                ..Default::default()
+            };
+        }
+        let notifier = inner.purgatory.fetch_notifier(&wait_tp);
+        let _ = Purgatory::wait_with_timeout(notifier, remaining).await;
+    }
+}
+
+fn execute_fetch_pass(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: &FetchRequest,
+    replica_id: i32,
+    is_follower: bool,
+    read_committed: bool,
+    max_bytes: usize,
+) -> (
+    Vec<FetchableTopicResponse>,
+    usize,
+    Option<TopicPartition>,
+    Vec<MetadataCommand>,
+) {
+    let meta = inner.metadata_cache.load();
+    let now_ms = inner.clock.now_ms();
+    let mut total_bytes = 0usize;
+    let mut first_wait_tp = None;
+    let mut isr_cmds = Vec::new();
+    let mut topic_responses = Vec::with_capacity(req.topics.len());
+
+    for topic_req in &req.topics {
+        let resolved = if !topic_req.topic.is_empty() {
+            meta.topics.get(&topic_req.topic)
+        } else if !topic_req.topic_id.is_nil() {
+            meta.topic_by_id(&topic_req.topic_id)
+        } else {
+            None
+        };
+
+        let topic_name = resolved
+            .map(|t| t.name.clone())
+            .unwrap_or_else(|| topic_req.topic.clone());
+        let topic_id = resolved.map(|t| t.topic_id).unwrap_or(topic_req.topic_id);
+        let authorized = is_follower
+            || inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                &topic_name,
+                OP_READ,
+                &meta.acls,
+            );
+
+        let mut part_resps = Vec::with_capacity(topic_req.partitions.len());
+        for part_req in &topic_req.partitions {
+            let pid = part_req.partition;
+            if !authorized {
+                part_resps.push(PartitionData {
+                    partition_index: pid,
+                    error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(pmeta) = resolved.and_then(|t| t.partitions.get(&pid)) else {
+                part_resps.push(PartitionData {
+                    partition_index: pid,
+                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    ..Default::default()
+                });
+                continue;
+            };
+            if pmeta.leader != inner.config.node_id {
+                part_resps.push(PartitionData {
+                    partition_index: pid,
+                    error_code: ErrorCode::NotLeaderOrFollower.code(),
+                    ..Default::default()
+                });
+                continue;
+            }
+
+            let tp = TopicPartition::new(&topic_name, pid);
+            if first_wait_tp.is_none() {
+                first_wait_tp = Some(tp.clone());
+            }
+
+            let log_arc = match inner.storage.get_or_create_partition(&tp) {
+                Ok(l) => l,
+                Err(_) => {
+                    part_resps.push(PartitionData {
+                        partition_index: pid,
+                        error_code: ErrorCode::KafkaStorageError.code(),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            };
+
+            // If this is a Follower replica fetching, advance LeaderReplicaState & HW!
+            if is_follower {
+                let leader_leo = log_arc.read().log_end_offset();
+                let mut lst = inner.leader_states.entry(tp.clone()).or_insert_with(|| {
+                    LeaderReplicaState::from_metadata(pmeta, leader_leo, now_ms)
+                });
+                let (new_hw, isr_decision) =
+                    lst.on_follower_fetch(replica_id, part_req.fetch_offset, now_ms);
+                {
+                    let mut log = log_arc.write();
+                    if new_hw > log.high_watermark() {
+                        log.set_high_watermark(new_hw);
+                        let lso = inner
+                            .producer_states
+                            .get(&tp)
+                            .map(|psm| psm.compute_lso(new_hw))
+                            .unwrap_or(new_hw);
+                        log.set_last_stable_offset(lso);
+                        inner.purgatory.notify_hw_advanced(&tp);
+                    }
+                }
+                if let Some(dec) = isr_decision {
+                    isr_cmds.push(MetadataCommand::AlterPartition {
+                        topic: tp.topic.clone(),
+                        partition: tp.partition,
+                        leader_epoch: pmeta.leader_epoch,
+                        new_isr: dec.new_isr,
+                    });
+                }
+            }
+
+            let part_budget = (part_req.partition_max_bytes.max(1024) as usize)
+                .min(max_bytes.saturating_sub(total_bytes).max(1024));
+            let read_res = log_arc
+                .read()
+                .read(part_req.fetch_offset, part_budget, read_committed, is_follower);
+            match read_res {
+                Ok(fr) => {
+                    if fr.served_from_hot_tail {
+                        inner
+                            .metrics
+                            .hot_tail_hits_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        inner
+                            .metrics
+                            .cold_disk_reads_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut buf = BytesMut::new();
+                    for (_, frame) in &fr.batches {
+                        buf.extend_from_slice(frame);
+                    }
+                    total_bytes += buf.len();
+                    let aborted = fr
+                        .aborted_txns
+                        .into_iter()
+                        .map(|a| AbortedTransaction {
+                            producer_id: a.producer_id,
+                            first_offset: a.first_offset,
+                            ..Default::default()
+                        })
+                        .collect();
+                    let lso = log_arc.read().last_stable_offset();
+                    part_resps.push(PartitionData {
+                        partition_index: pid,
+                        error_code: ErrorCode::None.code(),
+                        high_watermark: fr.high_watermark,
+                        last_stable_offset: lso,
+                        log_start_offset: fr.log_start_offset,
+                        aborted_transactions: Some(aborted),
+                        records: Some(buf.freeze()),
+                        ..Default::default()
+                    });
+                }
+                Err(e) => {
+                    part_resps.push(PartitionData {
+                        partition_index: pid,
+                        error_code: e.to_error_code().code(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        topic_responses.push(FetchableTopicResponse {
+            topic: topic_name,
+            topic_id,
+            partitions: part_resps,
+            ..Default::default()
+        });
+    }
+
+    (topic_responses, total_bytes, first_wait_tp, isr_cmds)
+}
+
+pub fn handle_list_offsets(
+    inner: &Arc<BrokerInner>,
+    req: ListOffsetsRequest,
+) -> ListOffsetsResponse {
+    let meta = inner.metadata_cache.load();
+    let read_committed = IsolationLevel::from_i8(req.isolation_level) == IsolationLevel::ReadCommitted;
+    let mut topics = Vec::with_capacity(req.topics.len());
+
+    for t in req.topics {
+        let mut parts = Vec::with_capacity(t.partitions.len());
+        let tmeta = meta.topics.get(&t.name);
+        for p in t.partitions {
+            let Some(pmeta) = tmeta.and_then(|tm| tm.partitions.get(&p.partition_index)) else {
+                parts.push(ListOffsetsPartitionResponse {
+                    partition_index: p.partition_index,
+                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    offset: -1,
+                    timestamp: -1,
+                    leader_epoch: -1,
+                    ..Default::default()
+                });
+                continue;
+            };
+            let tp = TopicPartition::new(&t.name, p.partition_index);
+            let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) else {
+                parts.push(ListOffsetsPartitionResponse {
+                    partition_index: p.partition_index,
+                    error_code: ErrorCode::KafkaStorageError.code(),
+                    offset: -1,
+                    timestamp: -1,
+                    leader_epoch: -1,
+                    ..Default::default()
+                });
+                continue;
+            };
+            let log = log_arc.read();
+            let (ts, offset) = match p.timestamp {
+                -2 => (-1, log.log_start_offset()),
+                -1 => (
+                    -1,
+                    if read_committed {
+                        log.last_stable_offset()
+                    } else {
+                        log.high_watermark()
+                    },
+                ),
+                -3 => (-1, log.high_watermark().saturating_sub(1).max(log.log_start_offset())),
+                target_ts => match log.find_offset_by_timestamp(target_ts) {
+                    Ok(Some((found_ts, off))) => (found_ts, off),
+                    _ => (-1, -1),
+                },
+            };
+            parts.push(ListOffsetsPartitionResponse {
+                partition_index: p.partition_index,
+                error_code: ErrorCode::None.code(),
+                old_style_offsets: if offset >= 0 { vec![offset] } else { vec![] },
+                timestamp: ts,
+                offset,
+                leader_epoch: pmeta.leader_epoch,
+                ..Default::default()
+            });
+        }
+        topics.push(ListOffsetsTopicResponse {
+            name: t.name,
+            partitions: parts,
+            ..Default::default()
+        });
+    }
+
+    ListOffsetsResponse {
+        throttle_time_ms: 0,
+        topics,
+        ..Default::default()
+    }
+}
+
+pub fn handle_offset_for_leader_epoch(
+    inner: &Arc<BrokerInner>,
+    req: OffsetForLeaderEpochRequest,
+) -> OffsetForLeaderEpochResponse {
+    let mut topics = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let mut parts = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            let tp = TopicPartition::new(&t.topic, p.partition);
+            if let Some(log_arc) = inner.storage.get_partition(&tp) {
+                let (epoch, end_offset) = log_arc.read().end_offset_for_epoch(p.leader_epoch);
+                parts.push(EpochEndOffset {
+                    error_code: ErrorCode::None.code(),
+                    partition: p.partition,
+                    leader_epoch: epoch,
+                    end_offset,
+                    ..Default::default()
+                });
+            } else {
+                parts.push(EpochEndOffset {
+                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    partition: p.partition,
+                    leader_epoch: -1,
+                    end_offset: -1,
+                    ..Default::default()
+                });
+            }
+        }
+        topics.push(OffsetForLeaderTopicResult {
+            topic: t.topic,
+            partitions: parts,
+            ..Default::default()
+        });
+    }
+    OffsetForLeaderEpochResponse {
+        throttle_time_ms: 0,
+        topics,
+        ..Default::default()
+    }
+}
+
+pub fn handle_delete_records(
+    inner: &Arc<BrokerInner>,
+    req: DeleteRecordsRequest,
+) -> DeleteRecordsResponse {
+    let mut topics = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let mut parts = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            let tp = TopicPartition::new(&t.name, p.partition_index);
+            match inner.storage.get_partition(&tp) {
+                Some(log_arc) => match log_arc.write().delete_records_before(p.offset) {
+                    Ok(low_wm) => parts.push(DeleteRecordsPartitionResult {
+                        partition_index: p.partition_index,
+                        low_watermark: low_wm,
+                        error_code: ErrorCode::None.code(),
+                        ..Default::default()
+                    }),
+                    Err(e) => parts.push(DeleteRecordsPartitionResult {
+                        partition_index: p.partition_index,
+                        low_watermark: -1,
+                        error_code: e.to_error_code().code(),
+                        ..Default::default()
+                    }),
+                },
+                None => parts.push(DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: -1,
+                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    ..Default::default()
+                }),
+            }
+        }
+        topics.push(DeleteRecordsTopicResult {
+            name: t.name,
+            partitions: parts,
+            ..Default::default()
+        });
+    }
+    DeleteRecordsResponse {
+        throttle_time_ms: 0,
+        topics,
+        ..Default::default()
+    }
+}

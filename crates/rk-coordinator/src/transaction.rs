@@ -1,0 +1,375 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use rk_common::{
+    ErrorCode, ProducerEpoch, ProducerId, RkError, RkResult, TimestampMs, TopicPartition,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::group::CommittedOffset;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxnState {
+    Empty,
+    Ongoing,
+    PrepareCommit,
+    PrepareAbort,
+    CompleteCommit,
+    CompleteAbort,
+    Dead,
+}
+
+impl TxnState {
+    pub fn as_kafka_str(self) -> &'static str {
+        match self {
+            Self::Empty => "Empty",
+            Self::Ongoing => "Ongoing",
+            Self::PrepareCommit => "PrepareCommit",
+            Self::PrepareAbort => "PrepareAbort",
+            Self::CompleteCommit => "CompleteCommit",
+            Self::CompleteAbort => "CompleteAbort",
+            Self::Dead => "Dead",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TxnMetadata {
+    pub transactional_id: String,
+    pub producer_id: ProducerId,
+    pub producer_epoch: ProducerEpoch,
+    pub txn_timeout_ms: i32,
+    pub state: TxnState,
+    pub partitions: BTreeSet<TopicPartition>,
+    pub pending_group_offsets: BTreeMap<String, Vec<(TopicPartition, CommittedOffset)>>,
+    pub txn_start_ms: TimestampMs,
+    pub last_update_ms: TimestampMs,
+}
+
+#[derive(Debug, Clone)]
+pub struct EndTxnPlan {
+    pub producer_id: ProducerId,
+    pub producer_epoch: ProducerEpoch,
+    pub is_commit: bool,
+    pub partitions: Vec<TopicPartition>,
+    pub group_offsets_to_commit: BTreeMap<String, Vec<(TopicPartition, CommittedOffset)>>,
+}
+
+/// Complete Kafka EOS Transaction Coordinator managing InitProducerId,
+/// AddPartitions/AddOffsets/TxnOffsetCommit, and Two-Phase Commit/Abort.
+#[derive(Debug, Default)]
+pub struct TransactionCoordinator {
+    next_ephemeral_pid: ProducerId,
+    coordinator_epoch: i32,
+    txns: BTreeMap<String, TxnMetadata>,
+}
+
+impl TransactionCoordinator {
+    pub fn new(initial_pid_base: ProducerId) -> Self {
+        Self {
+            next_ephemeral_pid: initial_pid_base.max(1),
+            coordinator_epoch: 1,
+            txns: BTreeMap::new(),
+        }
+    }
+
+    pub fn coordinator_epoch(&self) -> i32 {
+        self.coordinator_epoch
+    }
+
+    /// Handles `InitProducerId` for both idempotent-only (`transactional_id = None`)
+    /// and transactional EOS producers (bumping epoch to fence zombies).
+    pub fn init_producer_id(
+        &mut self,
+        transactional_id: Option<&str>,
+        txn_timeout_ms: i32,
+        current_pid: ProducerId,
+        current_epoch: ProducerEpoch,
+        now_ms: TimestampMs,
+    ) -> RkResult<(ProducerId, ProducerEpoch)> {
+        let Some(tid) = transactional_id else {
+            let pid = self.next_ephemeral_pid;
+            self.next_ephemeral_pid += 1;
+            return Ok((pid, 0));
+        };
+
+        if tid.is_empty() {
+            return Err(RkError::kafka(
+                ErrorCode::InvalidRequest,
+                "transactional_id cannot be empty",
+            ));
+        }
+        if txn_timeout_ms <= 0 || txn_timeout_ms > 900_000 {
+            return Err(RkError::kafka(
+                ErrorCode::InvalidTransactionTimeout,
+                format!("invalid transaction timeout {txn_timeout_ms}"),
+            ));
+        }
+
+        if let Some(existing) = self.txns.get_mut(tid) {
+            if current_pid >= 0 && current_pid == existing.producer_id && current_epoch < existing.producer_epoch {
+                return Err(RkError::kafka(
+                    ErrorCode::ProducerFenced,
+                    format!("producer fenced for transactional_id '{tid}'"),
+                ));
+            }
+            if existing.producer_epoch == i16::MAX {
+                existing.producer_id = self.next_ephemeral_pid;
+                self.next_ephemeral_pid += 1;
+                existing.producer_epoch = 0;
+            } else {
+                existing.producer_epoch += 1;
+            }
+            existing.txn_timeout_ms = txn_timeout_ms;
+            existing.state = TxnState::Empty;
+            existing.partitions.clear();
+            existing.pending_group_offsets.clear();
+            existing.last_update_ms = now_ms;
+            return Ok((existing.producer_id, existing.producer_epoch));
+        }
+
+        let pid = self.next_ephemeral_pid;
+        self.next_ephemeral_pid += 1;
+        self.txns.insert(
+            tid.to_string(),
+            TxnMetadata {
+                transactional_id: tid.to_string(),
+                producer_id: pid,
+                producer_epoch: 0,
+                txn_timeout_ms,
+                state: TxnState::Empty,
+                partitions: BTreeSet::new(),
+                pending_group_offsets: BTreeMap::new(),
+                txn_start_ms: now_ms,
+                last_update_ms: now_ms,
+            },
+        );
+        Ok((pid, 0))
+    }
+
+    fn get_validated_mut(
+        &mut self,
+        transactional_id: &str,
+        producer_id: ProducerId,
+        producer_epoch: ProducerEpoch,
+    ) -> RkResult<&mut TxnMetadata> {
+        let meta = self.txns.get_mut(transactional_id).ok_or_else(|| {
+            RkError::kafka(
+                ErrorCode::TransactionalIdNotFound,
+                format!("unknown transactional_id '{transactional_id}'"),
+            )
+        })?;
+        if meta.producer_id != producer_id {
+            return Err(RkError::kafka(
+                ErrorCode::InvalidProducerIdMapping,
+                "producer_id mismatch",
+            ));
+        }
+        if meta.producer_epoch != producer_epoch {
+            return Err(RkError::kafka(
+                ErrorCode::ProducerFenced,
+                format!(
+                    "producer fenced: got epoch {producer_epoch}, expected {}",
+                    meta.producer_epoch
+                ),
+            ));
+        }
+        Ok(meta)
+    }
+
+    pub fn add_partitions_to_txn(
+        &mut self,
+        transactional_id: &str,
+        producer_id: ProducerId,
+        producer_epoch: ProducerEpoch,
+        partitions: &[TopicPartition],
+        now_ms: TimestampMs,
+    ) -> RkResult<()> {
+        let meta = self.get_validated_mut(transactional_id, producer_id, producer_epoch)?;
+        match meta.state {
+            TxnState::Empty | TxnState::CompleteCommit | TxnState::CompleteAbort => {
+                meta.state = TxnState::Ongoing;
+                meta.txn_start_ms = now_ms;
+            }
+            TxnState::Ongoing => {}
+            TxnState::PrepareCommit | TxnState::PrepareAbort => {
+                return Err(RkError::kafka(
+                    ErrorCode::ConcurrentTransactions,
+                    "transaction commit/abort in progress",
+                ));
+            }
+            TxnState::Dead => {
+                return Err(RkError::kafka(
+                    ErrorCode::InvalidTxnState,
+                    "transaction state is Dead",
+                ));
+            }
+        }
+        for tp in partitions {
+            meta.partitions.insert(tp.clone());
+        }
+        meta.last_update_ms = now_ms;
+        Ok(())
+    }
+
+    pub fn add_offsets_to_txn(
+        &mut self,
+        transactional_id: &str,
+        producer_id: ProducerId,
+        producer_epoch: ProducerEpoch,
+        group_id: &str,
+        now_ms: TimestampMs,
+    ) -> RkResult<()> {
+        let meta = self.get_validated_mut(transactional_id, producer_id, producer_epoch)?;
+        if matches!(
+            meta.state,
+            TxnState::Empty | TxnState::CompleteCommit | TxnState::CompleteAbort
+        ) {
+            meta.state = TxnState::Ongoing;
+            meta.txn_start_ms = now_ms;
+        }
+        meta.pending_group_offsets
+            .entry(group_id.to_string())
+            .or_default();
+        meta.last_update_ms = now_ms;
+        Ok(())
+    }
+
+    pub fn stage_txn_offsets(
+        &mut self,
+        transactional_id: &str,
+        producer_id: ProducerId,
+        producer_epoch: ProducerEpoch,
+        group_id: &str,
+        offsets: Vec<(TopicPartition, CommittedOffset)>,
+        now_ms: TimestampMs,
+    ) -> RkResult<()> {
+        let meta = self.get_validated_mut(transactional_id, producer_id, producer_epoch)?;
+        if meta.state != TxnState::Ongoing {
+            return Err(RkError::kafka(
+                ErrorCode::InvalidTxnState,
+                "cannot commit transactional offsets outside Ongoing state",
+            ));
+        }
+        meta.pending_group_offsets
+            .entry(group_id.to_string())
+            .or_default()
+            .extend(offsets);
+        meta.last_update_ms = now_ms;
+        Ok(())
+    }
+
+    /// Transitions transaction into PrepareCommit/PrepareAbort and returns the marker write plan.
+    pub fn prepare_end_txn(
+        &mut self,
+        transactional_id: &str,
+        producer_id: ProducerId,
+        producer_epoch: ProducerEpoch,
+        is_commit: bool,
+        now_ms: TimestampMs,
+    ) -> RkResult<EndTxnPlan> {
+        let meta = self.get_validated_mut(transactional_id, producer_id, producer_epoch)?;
+        if meta.state != TxnState::Ongoing {
+            // Idempotent re-delivery of commit/abort on already completed txn
+            if (is_commit && meta.state == TxnState::CompleteCommit)
+                || (!is_commit && meta.state == TxnState::CompleteAbort)
+            {
+                return Ok(EndTxnPlan {
+                    producer_id,
+                    producer_epoch,
+                    is_commit,
+                    partitions: Vec::new(),
+                    group_offsets_to_commit: BTreeMap::new(),
+                });
+            }
+            return Err(RkError::kafka(
+                ErrorCode::InvalidTxnState,
+                format!("cannot end txn in state {:?}", meta.state),
+            ));
+        }
+
+        meta.state = if is_commit {
+            TxnState::PrepareCommit
+        } else {
+            TxnState::PrepareAbort
+        };
+        meta.last_update_ms = now_ms;
+
+        let partitions = meta.partitions.iter().cloned().collect();
+        let group_offsets_to_commit = if is_commit {
+            std::mem::take(&mut meta.pending_group_offsets)
+        } else {
+            meta.pending_group_offsets.clear();
+            BTreeMap::new()
+        };
+
+        Ok(EndTxnPlan {
+            producer_id,
+            producer_epoch,
+            is_commit,
+            partitions,
+            group_offsets_to_commit,
+        })
+    }
+
+    pub fn complete_end_txn(
+        &mut self,
+        transactional_id: &str,
+        is_commit: bool,
+        now_ms: TimestampMs,
+    ) {
+        if let Some(meta) = self.txns.get_mut(transactional_id) {
+            meta.state = if is_commit {
+                TxnState::CompleteCommit
+            } else {
+                TxnState::CompleteAbort
+            };
+            meta.partitions.clear();
+            meta.pending_group_offsets.clear();
+            meta.last_update_ms = now_ms;
+        }
+    }
+
+    pub fn describe(&self, transactional_id: &str) -> Option<&TxnMetadata> {
+        self.txns.get(transactional_id)
+    }
+
+    /// Validates that a transactional produce batch is not from a fenced zombie epoch.
+    pub fn validate_producer_epoch(
+        &self,
+        transactional_id: Option<&str>,
+        producer_id: ProducerId,
+        producer_epoch: ProducerEpoch,
+    ) -> RkResult<()> {
+        if let Some(tid) = transactional_id
+            && let Some(meta) = self.txns.get(tid)
+        {
+            if meta.producer_id == producer_id && producer_epoch < meta.producer_epoch {
+                return Err(RkError::kafka(
+                    ErrorCode::ProducerFenced,
+                    format!(
+                        "producer fenced for '{tid}': got epoch {producer_epoch}, current {}",
+                        meta.producer_epoch
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        // Also check by producer_id when ProduceRequest omits transactional_id (e.g., some clients)
+        for meta in self.txns.values() {
+            if meta.producer_id == producer_id && producer_epoch < meta.producer_epoch {
+                return Err(RkError::kafka(
+                    ErrorCode::ProducerFenced,
+                    format!(
+                        "producer fenced for pid {producer_id}: got epoch {producer_epoch}, current {}",
+                        meta.producer_epoch
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn list(&self) -> Vec<&TxnMetadata> {
+        self.txns.values().collect()
+    }
+}

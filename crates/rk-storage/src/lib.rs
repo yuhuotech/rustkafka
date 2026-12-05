@@ -1,0 +1,261 @@
+pub mod compaction;
+pub mod hot_tail;
+pub mod index;
+pub mod io;
+pub mod log;
+pub mod manager;
+pub mod segment;
+
+pub use compaction::CompactionStats;
+pub use hot_tail::HotTailRing;
+pub use index::{AbortedTxn, EpochEntry, LeaderEpochIndex, OffsetIndex, TimeIndex, TxnIndex};
+pub use io::{FaultInjectingIo, FileSlice, PosixIo, StorageIo};
+pub use log::{AppendResult, FetchLogResult, PartitionLog, PartitionLogConfig};
+pub use manager::StorageManager;
+pub use segment::{Segment, SegmentReadResult};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use rk_common::TopicPartition;
+    use rk_config::FlushPolicy;
+    use rk_protocol::{CompressionType, RecordBatchBuilder, decode_batch_records};
+
+    use super::*;
+
+    fn make_batch(ts: i64, pairs: &[(&[u8], Option<&[u8]>)]) -> Bytes {
+        let mut b = RecordBatchBuilder::new(0, ts);
+        b.compression = CompressionType::Lz4;
+        for (k, v) in pairs {
+            b.push_record(
+                Some(Bytes::copy_from_slice(k)),
+                v.map(Bytes::copy_from_slice),
+            );
+        }
+        b.build().unwrap()
+    }
+
+    #[test]
+    fn append_hot_tail_cold_read_roll_and_timestamp_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 200,
+            hot_tail_cache_bytes: 256,
+            flush_policy: FlushPolicy::StrictSync,
+            log_append_time: false,
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo)).unwrap();
+
+        for i in 0..10 {
+            let batch = make_batch(1000 + i * 100, &[(b"key", Some(b"payload-0123456789abcdef"))]);
+            let res = log.append_raw(batch, 1, 1000 + i * 100, true).unwrap();
+            assert_eq!(res.base_offset, i);
+            assert_eq!(res.records_appended, 1);
+        }
+        assert!(log.segment_count() >= 3);
+        assert_eq!(log.log_end_offset(), 10);
+        assert_eq!(log.high_watermark(), 10);
+
+        // Hot-tail read for latest offset
+        let hot = log.read(9, 4096, false, false).unwrap();
+        assert!(hot.served_from_hot_tail);
+        assert_eq!(hot.batches.len(), 1);
+        assert_eq!(hot.batches[0].0.base_offset, 9);
+
+        // Cold read from offset 0 (evicted from tiny 256B hot-tail cache)
+        let cold = log.read(0, 4096, false, false).unwrap();
+        assert!(!cold.served_from_hot_tail);
+        assert!(cold.file_slice.is_some());
+        assert!(!cold.batches.is_empty());
+
+        // Timestamp lookup
+        let found = log.find_offset_by_timestamp(1450).unwrap().unwrap();
+        assert!(found.0 >= 1450);
+
+        // Epoch lookup
+        assert_eq!(log.end_offset_for_epoch(1), (1, 10));
+        assert_eq!(log.end_offset_for_epoch(0), (-1, -1));
+    }
+
+    #[test]
+    fn torn_write_crash_recovery_and_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let fault_io = Arc::new(FaultInjectingIo::new());
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 1024 * 1024,
+            hot_tail_cache_bytes: 0,
+            flush_policy: FlushPolicy::Periodic,
+            log_append_time: false,
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg.clone(), fault_io.clone()).unwrap();
+        log.append_raw(make_batch(1000, &[(b"a", Some(b"1"))]), 1, 1000, true)
+            .unwrap();
+        log.append_raw(make_batch(2000, &[(b"b", Some(b"2"))]), 2, 2000, true)
+            .unwrap();
+
+        // Inject torn write (writes 20 bytes and fails)
+        fault_io.set_torn_write_bytes(20);
+        assert!(
+            log.append_raw(make_batch(3000, &[(b"c", Some(b"3"))]), 2, 3000, true)
+                .is_err()
+        );
+        drop(log);
+
+        // Reopen recovers cleanly to offset 2 by truncating partial tail
+        let mut recovered = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo)).unwrap();
+        assert_eq!(recovered.log_end_offset(), 2);
+        assert_eq!(recovered.end_offset_for_epoch(1), (1, 1));
+        assert_eq!(recovered.end_offset_for_epoch(2), (2, 2));
+
+        // Truncate back to offset 1 (simulating follower epoch fence truncation)
+        recovered.truncate_to(1).unwrap();
+        assert_eq!(recovered.log_end_offset(), 1);
+        let r = recovered.read(0, 4096, false, false).unwrap();
+        assert_eq!(r.batches.len(), 1);
+    }
+
+    #[test]
+    fn retention_delete_records_and_log_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 120,
+            hot_tail_cache_bytes: 0,
+            flush_policy: FlushPolicy::Periodic,
+            log_append_time: false,
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo)).unwrap();
+        log.append_raw(make_batch(1000, &[(b"k1", Some(b"v1-old-padding-data"))]), 1, 1000, true)
+            .unwrap();
+        log.append_raw(make_batch(2000, &[(b"k2", None)]), 1, 2000, true) // tombstone
+            .unwrap();
+        log.append_raw(make_batch(3000, &[(b"k1", Some(b"v1-new-padding-data"))]), 1, 3000, true)
+            .unwrap();
+        log.append_raw(make_batch(9000, &[(b"k3", Some(b"active-segment-data"))]), 1, 9000, true)
+            .unwrap();
+        assert!(log.segment_count() >= 3);
+
+        // Compact sealed segments with tombstone retention expired (now=10_000, delete_retention=5000)
+        let stats = log.compact(10_000, 5_000).unwrap();
+        assert!(stats.segments_cleaned >= 2);
+        assert_eq!(stats.tombstones_removed, 1);
+
+        // First sealed segment had k1-old which was superseded by offset 2 -> now empty;
+        // verify offset 2 still reads k1=v1-new
+        let fetched = log.read(2, 4096, false, false).unwrap();
+        let (_, recs) = decode_batch_records(&fetched.batches[0].1).unwrap();
+        assert_eq!(recs[0].value.as_deref(), Some(b"v1-new-padding-data".as_slice()));
+
+        // Enforce retention_ms deleting old sealed segments
+        let deleted = log.enforce_retention(3000, -1, 10_000).unwrap();
+        assert!(deleted >= 1);
+        assert!(log.log_start_offset() > 0);
+    }
+
+    #[test]
+    fn aborted_txn_tracking_and_jbod_storage_manager() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open(
+            vec![dir1.path().to_path_buf(), dir2.path().to_path_buf()],
+            PartitionLogConfig::default(),
+        )
+        .unwrap();
+
+        let tp0 = TopicPartition::new("orders", 0);
+        let tp1 = TopicPartition::new("orders", 1);
+        let p0 = mgr.get_or_create_partition(&tp0).unwrap();
+        let _p1 = mgr.get_or_create_partition(&tp1).unwrap();
+        assert_eq!(mgr.list_partitions().len(), 2);
+
+        {
+            let mut log = p0.write();
+            log.append_raw(make_batch(1000, &[(b"k", Some(b"v"))]), 1, 1000, true)
+                .unwrap();
+            log.record_aborted_txn(AbortedTxn {
+                producer_id: 7,
+                first_offset: 0,
+                last_offset: 0,
+                last_stable_offset: 1,
+            })
+            .unwrap();
+            let res = log.read(0, 4096, true, false).unwrap();
+            assert_eq!(res.aborted_txns.len(), 1);
+            assert_eq!(res.aborted_txns[0].producer_id, 7);
+        }
+
+        mgr.flush_all_and_mark_clean_shutdown().unwrap();
+        assert!(dir1.path().join(".rustkafka_cleanshutdown").exists());
+
+        // Simulate bad disk isolation on dir1
+        let affected = mgr.mark_dir_offline(dir1.path().to_path_buf());
+        assert_eq!(affected.len(), 1);
+        assert!(mgr.is_dir_offline(&dir1.path().to_path_buf()));
+
+        // Reopen discovers persisted partitions cleanly
+        let mgr2 = StorageManager::open(
+            vec![dir1.path().to_path_buf(), dir2.path().to_path_buf()],
+            PartitionLogConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(mgr2.list_partitions().len(), 2);
+        mgr2.delete_partition(&tp1).unwrap();
+        assert_eq!(mgr2.list_partitions().len(), 1);
+    }
+
+    #[test]
+    fn indexes_persistence_follower_append_and_io_faults() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = PosixIo;
+
+        // OffsetIndex & TimeIndex load/roundtrip
+        let mut oidx = OffsetIndex::new(10);
+        assert!(oidx.is_empty());
+        oidx.append(10, 0).unwrap();
+        oidx.append(20, 500).unwrap();
+        oidx.append(30, 1200).unwrap();
+        assert_eq!(oidx.len(), 3);
+        assert_eq!(oidx.lookup(25), 500);
+        let idx_p = dir.path().join("000.index");
+        io.write_all_overwrite(&idx_p, &oidx.encode_all()).unwrap();
+        let loaded_o = OffsetIndex::load(10, &idx_p, &io).unwrap();
+        assert_eq!(loaded_o.lookup(30), 1200);
+
+        let mut tidx = TimeIndex::new(10);
+        tidx.append(1000, 10);
+        tidx.append(2000, 20);
+        assert_eq!(tidx.max_timestamp(), Some((2000, 20)));
+        let tidx_p = dir.path().join("000.timeindex");
+        io.write_all_overwrite(&tidx_p, &tidx.encode_all()).unwrap();
+        let loaded_t = TimeIndex::load(10, &tidx_p, &io).unwrap();
+        assert_eq!(loaded_t.lookup(1500), Some((2000, 20)));
+
+        // Follower append & delete_records_before
+        let log_dir = tempfile::tempdir().unwrap();
+        let mut follower_log =
+            PartitionLog::open(log_dir.path(), PartitionLogConfig::default(), Arc::new(PosixIo))
+                .unwrap();
+        let b0 = make_batch(1000, &[(b"k", Some(b"v0"))]);
+        let (_, patched0) = rk_protocol::validate_and_patch_batch(&b0, 0, 1, None).unwrap();
+        assert_eq!(follower_log.append_follower_batches(patched0).unwrap(), 1);
+        follower_log.set_high_watermark(1);
+        assert_eq!(follower_log.delete_records_before(1).unwrap(), 1);
+        // Out-of-range follower offset rejected
+        assert!(follower_log.append_follower_batches(b0).is_err());
+
+        // FaultInjectingIo error paths
+        let fio = FaultInjectingIo::new();
+        let fp = dir.path().join("fault.bin");
+        fio.append_vectored(&fp, &[b"ok"]).unwrap();
+        assert_eq!(fio.file_len(&fp).unwrap(), 2);
+        fio.set_fail_writes(true);
+        assert!(fio.append_vectored(&fp, &[b"x"]).is_err());
+        assert!(fio.write_all_overwrite(&fp, b"x").is_err());
+        fio.set_fail_writes(false);
+        fio.set_fail_sync(true);
+        assert!(fio.sync_file(&fp).is_err());
+        fio.set_fail_sync(false);
+        fio.sync_file(&fp).unwrap();
+    }
+}

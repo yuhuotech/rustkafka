@@ -1,0 +1,551 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use rk_common::{ErrorCode, LeaderEpoch, Offset, RkError, RkResult, TimestampMs};
+use rk_config::FlushPolicy;
+use rk_protocol::{RecordBatchHeader, split_raw_batches, validate_and_patch_batch};
+
+use crate::compaction::{CompactionStats, compact_sealed_segments};
+use crate::hot_tail::HotTailRing;
+use crate::index::{AbortedTxn, LeaderEpochIndex};
+use crate::io::{FileSlice, StorageIo};
+use crate::segment::Segment;
+
+#[derive(Debug, Clone)]
+pub struct PartitionLogConfig {
+    pub segment_size_bytes: u64,
+    pub hot_tail_cache_bytes: usize,
+    pub flush_policy: FlushPolicy,
+    pub log_append_time: bool,
+}
+
+impl Default for PartitionLogConfig {
+    fn default() -> Self {
+        Self {
+            segment_size_bytes: 64 * 1024 * 1024,
+            hot_tail_cache_bytes: 4 * 1024 * 1024,
+            flush_policy: FlushPolicy::Periodic,
+            log_append_time: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppendResult {
+    pub base_offset: Offset,
+    pub next_offset: Offset,
+    pub log_append_time: TimestampMs,
+    pub records_appended: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchLogResult {
+    pub batches: Vec<(RecordBatchHeader, Bytes)>,
+    pub aborted_txns: Vec<AbortedTxn>,
+    pub high_watermark: Offset,
+    pub log_start_offset: Offset,
+    pub served_from_hot_tail: bool,
+    pub file_slice: Option<FileSlice>,
+}
+
+/// Partition append-only log managing active & sealed segments, hot-tail cache,
+/// epoch checkpointing, retention deletion, and log compaction.
+#[derive(Debug)]
+pub struct PartitionLog {
+    dir: PathBuf,
+    io: Arc<dyn StorageIo>,
+    config: PartitionLogConfig,
+    segments: BTreeMap<Offset, Segment>,
+    log_start_offset: Offset,
+    high_watermark: Offset,
+    last_stable_offset: Offset,
+    epoch_index: LeaderEpochIndex,
+    hot_tail: HotTailRing,
+}
+
+impl PartitionLog {
+    pub fn open(
+        dir: impl AsRef<Path>,
+        config: PartitionLogConfig,
+        io: Arc<dyn StorageIo>,
+    ) -> RkResult<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        io.create_dir_all(&dir)?;
+
+        let mut base_offsets = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if let Some(stem) = s.strip_suffix(".log")
+                && let Ok(base) = stem.parse::<Offset>()
+            {
+                base_offsets.push(base);
+            }
+        }
+        base_offsets.sort_unstable();
+
+        let mut segments = BTreeMap::new();
+        if base_offsets.is_empty() {
+            let seg = Segment::create(&dir, 0, io.as_ref())?;
+            segments.insert(0, seg);
+        } else {
+            for base in base_offsets {
+                let seg = Segment::open_and_recover(&dir, base, io.as_ref())?;
+                segments.insert(base, seg);
+            }
+        }
+
+        let log_start_offset = *segments.keys().next().unwrap_or(&0);
+        let leo = segments
+            .values()
+            .next_back()
+            .map(|s| s.next_offset)
+            .unwrap_or(0);
+        let epoch_path = dir.join("leader-epoch-checkpoint");
+        let epoch_index = LeaderEpochIndex::load(&epoch_path, io.as_ref())?;
+        let hot_tail = HotTailRing::new(config.hot_tail_cache_bytes);
+
+        Ok(Self {
+            dir,
+            io,
+            config,
+            segments,
+            log_start_offset,
+            high_watermark: leo,
+            last_stable_offset: leo,
+            epoch_index,
+            hot_tail,
+        })
+    }
+
+    pub fn log_start_offset(&self) -> Offset {
+        self.log_start_offset
+    }
+
+    pub fn log_end_offset(&self) -> Offset {
+        self.segments
+            .values()
+            .next_back()
+            .map(|s| s.next_offset)
+            .unwrap_or(self.log_start_offset)
+    }
+
+    pub fn high_watermark(&self) -> Offset {
+        self.high_watermark
+    }
+
+    pub fn last_stable_offset(&self) -> Offset {
+        self.last_stable_offset
+    }
+
+    pub fn set_high_watermark(&mut self, hw: Offset) {
+        let leo = self.log_end_offset();
+        self.high_watermark = hw.clamp(self.log_start_offset, leo);
+        if self.last_stable_offset < self.high_watermark {
+            self.last_stable_offset = self.high_watermark;
+        }
+    }
+
+    pub fn set_last_stable_offset(&mut self, lso: Offset) {
+        self.last_stable_offset = lso.clamp(self.log_start_offset, self.high_watermark);
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    pub fn total_size_bytes(&self) -> u64 {
+        self.segments.values().map(|s| s.size_bytes).sum()
+    }
+
+    pub fn end_offset_for_epoch(&self, epoch: LeaderEpoch) -> (LeaderEpoch, Offset) {
+        self.epoch_index.end_offset_for(epoch, self.log_end_offset())
+    }
+
+    /// Appends one or more wire RecordBatch v2 frames as an atomic group commit,
+    /// assigning monotonically increasing offsets and updating epoch & hot-tail cache.
+    pub fn append_raw(
+        &mut self,
+        raw_payload: Bytes,
+        leader_epoch: LeaderEpoch,
+        now_ms: TimestampMs,
+        advance_hw_immediately: bool,
+    ) -> RkResult<AppendResult> {
+        let incoming = split_raw_batches(raw_payload)?;
+        if incoming.is_empty() {
+            return Err(RkError::kafka(
+                ErrorCode::InvalidRecord,
+                "empty record batch payload",
+            ));
+        }
+
+        let first_offset = self.log_end_offset();
+        let mut cursor_offset = first_offset;
+        let mut total_records = 0i32;
+        let mut patched = Vec::with_capacity(incoming.len());
+        let log_ts = if self.config.log_append_time {
+            Some(now_ms)
+        } else {
+            None
+        };
+
+        for (_, raw_frame) in incoming {
+            let (hdr, frame) =
+                validate_and_patch_batch(&raw_frame, cursor_offset, leader_epoch, log_ts)?;
+            cursor_offset = hdr.next_offset();
+            total_records += hdr.records_count;
+            patched.push((hdr, frame));
+        }
+
+        // Roll segment if active segment would exceed segment_size_bytes
+        let incoming_bytes: u64 = patched.iter().map(|(_, b)| b.len() as u64).sum();
+        let need_roll = self
+            .segments
+            .values()
+            .next_back()
+            .is_some_and(|s| s.size_bytes > 0 && s.size_bytes + incoming_bytes > self.config.segment_size_bytes);
+        if need_roll {
+            let new_seg = Segment::create(&self.dir, first_offset, self.io.as_ref())?;
+            self.segments.insert(first_offset, new_seg);
+        }
+
+        if self.epoch_index.assign(leader_epoch, first_offset) {
+            self.epoch_index
+                .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
+        }
+
+        let sync = matches!(self.config.flush_policy, FlushPolicy::StrictSync);
+        let active = self
+            .segments
+            .values_mut()
+            .next_back()
+            .ok_or_else(|| RkError::Internal("no active segment".into()))?;
+        active.append_batches(&patched, self.io.as_ref(), sync)?;
+
+        for (hdr, frame) in patched {
+            self.hot_tail.push(hdr, frame);
+        }
+
+        if advance_hw_immediately {
+            self.high_watermark = cursor_offset;
+            self.last_stable_offset = cursor_offset;
+        }
+
+        Ok(AppendResult {
+            base_offset: first_offset,
+            next_offset: cursor_offset,
+            log_append_time: log_ts.unwrap_or(-1),
+            records_appended: total_records,
+        })
+    }
+
+    /// Appends already-offset-assigned batches from a Leader on a Follower replica.
+    pub fn append_follower_batches(&mut self, raw_payload: Bytes) -> RkResult<Offset> {
+        let batches = split_raw_batches(raw_payload)?;
+        if batches.is_empty() {
+            return Ok(self.log_end_offset());
+        }
+        let first_hdr = batches[0].0;
+        let expected_leo = self.log_end_offset();
+        if first_hdr.base_offset != expected_leo {
+            return Err(RkError::kafka(
+                ErrorCode::OffsetOutOfRange,
+                format!(
+                    "follower append offset mismatch: got {}, expected {expected_leo}",
+                    first_hdr.base_offset
+                ),
+            ));
+        }
+
+        let incoming_bytes: u64 = batches.iter().map(|(_, b)| b.len() as u64).sum();
+        let need_roll = self
+            .segments
+            .values()
+            .next_back()
+            .is_some_and(|s| s.size_bytes > 0 && s.size_bytes + incoming_bytes > self.config.segment_size_bytes);
+        if need_roll {
+            let new_seg = Segment::create(&self.dir, first_hdr.base_offset, self.io.as_ref())?;
+            self.segments.insert(first_hdr.base_offset, new_seg);
+        }
+
+        for (hdr, _) in &batches {
+            if self
+                .epoch_index
+                .assign(hdr.partition_leader_epoch, hdr.base_offset)
+            {
+                self.epoch_index
+                    .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
+            }
+        }
+
+        let sync = matches!(self.config.flush_policy, FlushPolicy::StrictSync);
+        let active = self
+            .segments
+            .values_mut()
+            .next_back()
+            .ok_or_else(|| RkError::Internal("no active segment".into()))?;
+        active.append_batches(&batches, self.io.as_ref(), sync)?;
+        for (hdr, frame) in &batches {
+            self.hot_tail.push(*hdr, frame.clone());
+        }
+        Ok(self.log_end_offset())
+    }
+
+    /// Reads batches starting at `fetch_offset`, bounded by `max_offset` (HW, LSO, or LEO for followers).
+    pub fn read(
+        &self,
+        fetch_offset: Offset,
+        max_bytes: usize,
+        read_committed: bool,
+        is_follower: bool,
+    ) -> RkResult<FetchLogResult> {
+        let leo = self.log_end_offset();
+        if fetch_offset < self.log_start_offset || fetch_offset > leo {
+            return Err(RkError::kafka(
+                ErrorCode::OffsetOutOfRange,
+                format!(
+                    "requested offset {fetch_offset} outside [{}, {leo}]",
+                    self.log_start_offset
+                ),
+            ));
+        }
+
+        let upper_offset = if is_follower {
+            leo
+        } else if read_committed {
+            self.last_stable_offset
+        } else {
+            self.high_watermark
+        };
+
+        if fetch_offset >= upper_offset {
+            return Ok(FetchLogResult {
+                batches: Vec::new(),
+                aborted_txns: Vec::new(),
+                high_watermark: self.high_watermark,
+                log_start_offset: self.log_start_offset,
+                served_from_hot_tail: true,
+                file_slice: None,
+            });
+        }
+
+        let aborted_txns = if read_committed {
+            self.collect_aborted_txns(fetch_offset, upper_offset)
+        } else {
+            Vec::new()
+        };
+
+        // Fast path: serve real-time consumers directly from hot-tail RAM ring
+        if let Some(cached) = self.hot_tail.read_from(fetch_offset, upper_offset, max_bytes) {
+            return Ok(FetchLogResult {
+                batches: cached,
+                aborted_txns,
+                high_watermark: self.high_watermark,
+                log_start_offset: self.log_start_offset,
+                served_from_hot_tail: true,
+                file_slice: None,
+            });
+        }
+
+        // Cold path: locate segment via BTreeMap range and read (returning FileSlice for sendfile)
+        let seg = self
+            .segments
+            .range(..=fetch_offset)
+            .next_back()
+            .map(|(_, s)| s)
+            .ok_or_else(|| RkError::kafka(ErrorCode::OffsetOutOfRange, "segment not found"))?;
+        let res = seg.read_range(fetch_offset, upper_offset, max_bytes, self.io.as_ref())?;
+        Ok(FetchLogResult {
+            batches: res.batches,
+            aborted_txns,
+            high_watermark: self.high_watermark,
+            log_start_offset: self.log_start_offset,
+            served_from_hot_tail: false,
+            file_slice: res.file_slice,
+        })
+    }
+
+    pub fn record_aborted_txn(&mut self, txn: AbortedTxn) -> RkResult<()> {
+        if let Some((_, seg)) = self.segments.range_mut(..=txn.last_offset).next_back() {
+            seg.record_aborted_txn(txn, self.io.as_ref())?;
+        }
+        Ok(())
+    }
+
+    fn collect_aborted_txns(&self, fetch_offset: Offset, upper_offset: Offset) -> Vec<AbortedTxn> {
+        let mut out = Vec::new();
+        for seg in self.segments.values() {
+            if seg.next_offset <= fetch_offset {
+                continue;
+            }
+            if seg.base_offset >= upper_offset {
+                break;
+            }
+            out.extend(seg.txn_index.collect(fetch_offset, upper_offset));
+        }
+        out
+    }
+
+    pub fn find_offset_by_timestamp(&self, target_ts: TimestampMs) -> RkResult<Option<(TimestampMs, Offset)>> {
+        for seg in self.segments.values() {
+            if let Some(found) = seg.find_offset_by_timestamp(target_ts, self.io.as_ref())? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Truncates the log back to `target_offset` (used by follower epoch fencing on leader change).
+    pub fn truncate_to(&mut self, target_offset: Offset) -> RkResult<()> {
+        if target_offset >= self.log_end_offset() {
+            return Ok(());
+        }
+        let target_offset = target_offset.max(self.log_start_offset);
+
+        let to_remove: Vec<Offset> = self
+            .segments
+            .keys()
+            .copied()
+            .filter(|&base| base > target_offset || (base == target_offset && self.segments.len() > 1 && base > self.log_start_offset))
+            .collect();
+        for base in to_remove {
+            if let Some(seg) = self.segments.remove(&base) {
+                seg.delete_files(self.io.as_ref())?;
+            }
+        }
+        if let Some((_, active)) = self.segments.iter_mut().next_back() {
+            active.truncate_to(target_offset, self.io.as_ref())?;
+        }
+        self.hot_tail.truncate_from(target_offset);
+        self.epoch_index.truncate_from_end(target_offset);
+        self.epoch_index
+            .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
+        let leo = self.log_end_offset();
+        self.high_watermark = self.high_watermark.min(leo);
+        self.last_stable_offset = self.last_stable_offset.min(self.high_watermark);
+        Ok(())
+    }
+
+    /// Advances `log_start_offset` (for `DeleteRecords`) and deletes fully superseded sealed segments.
+    pub fn delete_records_before(&mut self, new_start_offset: Offset) -> RkResult<Offset> {
+        let clamped = new_start_offset.clamp(self.log_start_offset, self.high_watermark);
+        self.log_start_offset = clamped;
+        let active_base = *self.segments.keys().next_back().unwrap_or(&0);
+        let deletable: Vec<Offset> = self
+            .segments
+            .iter()
+            .filter(|(base, seg)| **base < active_base && seg.next_offset <= clamped)
+            .map(|(base, _)| *base)
+            .collect();
+        for base in deletable {
+            if let Some(seg) = self.segments.remove(&base) {
+                seg.delete_files(self.io.as_ref())?;
+            }
+        }
+        Ok(self.log_start_offset)
+    }
+
+    /// Enforces time-based (`retention_ms`) and size-based (`retention_bytes`) segment deletion.
+    pub fn enforce_retention(
+        &mut self,
+        retention_ms: i64,
+        retention_bytes: i64,
+        now_ms: TimestampMs,
+    ) -> RkResult<usize> {
+        let mut deleted = 0usize;
+        let active_base = *self.segments.keys().next_back().unwrap_or(&0);
+
+        if retention_ms >= 0 {
+            let expired: Vec<Offset> = self
+                .segments
+                .iter()
+                .filter(|(base, seg)| {
+                    **base < active_base
+                        && (seg.size_bytes == 0
+                            || (seg.max_timestamp >= 0
+                                && now_ms.saturating_sub(seg.max_timestamp) > retention_ms))
+                })
+                .map(|(base, _)| *base)
+                .collect();
+            for base in expired {
+                if let Some(seg) = self.segments.remove(&base) {
+                    seg.delete_files(self.io.as_ref())?;
+                    deleted += 1;
+                }
+            }
+        }
+
+        if retention_bytes >= 0 {
+            let limit = retention_bytes as u64;
+            while self.total_size_bytes() > limit && self.segments.len() > 1 {
+                let oldest_base = *self.segments.keys().next().unwrap();
+                if oldest_base >= active_base {
+                    break;
+                }
+                if let Some(seg) = self.segments.remove(&oldest_base) {
+                    seg.delete_files(self.io.as_ref())?;
+                    deleted += 1;
+                }
+            }
+        }
+
+        if let Some(&first_base) = self.segments.keys().next() {
+            self.log_start_offset = self.log_start_offset.max(first_base);
+        }
+        Ok(deleted)
+    }
+
+    /// Runs Log Compaction over all sealed segments (never touching the active open segment).
+    pub fn compact(
+        &mut self,
+        now_ms: TimestampMs,
+        delete_retention_ms: i64,
+    ) -> RkResult<CompactionStats> {
+        if self.segments.len() <= 1 {
+            return Ok(CompactionStats {
+                segments_cleaned: 0,
+                records_in: 0,
+                records_out: 0,
+                tombstones_removed: 0,
+            });
+        }
+        let active_base = *self.segments.keys().next_back().unwrap();
+        let active_seg = self.segments.remove(&active_base).unwrap();
+        let mut sealed: Vec<Segment> = self.segments.values().map(|s| s.base_offset).collect::<Vec<_>>()
+            .into_iter()
+            .filter_map(|b| self.segments.remove(&b))
+            .collect();
+
+        let stats = compact_sealed_segments(
+            &self.dir,
+            &mut sealed,
+            now_ms,
+            delete_retention_ms,
+            self.io.as_ref(),
+        )?;
+
+        for s in sealed {
+            if s.size_bytes == 0 {
+                s.delete_files(self.io.as_ref())?;
+            } else {
+                self.segments.insert(s.base_offset, s);
+            }
+        }
+        self.segments.insert(active_base, active_seg);
+        if let Some(&first_base) = self.segments.keys().next() {
+            self.log_start_offset = self.log_start_offset.max(first_base);
+        }
+        self.hot_tail.clear();
+        Ok(stats)
+    }
+
+    pub fn flush(&self) -> RkResult<()> {
+        if let Some(active) = self.segments.values().next_back() {
+            active.sync(self.io.as_ref())?;
+        }
+        Ok(())
+    }
+}

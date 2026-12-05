@@ -1,0 +1,25 @@
+[package]
+name = "rk-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[build-dependencies]
+rk-protocol-gen = { workspace = true }
+
+[dependencies]
+bytes = { workspace = true }
+crc32c = { workspace = true }
+flate2 = { workspace = true }
+lz4_flex = { workspace = true }
+rk-common = { workspace = true }
+snap = { workspace = true }
+uuid = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

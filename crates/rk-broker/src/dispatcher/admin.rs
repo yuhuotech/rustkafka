@@ -1,0 +1,1281 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use rand::RngCore;
+use rk_common::{ErrorCode, TopicPartition};
+use rk_metadata::{
+    AclBinding, AclFilter, ClientQuotaEntry, DelegationTokenRecord, MetadataApplyResult,
+    MetadataCommand,
+};
+use rk_protocol::messages::alter_client_quotas_request::AlterClientQuotasRequest;
+use rk_protocol::messages::alter_client_quotas_response::{
+    AlterClientQuotasResponse, EntityData as AlterQuotaEntity, EntryData as AlterQuotaEntryResp,
+};
+use rk_protocol::messages::alter_configs_request::AlterConfigsRequest;
+use rk_protocol::messages::alter_configs_response::{
+    AlterConfigsResourceResponse, AlterConfigsResponse,
+};
+use rk_protocol::messages::alter_partition_reassignments_request::AlterPartitionReassignmentsRequest;
+use rk_protocol::messages::alter_partition_reassignments_response::{
+    AlterPartitionReassignmentsResponse, ReassignablePartitionResponse, ReassignableTopicResponse,
+};
+use rk_protocol::messages::alter_user_scram_credentials_request::AlterUserScramCredentialsRequest;
+use rk_protocol::messages::alter_user_scram_credentials_response::{
+    AlterUserScramCredentialsResponse, AlterUserScramCredentialsResult,
+};
+use rk_protocol::messages::create_acls_request::CreateAclsRequest;
+use rk_protocol::messages::create_acls_response::{AclCreationResult, CreateAclsResponse};
+use rk_protocol::messages::create_delegation_token_request::CreateDelegationTokenRequest;
+use rk_protocol::messages::create_delegation_token_response::CreateDelegationTokenResponse;
+use rk_protocol::messages::create_partitions_request::CreatePartitionsRequest;
+use rk_protocol::messages::create_partitions_response::{
+    CreatePartitionsResponse, CreatePartitionsTopicResult,
+};
+use rk_protocol::messages::create_topics_request::CreateTopicsRequest;
+use rk_protocol::messages::create_topics_response::{CreatableTopicResult, CreateTopicsResponse};
+use rk_protocol::messages::delete_acls_request::DeleteAclsRequest;
+use rk_protocol::messages::delete_acls_response::{
+    DeleteAclsFilterResult, DeleteAclsMatchingAcl, DeleteAclsResponse,
+};
+use rk_protocol::messages::delete_topics_request::DeleteTopicsRequest;
+use rk_protocol::messages::delete_topics_response::{DeletableTopicResult, DeleteTopicsResponse};
+use rk_protocol::messages::describe_acls_request::DescribeAclsRequest;
+use rk_protocol::messages::describe_acls_response::{
+    AclDescription, DescribeAclsResource, DescribeAclsResponse,
+};
+use rk_protocol::messages::describe_client_quotas_request::DescribeClientQuotasRequest;
+use rk_protocol::messages::describe_client_quotas_response::{
+    DescribeClientQuotasResponse, EntityData as DescQuotaEntity, EntryData as DescQuotaEntry,
+    ValueData as DescQuotaValue,
+};
+use rk_protocol::messages::describe_configs_request::DescribeConfigsRequest;
+use rk_protocol::messages::describe_configs_response::{
+    DescribeConfigsResourceResult, DescribeConfigsResponse, DescribeConfigsResult,
+};
+use rk_protocol::messages::describe_delegation_token_request::DescribeDelegationTokenRequest;
+use rk_protocol::messages::describe_delegation_token_response::{
+    DescribeDelegationTokenResponse, DescribedDelegationToken, DescribedDelegationTokenRenewer,
+};
+use rk_protocol::messages::describe_user_scram_credentials_request::DescribeUserScramCredentialsRequest;
+use rk_protocol::messages::describe_user_scram_credentials_response::{
+    CredentialInfo, DescribeUserScramCredentialsResponse, DescribeUserScramCredentialsResult,
+};
+use rk_protocol::messages::elect_leaders_request::ElectLeadersRequest;
+use rk_protocol::messages::elect_leaders_response::{
+    ElectLeadersResponse, PartitionResult as ElectPartRes, ReplicaElectionResult,
+};
+use rk_protocol::messages::expire_delegation_token_request::ExpireDelegationTokenRequest;
+use rk_protocol::messages::expire_delegation_token_response::ExpireDelegationTokenResponse;
+use rk_protocol::messages::incremental_alter_configs_request::IncrementalAlterConfigsRequest;
+use rk_protocol::messages::incremental_alter_configs_response::{
+    AlterConfigsResourceResponse as IncAlterRes, IncrementalAlterConfigsResponse,
+};
+use rk_protocol::messages::list_partition_reassignments_response::{
+    ListPartitionReassignmentsResponse, OngoingPartitionReassignment, OngoingTopicReassignment,
+};
+use rk_protocol::messages::renew_delegation_token_request::RenewDelegationTokenRequest;
+use rk_protocol::messages::renew_delegation_token_response::RenewDelegationTokenResponse;
+use rk_protocol::messages::sasl_authenticate_request::SaslAuthenticateRequest;
+use rk_protocol::messages::sasl_authenticate_response::SaslAuthenticateResponse;
+use rk_protocol::messages::sasl_handshake_request::SaslHandshakeRequest;
+use rk_protocol::messages::sasl_handshake_response::SaslHandshakeResponse;
+use rk_security::{
+    OP_CREATE, OP_DELETE, RESOURCE_CLUSTER, RESOURCE_TOPIC, SaslMechanism, ScramServerSession,
+    authenticate_oauthbearer, authenticate_plain, build_scram_credential_from_salted,
+};
+use uuid::Uuid;
+
+use crate::broker::BrokerInner;
+use crate::connection::ConnectionContext;
+
+pub async fn handle_create_topics(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: CreateTopicsRequest,
+) -> CreateTopicsResponse {
+    let meta = inner.metadata_cache.load();
+    let cluster_ok = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_CREATE,
+        &meta.acls,
+    );
+    let active_count = meta.active_brokers().len().max(1) as i16;
+    let mut results = Vec::with_capacity(req.topics.len());
+
+    for t in req.topics {
+        if !cluster_ok {
+            results.push(CreatableTopicResult {
+                name: t.name,
+                error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                error_message: Some("not authorized to create topics".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        let num_partitions = if t.num_partitions <= 0 && t.assignments.is_empty() {
+            inner.config.defaults.num_partitions
+        } else {
+            t.num_partitions
+        };
+        let rf = if t.replication_factor <= 0 && t.assignments.is_empty() {
+            inner.config.defaults.replication_factor.min(active_count)
+        } else {
+            t.replication_factor
+        };
+        let manual = if t.assignments.is_empty() {
+            None
+        } else {
+            let mut m = BTreeMap::new();
+            for a in t.assignments {
+                m.insert(a.partition_index, a.broker_ids);
+            }
+            Some(m)
+        };
+        let mut configs = BTreeMap::new();
+        for c in t.configs {
+            if let Some(val) = c.value {
+                configs.insert(c.name, val);
+            }
+        }
+
+        if req.validate_only {
+            let err = if meta.topics.contains_key(&t.name) {
+                ErrorCode::TopicAlreadyExists
+            } else {
+                ErrorCode::None
+            };
+            results.push(CreatableTopicResult {
+                name: t.name,
+                error_code: err.code(),
+                num_partitions,
+                replication_factor: rf,
+                ..Default::default()
+            });
+            continue;
+        }
+
+        let tid = Uuid::new_v4();
+        let cmd = MetadataCommand::CreateTopic {
+            name: t.name.clone(),
+            topic_id: tid,
+            num_partitions,
+            replication_factor: rf,
+            manual_assignments: manual,
+            configs,
+            is_internal: t.name.starts_with("__"),
+        };
+        match inner.raft.propose(cmd).await {
+            Ok(MetadataApplyResult::TopicCreated(created_id)) => {
+                // Pre-create local partition log directories for immediate readiness
+                let updated = inner.metadata_cache.load();
+                if let Some(tmeta) = updated.topics.get(&t.name) {
+                    for p in tmeta.partitions.values() {
+                        if p.replicas.contains(&inner.config.node_id) {
+                            let _ = inner
+                                .storage
+                                .get_or_create_partition(&TopicPartition::new(&t.name, p.partition_id));
+                        }
+                    }
+                }
+                results.push(CreatableTopicResult {
+                    name: t.name,
+                    topic_id: created_id,
+                    error_code: ErrorCode::None.code(),
+                    num_partitions,
+                    replication_factor: rf,
+                    ..Default::default()
+                });
+            }
+            Ok(MetadataApplyResult::Error(code, msg)) => {
+                results.push(CreatableTopicResult {
+                    name: t.name,
+                    error_code: code.code(),
+                    error_message: Some(msg),
+                    ..Default::default()
+                });
+            }
+            Ok(_) => {
+                results.push(CreatableTopicResult {
+                    name: t.name,
+                    topic_id: tid,
+                    error_code: ErrorCode::None.code(),
+                    num_partitions,
+                    replication_factor: rf,
+                    ..Default::default()
+                });
+            }
+            Err(e) => {
+                results.push(CreatableTopicResult {
+                    name: t.name,
+                    error_code: e.to_error_code().code(),
+                    error_message: Some(e.to_string()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    CreateTopicsResponse {
+        throttle_time_ms: 0,
+        topics: results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_delete_topics(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: DeleteTopicsRequest,
+) -> DeleteTopicsResponse {
+    let meta = inner.metadata_cache.load();
+    let targets: Vec<(Option<String>, Uuid)> = if !req.topics.is_empty() {
+        req.topics.into_iter().map(|t| (t.name, t.topic_id)).collect()
+    } else {
+        req.topic_names
+            .into_iter()
+            .map(|n| (Some(n), Uuid::nil()))
+            .collect()
+    };
+
+    let mut responses = Vec::with_capacity(targets.len());
+    for (opt_name, tid) in targets {
+        let resolved_name = opt_name
+            .clone()
+            .or_else(|| meta.topic_by_id(&tid).map(|t| t.name.clone()));
+        let Some(name) = resolved_name else {
+            responses.push(DeletableTopicResult {
+                name: opt_name,
+                topic_id: tid,
+                error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                ..Default::default()
+            });
+            continue;
+        };
+
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &name,
+            OP_DELETE,
+            &meta.acls,
+        ) {
+            responses.push(DeletableTopicResult {
+                name: Some(name),
+                topic_id: tid,
+                error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                ..Default::default()
+            });
+            continue;
+        }
+
+        let old_parts: Vec<i32> = meta
+            .topics
+            .get(&name)
+            .map(|t| t.partitions.keys().copied().collect())
+            .unwrap_or_default();
+        let resolved_id = meta
+            .topics
+            .get(&name)
+            .map(|t| t.topic_id)
+            .unwrap_or(tid);
+
+        match inner
+            .raft
+            .propose(MetadataCommand::DeleteTopic { name: name.clone() })
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) => {
+                for pid in old_parts {
+                    let tp = TopicPartition::new(&name, pid);
+                    let _ = inner.storage.delete_partition(&tp);
+                    inner.leader_states.remove(&tp);
+                    inner.producer_states.remove(&tp);
+                }
+                responses.push(DeletableTopicResult {
+                    name: Some(name),
+                    topic_id: resolved_id,
+                    error_code: ErrorCode::None.code(),
+                    ..Default::default()
+                });
+            }
+            Ok(MetadataApplyResult::Error(code, msg)) => {
+                responses.push(DeletableTopicResult {
+                    name: Some(name),
+                    topic_id: resolved_id,
+                    error_code: code.code(),
+                    error_message: Some(msg),
+                    ..Default::default()
+                });
+            }
+            _ => {
+                responses.push(DeletableTopicResult {
+                    name: Some(name),
+                    topic_id: resolved_id,
+                    error_code: ErrorCode::UnknownServerError.code(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    DeleteTopicsResponse {
+        throttle_time_ms: 0,
+        responses,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_create_partitions(
+    inner: &Arc<BrokerInner>,
+    req: CreatePartitionsRequest,
+) -> CreatePartitionsResponse {
+    let mut results = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        if req.validate_only {
+            results.push(CreatePartitionsTopicResult {
+                name: t.name,
+                error_code: ErrorCode::None.code(),
+                ..Default::default()
+            });
+            continue;
+        }
+        match inner
+            .raft
+            .propose(MetadataCommand::CreatePartitions {
+                topic: t.name.clone(),
+                new_total_count: t.count,
+            })
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) => results.push(CreatePartitionsTopicResult {
+                name: t.name,
+                error_code: ErrorCode::None.code(),
+                ..Default::default()
+            }),
+            Ok(MetadataApplyResult::Error(code, msg)) => results.push(CreatePartitionsTopicResult {
+                name: t.name,
+                error_code: code.code(),
+                error_message: Some(msg),
+                ..Default::default()
+            }),
+            Err(e) => results.push(CreatePartitionsTopicResult {
+                name: t.name,
+                error_code: e.to_error_code().code(),
+                error_message: Some(e.to_string()),
+                ..Default::default()
+            }),
+            _ => results.push(CreatePartitionsTopicResult {
+                name: t.name,
+                error_code: ErrorCode::None.code(),
+                ..Default::default()
+            }),
+        }
+    }
+    CreatePartitionsResponse {
+        throttle_time_ms: 0,
+        results,
+        ..Default::default()
+    }
+}
+
+pub fn handle_describe_configs(
+    inner: &Arc<BrokerInner>,
+    req: DescribeConfigsRequest,
+) -> DescribeConfigsResponse {
+    let meta = inner.metadata_cache.load();
+    let mut results = Vec::with_capacity(req.resources.len());
+    for r in req.resources {
+        let map_opt: Option<&BTreeMap<String, String>> = match r.resource_type {
+            2 => meta.topics.get(&r.resource_name).map(|t| &t.configs),
+            4 => r
+                .resource_name
+                .parse::<i32>()
+                .ok()
+                .and_then(|id| meta.broker_configs.get(&id)),
+            _ => None,
+        };
+        let configs = match map_opt {
+            Some(map) => map
+                .iter()
+                .filter(|(k, _)| {
+                    r.configuration_keys
+                        .as_ref()
+                        .is_none_or(|keys| keys.iter().any(|wanted| wanted == *k))
+                })
+                .map(|(k, v)| DescribeConfigsResourceResult {
+                    name: k.clone(),
+                    value: Some(v.clone()),
+                    read_only: false,
+                    is_default: false,
+                    config_source: 1,
+                    is_sensitive: false,
+                    ..Default::default()
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let err = if r.resource_type == 2 && !meta.topics.contains_key(&r.resource_name) {
+            ErrorCode::UnknownTopicOrPartition.code()
+        } else {
+            ErrorCode::None.code()
+        };
+        results.push(DescribeConfigsResult {
+            error_code: err,
+            resource_type: r.resource_type,
+            resource_name: r.resource_name,
+            configs,
+            ..Default::default()
+        });
+    }
+    DescribeConfigsResponse {
+        throttle_time_ms: 0,
+        results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_alter_configs(
+    inner: &Arc<BrokerInner>,
+    req: AlterConfigsRequest,
+) -> AlterConfigsResponse {
+    let mut responses = Vec::with_capacity(req.resources.len());
+    for r in req.resources {
+        let mut updates = BTreeMap::new();
+        for c in r.configs {
+            if let Some(v) = c.value {
+                updates.insert(c.name, v);
+            }
+        }
+        let code = if req.validate_only {
+            ErrorCode::None.code()
+        } else {
+            apply_config_cmd(inner, r.resource_type, &r.resource_name, updates, vec![]).await
+        };
+        responses.push(AlterConfigsResourceResponse {
+            error_code: code,
+            resource_type: r.resource_type,
+            resource_name: r.resource_name,
+            ..Default::default()
+        });
+    }
+    AlterConfigsResponse {
+        throttle_time_ms: 0,
+        responses,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_incremental_alter_configs(
+    inner: &Arc<BrokerInner>,
+    req: IncrementalAlterConfigsRequest,
+) -> IncrementalAlterConfigsResponse {
+    let mut responses = Vec::with_capacity(req.resources.len());
+    for r in req.resources {
+        let mut updates = BTreeMap::new();
+        let mut deletes = Vec::new();
+        for c in r.configs {
+            match c.config_operation {
+                0 => {
+                    if let Some(v) = c.value {
+                        updates.insert(c.name, v);
+                    }
+                }
+                1 => deletes.push(c.name),
+                _ => {
+                    if let Some(v) = c.value {
+                        updates.insert(c.name, v);
+                    }
+                }
+            }
+        }
+        let code = if req.validate_only {
+            ErrorCode::None.code()
+        } else {
+            apply_config_cmd(inner, r.resource_type, &r.resource_name, updates, deletes).await
+        };
+        responses.push(IncAlterRes {
+            error_code: code,
+            resource_type: r.resource_type,
+            resource_name: r.resource_name,
+            ..Default::default()
+        });
+    }
+    IncrementalAlterConfigsResponse {
+        throttle_time_ms: 0,
+        responses,
+        ..Default::default()
+    }
+}
+
+async fn apply_config_cmd(
+    inner: &Arc<BrokerInner>,
+    resource_type: i8,
+    resource_name: &str,
+    updates: BTreeMap<String, String>,
+    deletes: Vec<String>,
+) -> i16 {
+    let cmd = match resource_type {
+        2 => MetadataCommand::UpdateTopicConfigs {
+            topic: resource_name.to_string(),
+            updates,
+            deletes,
+        },
+        4 => MetadataCommand::UpdateBrokerConfigs {
+            node_id: resource_name.parse().unwrap_or(inner.config.node_id),
+            updates,
+            deletes,
+        },
+        _ => return ErrorCode::InvalidRequest.code(),
+    };
+    match inner.raft.propose(cmd).await {
+        Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
+        Ok(MetadataApplyResult::Error(code, _)) => code.code(),
+        Err(e) => e.to_error_code().code(),
+        _ => ErrorCode::None.code(),
+    }
+}
+
+pub async fn handle_elect_leaders(
+    inner: &Arc<BrokerInner>,
+    req: ElectLeadersRequest,
+) -> ElectLeadersResponse {
+    let preferred_only = req.election_type == 0;
+    let allow_unclean = req.election_type == 1;
+    let mut results = Vec::new();
+    if let Some(topics) = req.topic_partitions {
+        for t in topics {
+            let mut pres = Vec::with_capacity(t.partitions.len());
+            for pid in t.partitions {
+                let code = match inner
+                    .raft
+                    .propose(MetadataCommand::ElectLeader {
+                        topic: t.topic.clone(),
+                        partition: pid,
+                        preferred_only,
+                        allow_unclean,
+                    })
+                    .await
+                {
+                    Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
+                    Ok(MetadataApplyResult::Error(c, _)) => c.code(),
+                    Err(e) => e.to_error_code().code(),
+                    _ => ErrorCode::None.code(),
+                };
+                pres.push(ElectPartRes {
+                    partition_id: pid,
+                    error_code: code,
+                    ..Default::default()
+                });
+            }
+            results.push(ReplicaElectionResult {
+                topic: t.topic,
+                partition_result: pres,
+                ..Default::default()
+            });
+        }
+    }
+    ElectLeadersResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        replica_election_results: results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_alter_partition_reassignments(
+    inner: &Arc<BrokerInner>,
+    req: AlterPartitionReassignmentsRequest,
+) -> AlterPartitionReassignmentsResponse {
+    let mut responses = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let mut pres = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            let code = if let Some(replicas) = p.replicas {
+                match inner
+                    .raft
+                    .propose(MetadataCommand::ReassignPartition {
+                        topic: t.name.clone(),
+                        partition: p.partition_index,
+                        new_replicas: replicas,
+                    })
+                    .await
+                {
+                    Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
+                    Ok(MetadataApplyResult::Error(c, _)) => c.code(),
+                    Err(e) => e.to_error_code().code(),
+                    _ => ErrorCode::None.code(),
+                }
+            } else {
+                ErrorCode::None.code()
+            };
+            pres.push(ReassignablePartitionResponse {
+                partition_index: p.partition_index,
+                error_code: code,
+                ..Default::default()
+            });
+        }
+        responses.push(ReassignableTopicResponse {
+            name: t.name,
+            partitions: pres,
+            ..Default::default()
+        });
+    }
+    AlterPartitionReassignmentsResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        responses,
+        ..Default::default()
+    }
+}
+
+pub fn handle_list_partition_reassignments(
+    inner: &Arc<BrokerInner>,
+) -> ListPartitionReassignmentsResponse {
+    let meta = inner.metadata_cache.load();
+    let mut topics = Vec::new();
+    for t in meta.topics.values() {
+        let ongoing: Vec<OngoingPartitionReassignment> = t
+            .partitions
+            .values()
+            .filter(|p| !p.adding_replicas.is_empty() || !p.removing_replicas.is_empty())
+            .map(|p| OngoingPartitionReassignment {
+                partition_index: p.partition_id,
+                replicas: p.replicas.clone(),
+                adding_replicas: p.adding_replicas.clone(),
+                removing_replicas: p.removing_replicas.clone(),
+                ..Default::default()
+            })
+            .collect();
+        if !ongoing.is_empty() {
+            topics.push(OngoingTopicReassignment {
+                name: t.name.clone(),
+                partitions: ongoing,
+                ..Default::default()
+            });
+        }
+    }
+    ListPartitionReassignmentsResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        topics,
+        ..Default::default()
+    }
+}
+
+pub fn handle_sasl_handshake(
+    _inner: &Arc<BrokerInner>,
+    conn: &mut ConnectionContext,
+    req: SaslHandshakeRequest,
+) -> SaslHandshakeResponse {
+    let supported = vec![
+        "PLAIN".to_string(),
+        "SCRAM-SHA-256".to_string(),
+        "SCRAM-SHA-512".to_string(),
+        "OAUTHBEARER".to_string(),
+    ];
+    match SaslMechanism::parse(&req.mechanism) {
+        Ok(mech) => {
+            conn.negotiated_mechanism = Some(mech);
+            SaslHandshakeResponse {
+                error_code: ErrorCode::None.code(),
+                mechanisms: supported,
+            }
+        }
+        Err(e) => SaslHandshakeResponse {
+            error_code: e.to_error_code().code(),
+            mechanisms: supported,
+        },
+    }
+}
+
+pub fn handle_sasl_authenticate(
+    inner: &Arc<BrokerInner>,
+    conn: &mut ConnectionContext,
+    req: SaslAuthenticateRequest,
+) -> SaslAuthenticateResponse {
+    let Some(mech) = conn.negotiated_mechanism else {
+        return SaslAuthenticateResponse {
+            error_code: ErrorCode::IllegalSaslState.code(),
+            error_message: Some("SaslHandshake required before SaslAuthenticate".into()),
+            ..Default::default()
+        };
+    };
+
+    match mech {
+        SaslMechanism::Plain => {
+            match authenticate_plain(&req.auth_bytes, &inner.config.security.static_users) {
+                Ok(principal) => {
+                    conn.principal = principal;
+                    conn.authenticated = true;
+                    SaslAuthenticateResponse {
+                        error_code: ErrorCode::None.code(),
+                        auth_bytes: Bytes::new(),
+                        session_lifetime_ms: 0,
+                        ..Default::default()
+                    }
+                }
+                Err(e) => SaslAuthenticateResponse {
+                    error_code: e.to_error_code().code(),
+                    error_message: Some(e.to_string()),
+                    ..Default::default()
+                },
+            }
+        }
+        SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
+            if let Some(session) = conn.scram_session.take() {
+                match session.finish(&req.auth_bytes) {
+                    Ok((principal, server_final)) => {
+                        conn.principal = principal;
+                        conn.authenticated = true;
+                        SaslAuthenticateResponse {
+                            error_code: ErrorCode::None.code(),
+                            auth_bytes: Bytes::from(server_final),
+                            session_lifetime_ms: 0,
+                            ..Default::default()
+                        }
+                    }
+                    Err(e) => SaslAuthenticateResponse {
+                        error_code: e.to_error_code().code(),
+                        error_message: Some(e.to_string()),
+                        ..Default::default()
+                    },
+                }
+            } else {
+                let meta = inner.metadata_cache.load();
+                match ScramServerSession::start(mech, &req.auth_bytes, |user, m| {
+                    meta.scram_credentials
+                        .get(user)
+                        .and_then(|map| map.get(m))
+                        .cloned()
+                }) {
+                    Ok((session, server_first)) => {
+                        conn.scram_session = Some(session);
+                        SaslAuthenticateResponse {
+                            error_code: ErrorCode::None.code(),
+                            auth_bytes: Bytes::from(server_first),
+                            session_lifetime_ms: 0,
+                            ..Default::default()
+                        }
+                    }
+                    Err(e) => SaslAuthenticateResponse {
+                        error_code: e.to_error_code().code(),
+                        error_message: Some(e.to_string()),
+                        ..Default::default()
+                    },
+                }
+            }
+        }
+        SaslMechanism::OAuthBearer => {
+            let secret = inner
+                .config
+                .security
+                .oauth_shared_secret
+                .as_deref()
+                .unwrap_or("");
+            match authenticate_oauthbearer(&req.auth_bytes, secret, inner.clock.now_ms()) {
+                Ok(principal) => {
+                    conn.principal = principal;
+                    conn.authenticated = true;
+                    SaslAuthenticateResponse {
+                        error_code: ErrorCode::None.code(),
+                        auth_bytes: Bytes::new(),
+                        session_lifetime_ms: 0,
+                        ..Default::default()
+                    }
+                }
+                Err(e) => SaslAuthenticateResponse {
+                    error_code: e.to_error_code().code(),
+                    error_message: Some(e.to_string()),
+                    ..Default::default()
+                },
+            }
+        }
+    }
+}
+
+pub fn handle_describe_acls(
+    inner: &Arc<BrokerInner>,
+    req: DescribeAclsRequest,
+) -> DescribeAclsResponse {
+    let meta = inner.metadata_cache.load();
+    let mut grouped: BTreeMap<(i8, String, i8), Vec<AclDescription>> = BTreeMap::new();
+    for a in &meta.acls {
+        let matches = (req.resource_type_filter == 1 || a.resource_type == req.resource_type_filter)
+            && req
+                .resource_name_filter
+                .as_ref()
+                .is_none_or(|n| &a.resource_name == n)
+            && (req.pattern_type_filter == 1 || a.pattern_type == req.pattern_type_filter)
+            && req
+                .principal_filter
+                .as_ref()
+                .is_none_or(|p| &a.principal == p)
+            && req.host_filter.as_ref().is_none_or(|h| &a.host == h)
+            && (req.operation == 1 || a.operation == req.operation)
+            && (req.permission_type == 1 || a.permission_type == req.permission_type);
+        if matches {
+            grouped
+                .entry((a.resource_type, a.resource_name.clone(), a.pattern_type))
+                .or_default()
+                .push(AclDescription {
+                    principal: a.principal.clone(),
+                    host: a.host.clone(),
+                    operation: a.operation,
+                    permission_type: a.permission_type,
+                    ..Default::default()
+                });
+        }
+    }
+    let resources = grouped
+        .into_iter()
+        .map(|((rt, rn, pt), acls)| DescribeAclsResource {
+            resource_type: rt,
+            resource_name: rn,
+            pattern_type: pt,
+            acls,
+            ..Default::default()
+        })
+        .collect();
+    DescribeAclsResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        resources,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_create_acls(
+    inner: &Arc<BrokerInner>,
+    req: CreateAclsRequest,
+) -> CreateAclsResponse {
+    let mut results = Vec::with_capacity(req.creations.len());
+    for c in req.creations {
+        let cmd = MetadataCommand::CreateAcl(AclBinding {
+            resource_type: c.resource_type,
+            resource_name: c.resource_name,
+            pattern_type: c.resource_pattern_type,
+            principal: c.principal,
+            host: c.host,
+            operation: c.operation,
+            permission_type: c.permission_type,
+        });
+        let code = match inner.raft.propose(cmd).await {
+            Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
+            Ok(MetadataApplyResult::Error(e, _)) => e.code(),
+            Err(e) => e.to_error_code().code(),
+            _ => ErrorCode::None.code(),
+        };
+        results.push(AclCreationResult {
+            error_code: code,
+            ..Default::default()
+        });
+    }
+    CreateAclsResponse {
+        throttle_time_ms: 0,
+        results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_delete_acls(
+    inner: &Arc<BrokerInner>,
+    req: DeleteAclsRequest,
+) -> DeleteAclsResponse {
+    let mut filter_results = Vec::with_capacity(req.filters.len());
+    for f in req.filters {
+        let cmd = MetadataCommand::DeleteAcls {
+            filter: AclFilter {
+                resource_type: f.resource_type_filter,
+                resource_name: f.resource_name_filter,
+                pattern_type: f.pattern_type_filter,
+                principal: f.principal_filter,
+                host: f.host_filter,
+                operation: f.operation,
+                permission_type: f.permission_type,
+            },
+        };
+        match inner.raft.propose(cmd).await {
+            Ok(MetadataApplyResult::AclsDeleted(deleted)) => {
+                filter_results.push(DeleteAclsFilterResult {
+                    error_code: ErrorCode::None.code(),
+                    matching_acls: deleted
+                        .into_iter()
+                        .map(|a| DeleteAclsMatchingAcl {
+                            error_code: ErrorCode::None.code(),
+                            resource_type: a.resource_type,
+                            resource_name: a.resource_name,
+                            pattern_type: a.pattern_type,
+                            principal: a.principal,
+                            host: a.host,
+                            operation: a.operation,
+                            permission_type: a.permission_type,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                });
+            }
+            _ => {
+                filter_results.push(DeleteAclsFilterResult {
+                    error_code: ErrorCode::None.code(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    DeleteAclsResponse {
+        throttle_time_ms: 0,
+        filter_results,
+        ..Default::default()
+    }
+}
+
+pub fn handle_describe_client_quotas(
+    inner: &Arc<BrokerInner>,
+    req: DescribeClientQuotasRequest,
+) -> DescribeClientQuotasResponse {
+    let meta = inner.metadata_cache.load();
+    let entries: Vec<DescQuotaEntry> = meta
+        .client_quotas
+        .iter()
+        .filter(|q| {
+            req.components.is_empty()
+                || req.components.iter().any(|c| {
+                    c.entity_type == q.entity_type
+                        && (c.match_type == 2 || c.r#match == q.entity_name)
+                })
+        })
+        .map(|q| DescQuotaEntry {
+            entity: vec![DescQuotaEntity {
+                entity_type: q.entity_type.clone(),
+                entity_name: q.entity_name.clone(),
+                ..Default::default()
+            }],
+            values: vec![DescQuotaValue {
+                key: q.key.clone(),
+                value: q.value(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .collect();
+    DescribeClientQuotasResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        entries: Some(entries),
+        ..Default::default()
+    }
+}
+
+pub async fn handle_alter_client_quotas(
+    inner: &Arc<BrokerInner>,
+    req: AlterClientQuotasRequest,
+) -> AlterClientQuotasResponse {
+    let mut entries = Vec::with_capacity(req.entries.len());
+    for e in req.entries {
+        let primary = e.entity.first();
+        let etype = primary
+            .map(|p| p.entity_type.clone())
+            .unwrap_or_else(|| "client-id".into());
+        let ename = primary.and_then(|p| p.entity_name.clone());
+        if !req.validate_only {
+            for op in e.ops {
+                let _ = inner
+                    .raft
+                    .propose(MetadataCommand::AlterClientQuota {
+                        entry: ClientQuotaEntry {
+                            entity_type: etype.clone(),
+                            entity_name: ename.clone(),
+                            key: op.key,
+                            value_bits: op.value.to_bits(),
+                        },
+                        remove: op.remove,
+                    })
+                    .await;
+            }
+        }
+        entries.push(AlterQuotaEntryResp {
+            error_code: ErrorCode::None.code(),
+            entity: e
+                .entity
+                .into_iter()
+                .map(|en| AlterQuotaEntity {
+                    entity_type: en.entity_type,
+                    entity_name: en.entity_name,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
+    AlterClientQuotasResponse {
+        throttle_time_ms: 0,
+        entries,
+        ..Default::default()
+    }
+}
+
+pub fn handle_describe_scram(
+    inner: &Arc<BrokerInner>,
+    req: DescribeUserScramCredentialsRequest,
+) -> DescribeUserScramCredentialsResponse {
+    let meta = inner.metadata_cache.load();
+    let users: Vec<String> = match req.users {
+        Some(list) if !list.is_empty() => list.into_iter().map(|u| u.name).collect(),
+        _ => meta.scram_credentials.keys().cloned().collect(),
+    };
+    let results = users
+        .into_iter()
+        .map(|user| match meta.scram_credentials.get(&user) {
+            Some(mechs) => DescribeUserScramCredentialsResult {
+                user,
+                error_code: ErrorCode::None.code(),
+                credential_infos: mechs
+                    .values()
+                    .map(|c| CredentialInfo {
+                        mechanism: if c.mechanism == "SCRAM-SHA-512" { 2 } else { 1 },
+                        iterations: c.iterations,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            None => DescribeUserScramCredentialsResult {
+                user,
+                error_code: ErrorCode::ResourceNotFound.code(),
+                ..Default::default()
+            },
+        })
+        .collect();
+    DescribeUserScramCredentialsResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_alter_scram(
+    inner: &Arc<BrokerInner>,
+    req: AlterUserScramCredentialsRequest,
+) -> AlterUserScramCredentialsResponse {
+    let mut results = Vec::new();
+    for d in req.deletions {
+        let mech = if d.mechanism == 2 {
+            "SCRAM-SHA-512"
+        } else {
+            "SCRAM-SHA-256"
+        };
+        let _ = inner
+            .raft
+            .propose(MetadataCommand::DeleteScram {
+                user: d.name.clone(),
+                mechanism: mech.to_string(),
+            })
+            .await;
+        results.push(AlterUserScramCredentialsResult {
+            user: d.name,
+            error_code: ErrorCode::None.code(),
+            ..Default::default()
+        });
+    }
+    for u in req.upsertions {
+        let sha512 = u.mechanism == 2;
+        let record = build_scram_credential_from_salted(
+            &u.salted_password,
+            u.salt.to_vec(),
+            u.iterations,
+            sha512,
+        );
+        let _ = inner
+            .raft
+            .propose(MetadataCommand::UpsertScram {
+                user: u.name.clone(),
+                record,
+            })
+            .await;
+        results.push(AlterUserScramCredentialsResult {
+            user: u.name,
+            error_code: ErrorCode::None.code(),
+            ..Default::default()
+        });
+    }
+    AlterUserScramCredentialsResponse {
+        throttle_time_ms: 0,
+        results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_create_delegation_token(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: CreateDelegationTokenRequest,
+) -> CreateDelegationTokenResponse {
+    let now_ms = inner.clock.now_ms();
+    let max_life = if req.max_lifetime_ms > 0 {
+        req.max_lifetime_ms
+    } else {
+        7 * 86_400_000
+    };
+    let token_id = Uuid::new_v4().to_string();
+    let mut hmac_bytes = vec![0u8; 32];
+    rand::thread_rng().fill_bytes(&mut hmac_bytes);
+
+    let owner_type = req
+        .owner_principal_type
+        .unwrap_or_else(|| "User".to_string());
+    let owner_name = req
+        .owner_principal_name
+        .unwrap_or_else(|| conn.principal.trim_start_matches("User:").to_string());
+
+    let record = DelegationTokenRecord {
+        token_id: token_id.clone(),
+        owner_principal_type: owner_type.clone(),
+        owner_principal_name: owner_name.clone(),
+        renewers: req
+            .renewers
+            .into_iter()
+            .map(|r| (r.principal_type, r.principal_name))
+            .collect(),
+        issue_timestamp_ms: now_ms,
+        expiry_timestamp_ms: now_ms + max_life,
+        max_timestamp_ms: now_ms + max_life,
+        hmac: hmac_bytes.clone(),
+    };
+    let _ = inner
+        .raft
+        .propose(MetadataCommand::CreateDelegationToken(record))
+        .await;
+
+    CreateDelegationTokenResponse {
+        error_code: ErrorCode::None.code(),
+        principal_type: owner_type.clone(),
+        principal_name: owner_name.clone(),
+        token_requester_principal_type: owner_type,
+        token_requester_principal_name: owner_name,
+        issue_timestamp_ms: now_ms,
+        expiry_timestamp_ms: now_ms + max_life,
+        max_timestamp_ms: now_ms + max_life,
+        token_id,
+        hmac: Bytes::from(hmac_bytes),
+        throttle_time_ms: 0,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_renew_delegation_token(
+    inner: &Arc<BrokerInner>,
+    req: RenewDelegationTokenRequest,
+) -> RenewDelegationTokenResponse {
+    let meta = inner.metadata_cache.load();
+    let found = meta
+        .delegation_tokens
+        .values()
+        .find(|t| t.hmac.as_slice() == req.hmac.as_ref());
+    let Some(tok) = found else {
+        return RenewDelegationTokenResponse {
+            error_code: ErrorCode::DelegationTokenNotFound.code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    };
+    let new_exp = (inner.clock.now_ms() + req.renew_period_ms).min(tok.max_timestamp_ms);
+    let _ = inner
+        .raft
+        .propose(MetadataCommand::RenewDelegationToken {
+            token_id: tok.token_id.clone(),
+            new_expiry_ms: new_exp,
+        })
+        .await;
+    RenewDelegationTokenResponse {
+        error_code: ErrorCode::None.code(),
+        expiry_timestamp_ms: new_exp,
+        throttle_time_ms: 0,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_expire_delegation_token(
+    inner: &Arc<BrokerInner>,
+    req: ExpireDelegationTokenRequest,
+) -> ExpireDelegationTokenResponse {
+    let meta = inner.metadata_cache.load();
+    let found = meta
+        .delegation_tokens
+        .values()
+        .find(|t| t.hmac.as_slice() == req.hmac.as_ref());
+    let Some(tok) = found else {
+        return ExpireDelegationTokenResponse {
+            error_code: ErrorCode::DelegationTokenNotFound.code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    };
+    let _ = inner
+        .raft
+        .propose(MetadataCommand::ExpireDelegationToken {
+            token_id: tok.token_id.clone(),
+        })
+        .await;
+    ExpireDelegationTokenResponse {
+        error_code: ErrorCode::None.code(),
+        expiry_timestamp_ms: inner.clock.now_ms(),
+        throttle_time_ms: 0,
+        ..Default::default()
+    }
+}
+
+pub fn handle_describe_delegation_token(
+    inner: &Arc<BrokerInner>,
+    req: DescribeDelegationTokenRequest,
+) -> DescribeDelegationTokenResponse {
+    let meta = inner.metadata_cache.load();
+    let tokens = meta
+        .delegation_tokens
+        .values()
+        .filter(|t| {
+            req.owners.as_ref().is_none_or(|owners| {
+                owners.is_empty()
+                    || owners.iter().any(|o| {
+                        o.principal_type == t.owner_principal_type
+                            && o.principal_name == t.owner_principal_name
+                    })
+            })
+        })
+        .map(|t| DescribedDelegationToken {
+            principal_type: t.owner_principal_type.clone(),
+            principal_name: t.owner_principal_name.clone(),
+            token_requester_principal_type: t.owner_principal_type.clone(),
+            token_requester_principal_name: t.owner_principal_name.clone(),
+            issue_timestamp: t.issue_timestamp_ms,
+            expiry_timestamp: t.expiry_timestamp_ms,
+            max_timestamp: t.max_timestamp_ms,
+            token_id: t.token_id.clone(),
+            hmac: Bytes::from(t.hmac.clone()),
+            renewers: t
+                .renewers
+                .iter()
+                .map(|(pt, pn)| DescribedDelegationTokenRenewer {
+                    principal_type: pt.clone(),
+                    principal_name: pn.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    DescribeDelegationTokenResponse {
+        error_code: ErrorCode::None.code(),
+        tokens,
+        throttle_time_ms: 0,
+        ..Default::default()
+    }
+}
