@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const DASHBOARD_HTML: &str = include_str!("index.html");
+const FAVICON_SVG: &str = include_str!("logo.svg");
 
 #[derive(Debug, Serialize)]
 pub struct OverviewResponse {
@@ -233,13 +234,19 @@ pub fn build_router(broker: Arc<BrokerInner>) -> Router {
         .route("/api/v1/config", get(api_runtime_config));
 
     if broker.config.advanced.enable_web_ui {
-        r = r.route("/", get(dashboard_index));
+        r = r
+            .route("/", get(dashboard_index))
+            .route("/favicon.svg", get(favicon_svg));
     }
     r.with_state(broker)
 }
 
 async fn dashboard_index() -> Html<&'static str> {
     Html(DASHBOARD_HTML)
+}
+
+async fn favicon_svg() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")], FAVICON_SVG)
 }
 
 async fn healthz() -> Json<serde_json::Value> {
@@ -912,6 +919,10 @@ mod tests {
         let html = http_request(http.addr(), "GET", "/", None).await;
         assert!(html.contains("200 OK"));
         assert!(html.contains("RustKafka Console"));
+
+        let icon = http_request(http.addr(), "GET", "/favicon.svg", None).await;
+        assert!(icon.contains("200 OK"));
+        assert!(icon.contains("image/svg+xml"));
 
         let health = http_request(http.addr(), "GET", "/healthz", None).await;
         assert!(health.contains("\"status\":\"ok\""));

@@ -1,10 +1,20 @@
-# RustKafka
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo.svg" />
+    <img src="docs/assets/logo.svg" alt="RustKafka Logo" width="112" />
+  </picture>
 
-[![Rust](https://img.shields.io/badge/Rust-Edition%202024%20%7C%20MSRV%201.90+-orange.svg)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![Unsafe](https://img.shields.io/badge/unsafe__code-forbid%20(0%20lines)-brightgreen.svg)](Cargo.toml)
-[![Coverage](https://img.shields.io/badge/Line%20Coverage-84.00%25-brightgreen.svg)](docs/testing-report.md)
-[![Compat Matrix](https://img.shields.io/badge/Kafka%203.9--4.4%20Compat-49%2F49%20PASS-brightgreen.svg)](docs/testing-report.md)
+  <h1>RustKafka</h1>
+
+  <p>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-Edition%202024%20%7C%20MSRV%201.90+-orange.svg" alt="Rust" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" alt="License" /></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/unsafe__code-forbid%20(0%20lines)-brightgreen.svg" alt="Unsafe" /></a>
+    <a href="docs/testing-report.md"><img src="https://img.shields.io/badge/Line%20Coverage-84.00%25-brightgreen.svg" alt="Coverage" /></a>
+    <a href="docs/testing-report.md"><img src="https://img.shields.io/badge/Kafka%203.9--4.4%20Compat-49%2F49%20PASS-brightgreen.svg" alt="Compat Matrix" /></a>
+  </p>
+</div>
 
 **RustKafka** 是一个使用 100% Safe Rust（`#![forbid(unsafe_code)]`）从零编写的**单一静态二进制**分布式事件流平台，致力于成为 Apache Kafka 的无缝协议兼容替代品：零 JVM、零 ZooKeeper、极简配置、毫秒级冷启动，内置控制面 Raft 共识、数据面 ISR 复制、Web 控制台、Prometheus 指标与 CLI 工具链。
 
