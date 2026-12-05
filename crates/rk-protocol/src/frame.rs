@@ -1,11 +1,11 @@
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes};
 use rk_common::{ErrorCode, RkError, RkResult};
 
 use crate::generated::messages::api_versions_response::ApiVersionsResponse;
 use crate::generated::messages::request_header::RequestHeader;
 use crate::generated::messages::response_header::ResponseHeader;
 use crate::generated::{ApiKey, RequestBody, ResponseBody};
-use crate::wire::VersionedCodec;
+use crate::wire::{EncodeBuf, VersionedCodec};
 
 #[derive(Debug, Clone)]
 pub struct DecodedRequest {
@@ -68,6 +68,32 @@ pub fn decode_request_frame(mut payload: Bytes) -> RkResult<FrameDecodeResult> {
     })))
 }
 
+fn estimate_response_capacity(body: &ResponseBody) -> usize {
+    match body {
+        ResponseBody::Fetch(resp) => {
+            let mut total = 512usize;
+            for t in &resp.responses {
+                total += 64;
+                for p in &t.partitions {
+                    total += 96 + p.records.as_ref().map_or(0, Bytes::len);
+                }
+            }
+            total
+        }
+        ResponseBody::ShareFetch(resp) => {
+            let mut total = 512usize;
+            for t in &resp.responses {
+                total += 64;
+                for p in &t.partitions {
+                    total += 96 + p.records.as_ref().map_or(0, Bytes::len);
+                }
+            }
+            total
+        }
+        _ => 256,
+    }
+}
+
 /// Encodes a Kafka TCP response frame INCLUDING its 4-byte big-endian length prefix.
 pub fn encode_response_frame(
     api_key: ApiKey,
@@ -75,7 +101,7 @@ pub fn encode_response_frame(
     correlation_id: i32,
     body: &ResponseBody,
 ) -> RkResult<Bytes> {
-    let mut payload = BytesMut::with_capacity(256);
+    let mut payload = EncodeBuf::with_capacity(estimate_response_capacity(body));
     payload.put_i32(0); // length prefix placeholder
     let hdr_version = api_key.response_header_version(api_version);
     let header = ResponseHeader {
@@ -88,6 +114,29 @@ pub fn encode_response_frame(
     let body_len = (payload.len() - 4) as i32;
     payload[0..4].copy_from_slice(&body_len.to_be_bytes());
     Ok(payload.freeze())
+}
+
+/// Zero-copy vectored response encoder: avoids copying large Fetch/ShareFetch record buffers
+/// by returning discrete `Bytes` chunks ready for `writev(2)` socket transmission.
+pub fn encode_response_frame_vectored(
+    api_key: ApiKey,
+    api_version: i16,
+    correlation_id: i32,
+    body: &ResponseBody,
+) -> RkResult<Vec<Bytes>> {
+    let header_cap = match body {
+        ResponseBody::Fetch(_) | ResponseBody::ShareFetch(_) => 2048,
+        _ => 256,
+    };
+    let mut payload = EncodeBuf::vectored(header_cap);
+    let hdr_version = api_key.response_header_version(api_version);
+    let header = ResponseHeader {
+        correlation_id,
+        ..Default::default()
+    };
+    header.encode(&mut payload, hdr_version)?;
+    body.encode(api_version, &mut payload)?;
+    Ok(payload.finish_vectored_frame())
 }
 
 /// Encodes a KIP-482 fallback `ApiVersionsResponse` (v0) for unsupported client versions.
@@ -120,7 +169,7 @@ pub fn encode_request_frame(
         client_id: client_id.map(ToString::to_string),
         ..Default::default()
     };
-    let mut payload = BytesMut::with_capacity(256);
+    let mut payload = EncodeBuf::with_capacity(256);
     payload.put_i32(0);
     header.encode(&mut payload, hdr_version)?;
     body.encode(api_version, &mut payload)?;

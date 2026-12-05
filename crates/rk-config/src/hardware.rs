@@ -35,10 +35,11 @@ impl HardwareProfile {
         clamped as usize
     }
 
-    /// Computes recommended hot-tail cache budget (15% of available RAM, bounded 32MB..8GB).
+    /// Computes recommended global hot-tail cache budget (bounded 32MB..256MB;
+    /// larger multi-GB working sets rely on the OS page cache without double-buffering).
     pub fn recommended_hot_tail_cache_bytes(&self) -> usize {
-        let pct = (self.available_memory_bytes * 15) / 100;
-        let clamped = pct.clamp(32 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+        let pct = (self.available_memory_bytes * 5) / 100;
+        let clamped = pct.clamp(32 * 1024 * 1024, 256 * 1024 * 1024);
         clamped as usize
     }
 

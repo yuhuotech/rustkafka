@@ -196,8 +196,9 @@ pub async fn handle_produce(
                 }
             };
 
-            // Parse headers for idempotent / transactional sequence validation
-            let parsed_batches = match split_raw_batches(records.clone()) {
+            let records_len = records.len();
+            // Parse & CRC32C-validate headers ONCE; move ownership straight into append_validated_batches
+            let parsed_batches = match split_raw_batches(records) {
                 Ok(b) => b,
                 Err(e) => {
                     part_resps.push(PartitionProduceResponse {
@@ -213,9 +214,15 @@ pub async fn handle_produce(
                 }
             };
 
+            let any_transactional = req.transactional_id.is_some()
+                || parsed_batches.iter().any(|(h, _)| h.is_transactional());
+            let any_idempotent = parsed_batches
+                .iter()
+                .any(|(h, _)| h.producer_id != NO_PRODUCER_ID);
+
             let mut dup_base_offset = None;
             let mut seq_error = None;
-            {
+            if any_transactional {
                 let tc = inner.txn_coordinator.read();
                 for (hdr, _) in &parsed_batches {
                     if hdr.producer_id != NO_PRODUCER_ID
@@ -231,11 +238,10 @@ pub async fn handle_produce(
                     }
                 }
             }
-            if seq_error.is_none() {
-                let psm = inner
-                    .producer_states
-                    .entry(tp.clone())
-                    .or_default();
+            if seq_error.is_none()
+                && any_idempotent
+                && let Some(psm) = inner.producer_states.get(&tp)
+            {
                 for (hdr, _) in &parsed_batches {
                     if hdr.producer_id != NO_PRODUCER_ID {
                         match psm.validate_batch(
@@ -312,46 +318,57 @@ pub async fn handle_produce(
             };
 
             let single_isr = pmeta.isr.len() <= 1;
-            let append_res = {
+            let idemp_headers: Vec<_> = if any_idempotent {
+                parsed_batches.iter().map(|(h, _)| *h).collect()
+            } else {
+                Vec::new()
+            };
+            let (append_res, log_start) = {
                 let mut log = log_arc.write();
-                let res = log.append_raw(
-                    records.clone(),
+                let res = log.append_validated_batches(
+                    parsed_batches,
                     pmeta.leader_epoch,
                     now_ms,
                     single_isr,
                 );
                 if let Ok(ref ar) = res {
-                    let mut psm = inner.producer_states.entry(tp.clone()).or_default();
-                    let mut cur_off = ar.base_offset;
-                    for (hdr, _) in &parsed_batches {
-                        let last_off = cur_off + i64::from(hdr.last_offset_delta);
-                        if hdr.producer_id != NO_PRODUCER_ID {
-                            psm.record_batch(
-                                hdr.producer_id,
-                                hdr.producer_epoch,
-                                hdr.base_sequence,
-                                cur_off,
-                                last_off,
-                                hdr.max_timestamp,
-                                hdr.is_transactional(),
-                            );
+                    if any_idempotent {
+                        let mut psm = inner.producer_states.entry(tp.clone()).or_default();
+                        let mut cur_off = ar.base_offset;
+                        for hdr in &idemp_headers {
+                            let last_off = cur_off + i64::from(hdr.last_offset_delta);
+                            if hdr.producer_id != NO_PRODUCER_ID {
+                                psm.record_batch(
+                                    hdr.producer_id,
+                                    hdr.producer_epoch,
+                                    hdr.base_sequence,
+                                    cur_off,
+                                    last_off,
+                                    hdr.max_timestamp,
+                                    hdr.is_transactional(),
+                                );
+                            }
+                            cur_off = last_off + 1;
                         }
-                        cur_off = last_off + 1;
+                        let lso = psm.compute_lso(log.high_watermark());
+                        log.set_last_stable_offset(lso);
+                    } else if let Some(psm) = inner.producer_states.get(&tp) {
+                        let lso = psm.compute_lso(log.high_watermark());
+                        log.set_last_stable_offset(lso);
                     }
-                    let lso = psm.compute_lso(log.high_watermark());
-                    log.set_last_stable_offset(lso);
 
-                    let mut lst = inner.leader_states.entry(tp.clone()).or_insert_with(|| {
-                        LeaderReplicaState::from_metadata(pmeta, ar.base_offset, now_ms)
-                    });
-                    let new_hw = lst.update_leader_leo(ar.next_offset);
                     if single_isr {
                         log.set_high_watermark(ar.next_offset);
                     } else {
+                        let mut lst = inner.leader_states.entry(tp.clone()).or_insert_with(|| {
+                            LeaderReplicaState::from_metadata(pmeta, ar.base_offset, now_ms)
+                        });
+                        let new_hw = lst.update_leader_leo(ar.next_offset);
                         log.set_high_watermark(new_hw);
                     }
                 }
-                res
+                let ls = log.log_start_offset();
+                (res, ls)
             };
 
             match append_res {
@@ -363,14 +380,13 @@ pub async fn handle_produce(
                     inner
                         .metrics
                         .bytes_in_total
-                        .fetch_add(records.len() as u64, Ordering::Relaxed);
+                        .fetch_add(records_len as u64, Ordering::Relaxed);
                     inner.purgatory.notify_new_data(&tp);
 
                     if acks == Acks::All && !single_isr {
                         pending_hw_waits.push((tp.clone(), ar.next_offset));
                     }
 
-                    let log_start = log_arc.read().log_start_offset();
                     part_resps.push(PartitionProduceResponse {
                         index: pid,
                         error_code: ErrorCode::None.code(),
@@ -664,11 +680,34 @@ async fn execute_fetch_pass(
                 }
             }
 
+            let legacy_target_magic = if !is_follower && api_version <= 1 {
+                Some(RECORD_BATCH_MAGIC_V0)
+            } else if !is_follower && api_version <= 3 {
+                Some(RECORD_BATCH_MAGIC_V1)
+            } else {
+                None
+            };
             let part_budget = (part_req.partition_max_bytes.max(1024) as usize)
                 .min(max_bytes.saturating_sub(total_bytes).max(1024));
-            let read_res = log_arc
-                .read()
-                .read(part_req.fetch_offset, part_budget, read_committed, is_follower);
+            let (read_res, lso_snapshot) = {
+                let log = log_arc.read();
+                let res = if legacy_target_magic.is_none() {
+                    log.read_raw_fast(
+                        part_req.fetch_offset,
+                        part_budget,
+                        read_committed,
+                        is_follower,
+                    )
+                } else {
+                    log.read(
+                        part_req.fetch_offset,
+                        part_budget,
+                        read_committed,
+                        is_follower,
+                    )
+                };
+                (res, log.last_stable_offset())
+            };
             match read_res {
                 Ok(fr) => {
                     if fr.served_from_hot_tail {
@@ -682,24 +721,29 @@ async fn execute_fetch_pass(
                             .cold_disk_reads_total
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    let mut buf = BytesMut::new();
-                    let legacy_target_magic = if !is_follower && api_version <= 1 {
-                        Some(RECORD_BATCH_MAGIC_V0)
-                    } else if !is_follower && api_version <= 3 {
-                        Some(RECORD_BATCH_MAGIC_V1)
-                    } else {
-                        None
-                    };
-                    for (_, frame) in &fr.batches {
-                        if let Some(target_magic) = legacy_target_magic {
+                    let records_bytes = if let Some(target_magic) = legacy_target_magic {
+                        let mut buf = BytesMut::new();
+                        for (_, frame) in &fr.batches {
                             if let Ok(converted) = downconvert_v2_to_legacy(frame, target_magic) {
                                 buf.extend_from_slice(&converted);
                             }
-                        } else {
+                        }
+                        buf.freeze()
+                    } else if let Some(raw) = fr.contiguous_raw {
+                        raw
+                    } else if fr.batches.len() == 1 {
+                        fr.batches[0].1.clone()
+                    } else if fr.batches.is_empty() {
+                        bytes::Bytes::new()
+                    } else {
+                        let exact_len: usize = fr.batches.iter().map(|(_, f)| f.len()).sum();
+                        let mut buf = BytesMut::with_capacity(exact_len);
+                        for (_, frame) in &fr.batches {
                             buf.extend_from_slice(frame);
                         }
-                    }
-                    total_bytes += buf.len();
+                        buf.freeze()
+                    };
+                    total_bytes += records_bytes.len();
                     let aborted = fr
                         .aborted_txns
                         .into_iter()
@@ -709,17 +753,16 @@ async fn execute_fetch_pass(
                             ..Default::default()
                         })
                         .collect();
-                    let lso = log_arc.read().last_stable_offset();
                     let eff_log_start =
                         effective_log_start_offset(&meta, &tp, fr.log_start_offset);
                     part_resps.push(PartitionData {
                         partition_index: pid,
                         error_code: ErrorCode::None.code(),
                         high_watermark: fr.high_watermark,
-                        last_stable_offset: lso,
+                        last_stable_offset: lso_snapshot,
                         log_start_offset: eff_log_start,
                         aborted_transactions: Some(aborted),
-                        records: Some(buf.freeze()),
+                        records: Some(records_bytes),
                         ..Default::default()
                     });
                 }

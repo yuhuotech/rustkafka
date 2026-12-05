@@ -6,6 +6,7 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use rk_common::{RkError, RkResult, TopicPartition};
 
+use crate::hot_tail::GlobalHotTailBudget;
 use crate::io::{PosixIo, StorageIo};
 use crate::log::{PartitionLog, PartitionLogConfig};
 
@@ -25,12 +26,12 @@ impl StorageManager {
         data_dirs: Vec<PathBuf>,
         default_log_config: PartitionLogConfig,
     ) -> RkResult<Self> {
-        Self::open_with_io(data_dirs, default_log_config, Arc::new(PosixIo))
+        Self::open_with_io(data_dirs, default_log_config, Arc::new(PosixIo::new()))
     }
 
     pub fn open_with_io(
         data_dirs: Vec<PathBuf>,
-        default_log_config: PartitionLogConfig,
+        mut default_log_config: PartitionLogConfig,
         io: Arc<dyn StorageIo>,
     ) -> RkResult<Self> {
         if data_dirs.is_empty() {
@@ -40,6 +41,16 @@ impl StorageManager {
             io.create_dir_all(dir)?;
             let marker = dir.join(".rustkafka_cleanshutdown");
             let _ = io.remove_file(&marker);
+        }
+
+        // Enforce a single broker-wide shared hot-tail RAM budget across all partitions
+        // and bound each partition's individual ring so multi-partition workloads stay lean.
+        let global_cap = default_log_config.hot_tail_cache_bytes;
+        if default_log_config.global_hot_tail_budget.is_none() && global_cap > 0 {
+            default_log_config.global_hot_tail_budget =
+                Some(Arc::new(GlobalHotTailBudget::new(global_cap)));
+            let per_part = (global_cap / 8).clamp(2 * 1024 * 1024, 32 * 1024 * 1024);
+            default_log_config.hot_tail_cache_bytes = per_part.min(global_cap);
         }
 
         let mgr = Self {

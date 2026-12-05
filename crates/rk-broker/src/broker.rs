@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use rk_common::{Clock, MemoryBudget, RkResult, SystemClock, TopicPartition};
@@ -17,7 +18,7 @@ use rk_metadata::{
     BrokerInfo, ClusterMetadata, MetadataCache, MetadataCommand, RemoteSegmentMetadata,
 };
 use rk_protocol::{
-    FrameDecodeResult, decode_request_frame, encode_response_frame,
+    FrameDecodeResult, decode_request_frame, encode_response_frame_vectored,
     encode_unsupported_api_versions_response,
 };
 use rk_raft::{ChaosNetworkController, ControllerRaftNode};
@@ -275,7 +276,7 @@ impl Broker {
 
     /// Starts the Broker using the supplied configuration.
     pub async fn start(config: Config) -> RkResult<Self> {
-        Self::start_with_faults(config, Arc::new(PosixIo), None).await
+        Self::start_with_faults(config, Arc::new(PosixIo::new()), None).await
     }
 
     /// Starts the Broker with injectable storage I/O and network chaos hooks for fault testing.
@@ -300,7 +301,8 @@ impl Broker {
 
         let log_cfg = PartitionLogConfig {
             segment_size_bytes,
-            hot_tail_cache_bytes: (hot_tail_bytes / 16).max(256 * 1024),
+            hot_tail_cache_bytes: hot_tail_bytes,
+            global_hot_tail_budget: None,
             flush_policy: config.advanced.flush_policy,
             log_append_time: false,
         };
@@ -501,17 +503,47 @@ impl Broker {
             let flush_interval = Duration::from_millis(
                 maint_inner.config.advanced.flush_interval_ms.max(50),
             );
+            let flush_in_flight = Arc::new(AtomicBool::new(false));
             let mut ticks = 0u64;
             loop {
                 tokio::select! {
                     _ = maint_shutdown.changed() => break,
                     _ = tokio::time::sleep(flush_interval) => {
                         ticks += 1;
-                        if maint_inner.config.advanced.flush_policy == FlushPolicy::Periodic {
+                        if maint_inner.config.advanced.flush_policy == FlushPolicy::Periodic
+                            && flush_in_flight
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            let mut targets = Vec::new();
                             for tp in maint_inner.storage.list_partitions() {
                                 if let Some(l) = maint_inner.storage.get_partition(&tp) {
-                                    let _ = l.read().flush();
+                                    let maybe = l.read().take_dirty_flush_targets();
+                                    if let Some((io, paths)) = maybe {
+                                        targets.push((l, io, paths));
+                                    }
                                 }
+                            }
+                            if targets.is_empty() {
+                                flush_in_flight.store(false, Ordering::Release);
+                            } else {
+                                let flag = Arc::clone(&flush_in_flight);
+                                tokio::task::spawn_blocking(move || {
+                                    struct ResetFlag(Arc<AtomicBool>);
+                                    impl Drop for ResetFlag {
+                                        fn drop(&mut self) {
+                                            self.0.store(false, Ordering::Release);
+                                        }
+                                    }
+                                    let _guard = ResetFlag(flag);
+                                    for (log, io, paths) in targets {
+                                        for path in paths {
+                                            if io.exists(&path) && io.sync_file(&path).is_err() {
+                                                log.read().mark_dirty();
+                                            }
+                                        }
+                                    }
+                                });
                             }
                         }
                         // Every ~1 second compact sealed segments and recover any Prepare* txns on new Controller
@@ -652,25 +684,37 @@ where
 {
     let require_auth = inner.config.security.auth != AuthMode::None;
     let mut conn = ConnectionContext::new(peer_host, require_auth);
+    let mut read_buf = BytesMut::with_capacity(64 * 1024);
 
     loop {
-        let mut size_buf = [0u8; 4];
-        if stream.read_exact(&mut size_buf).await.is_err() {
-            break;
+        while read_buf.len() < 4 {
+            match stream.read_buf(&mut read_buf).await {
+                Ok(0) | Err(_) => return Ok(()),
+                Ok(_) => {}
+            }
         }
-        let frame_len = u32::from_be_bytes(size_buf) as usize;
+        let frame_len =
+            u32::from_be_bytes([read_buf[0], read_buf[1], read_buf[2], read_buf[3]]) as usize;
         if frame_len == 0 || frame_len > inner.max_message_bytes.saturating_add(1024 * 1024) {
             break;
         }
 
-        // Backpressure: acquire global memory permit before reading frame payload into RAM
+        // Backpressure: acquire global memory permit before buffering frame payload in RAM
         let _permit = inner.memory_budget.acquire(frame_len).await?;
-        let mut payload = vec![0u8; frame_len];
-        if stream.read_exact(&mut payload).await.is_err() {
-            break;
+        let total_needed = 4 + frame_len;
+        if read_buf.len() < total_needed {
+            read_buf.reserve(total_needed - read_buf.len());
+            while read_buf.len() < total_needed {
+                match stream.read_buf(&mut read_buf).await {
+                    Ok(0) | Err(_) => return Ok(()),
+                    Ok(_) => {}
+                }
+            }
         }
+        read_buf.advance(4);
+        let payload = read_buf.split_to(frame_len).freeze();
 
-        match decode_request_frame(Bytes::from(payload)) {
+        match decode_request_frame(payload) {
             Ok(FrameDecodeResult::UnsupportedApiVersions { correlation_id }) => {
                 let frame = encode_unsupported_api_versions_response(
                     correlation_id,
@@ -684,9 +728,13 @@ where
                 let correlation_id = req.correlation_id;
                 match dispatch_request(&inner, &mut conn, *req).await {
                     Ok(Some(resp_body)) => {
-                        let frame =
-                            encode_response_frame(api_key, api_version, correlation_id, &resp_body)?;
-                        stream.write_all(&frame).await?;
+                        let chunks = encode_response_frame_vectored(
+                            api_key,
+                            api_version,
+                            correlation_id,
+                            &resp_body,
+                        )?;
+                        write_all_vectored(&mut stream, &chunks).await?;
                     }
                     Ok(None) => {
                         // Produce with acks=0 sends no response
@@ -700,6 +748,49 @@ where
             Err(e) => {
                 tracing::debug!(err = %e, "protocol decode failed");
                 break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn write_all_vectored<S>(stream: &mut S, chunks: &[Bytes]) -> std::io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let mut idx = 0usize;
+    let mut offset = 0usize;
+    while idx < chunks.len() {
+        while idx < chunks.len() && offset >= chunks[idx].len() {
+            idx += 1;
+            offset = 0;
+        }
+        if idx >= chunks.len() {
+            break;
+        }
+        let remaining = (chunks.len() - idx).min(64);
+        let mut slices = [IoSlice::new(&[]); 64];
+        slices[0] = IoSlice::new(&chunks[idx][offset..]);
+        for k in 1..remaining {
+            slices[k] = IoSlice::new(&chunks[idx + k]);
+        }
+        let written = stream.write_vectored(&slices[..remaining]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write_vectored returned 0 bytes",
+            ));
+        }
+        let mut rem = written;
+        while rem > 0 && idx < chunks.len() {
+            let avail = chunks[idx].len() - offset;
+            if rem >= avail {
+                rem -= avail;
+                idx += 1;
+                offset = 0;
+            } else {
+                offset += rem;
+                rem = 0;
             }
         }
     }

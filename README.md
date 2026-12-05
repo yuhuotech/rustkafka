@@ -3,7 +3,7 @@
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024%20%7C%20MSRV%201.90+-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Unsafe](https://img.shields.io/badge/unsafe__code-forbid%20(0%20lines)-brightgreen.svg)](Cargo.toml)
-[![Coverage](https://img.shields.io/badge/Line%20Coverage-84.14%25-brightgreen.svg)](docs/testing-report.md)
+[![Coverage](https://img.shields.io/badge/Line%20Coverage-84.00%25-brightgreen.svg)](docs/testing-report.md)
 [![Compat Matrix](https://img.shields.io/badge/Kafka%203.9--4.4%20Compat-49%2F49%20PASS-brightgreen.svg)](docs/testing-report.md)
 
 **RustKafka** 是一个使用 100% Safe Rust（`#![forbid(unsafe_code)]`）从零编写的**单一静态二进制**分布式事件流平台，致力于成为 Apache Kafka 的无缝协议兼容替代品：零 JVM、零 ZooKeeper、极简配置、毫秒级冷启动，内置控制面 Raft 共识、数据面 ISR 复制、Web 控制台、Prometheus 指标与 CLI 工具链。
@@ -19,7 +19,7 @@
 - **开箱即用的多节点高可用**：采用类 KRaft 双平面架构——控制面基于 `openraft` 实现 Raft Quorum、消费组位点与事务状态全量复制与自动选主；数据面实现 Epoch-Fenced ISR 复制、`acks=all` + `min.insync.replicas` 强一致写入、脑裂隔离防护、磁盘 `ENOSPC` 受控降级、Broker 探活自动切主与分区愈合自动 Unfence 追平恢复。
 - **原生 RecordBatch 存储与 KIP-405 分层存储**：直接以 Kafka RecordBatch v2 帧落盘（自动无损兼容 v0/v1 写入与老版 Fetch 降级），支持全 5 种压缩、稀疏索引与消息级时间戳查找、CRC32C 校验与损坏截断恢复、后台 `cleanup.policy=compact` 日志压缩、多盘 JBOD 与 **KIP-405 分层对象存储**（内置零重依赖原生 AWS SigV4 S3 客户端与本地目录后端）。
 - **企业级安全体系**：原生 `rustls` TLS 1.2/1.3 与双向 mTLS、SASL（`PLAIN` / `SCRAM-SHA-256` / `SCRAM-SHA-512` / `OAUTHBEARER` 远程 **OIDC JWKS 公钥动态轮转** / **100% 纯 Rust Kerberos/GSSAPI** 支持标准 MIT `krb5.keytab`）、资源级 ACL 鉴权、Delegation Token 与客户端读写配额限流。
-- **100% Safe Rust 与全链路真实生态验证**：工作区全局启用 `#![forbid(unsafe_code)]` 与 `clippy -D warnings`；单元与混沌测试行覆盖率达 **84.14%**，在 **6 套独立客户端协议栈 × Kafka 3.9–4.4（49/49 PASS）**、本机 3 节点双阶段 `SIGKILL`、真实 **VersityGW S3 / MIT KDC / Keycloak 26 OIDC**、官方 **Kafka 4.1.1 `KafkaShareConsumer`** 以及 **Kafka Streams / 分布式 Kafka Connect / Apache Flink / Apache Spark** 真实流水线中全部实测通过。
+- **100% Safe Rust 与全链路真实生态验证**：工作区全局启用 `#![forbid(unsafe_code)]` 与 `clippy -D warnings`；单元与混沌测试行覆盖率达 **84.00%**，在 **6 套独立客户端协议栈 × Kafka 3.9–4.4（49/49 PASS）**、本机 3 节点双阶段 `SIGKILL`、真实 **VersityGW S3 / MIT KDC / Keycloak 26 OIDC**、官方 **Kafka 4.1.1 `KafkaShareConsumer`**、**Kafka Streams / 分布式 Kafka Connect / Apache Flink / Apache Spark** 以及 **Linux 6.8 云主机同机性能对比与 60.5 GiB 持续耐久性压测**中全部实测通过。
 
 ---
 
@@ -28,7 +28,7 @@
 ### 1. 环境要求与从源码编译
 
 - Rust 工具链：`rustc >= 1.90`（Edition 2024）
-- 操作系统：macOS / Linux（当前主要验证环境为 macOS ARM64 与标准 POSIX 后端）
+- 操作系统：Linux / macOS / Windows（已完成 Linux 6.8 x86_64 性能与耐久性实测及 macOS ARM64 全兼容矩阵验证）
 
 ```bash
 git clone https://github.com/yuhuotech/rustkafka.git
@@ -212,7 +212,7 @@ await producer.send({ topic: "orders", messages: [{ key: "k1", value: "hello rus
 
 ## 当前开发进度
 
-> **项目阶段声明**：当前版本为 **`v0.1.0`（完整功能已交付、多协议栈与 3 节点本地混沌实测通过的早期预览版）**，非常适合开发/测试/预发环境评估与协议兼容性验证；在投入大规模关键生产流量前，请务必查阅下文的[已知边界与未覆盖场景](#已知边界与未覆盖场景)以及完整[`docs/testing-report.md`](docs/testing-report.md)。
+> **项目阶段声明**：当前版本为 **`v0.1.1`（完成三轮 100% Safe Rust 读写热路径优化、Linux 6.8 同机基准反超 Apache Kafka 4.2.2/4.4.0 及 60.5 GiB 耐久性与崩溃恢复实测的预览版）**，非常适合开发/测试/预发环境评估与协议兼容性验证；在投入大规模关键生产流量前，请务必查阅下文的[已知边界与未覆盖场景](#已知边界与未覆盖场景)以及完整[`docs/testing-report.md`](docs/testing-report.md)。
 
 | 模块领域 | 当前状态 | 实现详情 |
 | :--- | :---: | :--- |
@@ -223,25 +223,26 @@ await producer.send({ topic: "orders", messages: [{ key: "k1", value: "hello rus
 | **控制面 Raft 与数据面复制 (`rk-raft` / `rk-replication`)** | ✅ 已完成 | `openraft` 控制面共识、`ClusterId` 统一复制、Epoch-Fenced ISR/ELR、`last_caught_up_ms` 精准缩容、脑裂防双主、分区愈合自动 Unfence、双阶段硬杀（数据节点 + 活跃 Controller）无缝切主 |
 | **企业安全与配额 (`rk-security`)** | ✅ 已完成 | TLS 1.2/1.3 + 双向 mTLS、SASL（`PLAIN` / `SCRAM-SHA-256/512` / `OAUTHBEARER` **已通过真实 Keycloak 26 OIDC JWKS 实测** / **纯 Rust Kerberos/GSSAPI 已通过真实 MIT `krb5kdc` + JDK JGSS 实测**）、ACL、Delegation Token、读写 Quotas |
 | **重型生态与运维体验 (`rk-config` / `rk-cli` / `rk-admin-http`)** | ✅ 已完成 | 零配置启动、硬件自适应调优、`--ephemeral`、本机 3 节点集群脚本、Built-in CLI、Web UI、Prometheus `/metrics`；**Kafka Streams EOS v2 / 分布式 Kafka Connect / Flink EOS 2PC / Spark Structured Streaming 全部真实跑通** |
-| **Linux 裸机 `io_uring` 与多物理机长稳浸泡** | 🚧 硬件待测 | 已预留 `IoBackendKind` 抽象并完成 macOS 同机官方性能对比；Linux 6.x 裸机 `io_uring` + NVMe + OpenMessaging Benchmark 与 7×24h 多物理机 Soak 压测待目标服务器实测 |
+| **Linux 性能基准、5 分钟 Soak 与持久性验证** | ✅ 已完成 | 腾讯云 CVM（Linux 6.8 / 4 vCPU Xeon 8576C / 7.4 GiB）实测 6 项负载全面领先同机 Apache Kafka `4.2.2` 与最新 **`4.4.0`**（vs 4.4.0：W1 +39.2% / W3 +47.8% / W4 延迟低 15× / W5 纯读 2.34× / RSS 低 2.63×）；5 分钟 60.5 GiB Soak 零内存/FD 泄漏；`SIGKILL`/`SIGTERM` 100% 恢复；多物理机 7×24h Soak 与裸机 `io_uring` 待物理集群补测 |
 
 ---
 
 ## 测试与兼容性
 
-为了让评估者清晰掌握项目真实状态，我们采用 **“不虚标、不隐藏缺口”** 的原则，构建了 **7 层自动化验证体系**。完整细节、每条用例清单与修复的 21 个真实缺陷请参阅 **[`docs/testing-report.md`](docs/testing-report.md)**。
+为了让评估者清晰掌握项目真实状态，我们采用 **“不虚标、不隐藏缺口”** 的原则，构建了 **8 层自动化与实机验证体系**。完整细节、每条用例清单与修复的 25 个真实缺陷请参阅 **[`docs/testing-report.md`](docs/testing-report.md)**。
 
-### 1. 七层验证总览
+### 1. 八层验证总览
 
 | 验证层次 | 测试范围 | 实测结果 | 关键数据 |
 | :--- | :--- | :---: | :--- |
-| **L1. 单元测试与覆盖率门禁** | `cargo test --workspace` + `clippy -D warnings` + `cargo-llvm-cov` | **PASS** | 全仓库 LLVM 行覆盖率 **84.14%**（17,621 / 20,943 行，门禁 ≥ 80%），0 warning，0 `unsafe` |
+| **L1. 单元测试与覆盖率门禁** | `cargo test --workspace` + `clippy -D warnings` + `cargo-llvm-cov` | **PASS** | 全仓库 LLVM 行覆盖率 **84.00%**（18,122 / 21,575 行，门禁 ≥ 80%），0 warning，0 `unsafe` |
 | **L2. 跨版本 × 多协议栈兼容矩阵** | **7 个 Broker**（Apache Kafka `3.9.2`–`4.4.0` + `RustKafka`）× **7 套客户端**（6 套独立底层协议栈） | **49 / 49 PASS** | 单目标 **97** 用例，全矩阵 **679** 项测试（Kafka 3.9 按版本特性跳过 KIP-848 6 项，其余 673 项全部实跑通过） |
 | **L3. 真实客户端安全、压缩与重启持久化** | Java / Go / Python / Rust 外部客户端直连 RustKafka | **全部 PASS** | TLS + mTLS、PLAIN / SCRAM-256 / SCRAM-512 / OAUTHBEARER、ACL 越权拦截、Delegation Token、Log Compaction、停机重启恢复 |
 | **L4. 本机 3 节点集群与双阶段 `SIGKILL` 混沌** | 3 节点 RustKafka（`:39092–:39094`）× Java / Go / Python / Rust | **全部 PASS** | 3 Broker / 3 Raft Voters、`RF=3` + `min.insync.replicas=2`、跨节点 EOS 事务、**硬杀 Node 3 + 硬杀活跃 Controller Node 1 自动切主、消费位点零丢失 + 重启恢复 ISR=3** |
 | **L5. 极端混沌仿真与前沿协议内核验证** | 内置网络分区 + `ENOSPC` 故障注入 + 协议端到端套件 | **全部 PASS** | 脑裂防双主 + 1-1-1 CP 保护、盘满降级恢复、多轮混沌 16/16 线性一致性、KIP-932、KIP-405、OIDC JWKS 热轮转、纯 Rust Kerberos/GSSAPI、RecordBatch v0/v1 |
 | **L6. 真实外部基础设施与官方 4.1 队列客户端** | 真实 **VersityGW S3** + 真实 **MIT `krb5kdc`** + 真实 **Keycloak 26 OIDC** + 官方 **Kafka 4.1.1 `KafkaShareConsumer`** | **4 / 4 PASS** | 严格 S3 SigV4 上传/驱逐/重启冷读；真实 MIT keytab + JDK JGSS 双向认证与 ACL；Keycloak RS256 远程 JWKS；官方 4.1.1 共享消费队列（0.51s） |
-| **L7. 四大重型计算生态与同机官方基准** | **Kafka Streams 3.9.1** + **分布式 Kafka Connect 3.9.2** + **Flink 1.20.1** + **Spark 3.5.4** + 官方 `kafka-*-perf-test.sh` | **4 / 4 PASS** | Streams EOS v2（6.58s）、Connect REST Source/Sink（13s）、Flink EOS 2PC（7.28s）、Spark Checkpoint 续传（16.64s）；本机冷启动 35ms vs 7,625ms |
+| **L7. 四大重型计算生态流水线** | **Kafka Streams 3.9.1** + **分布式 Kafka Connect 3.9.2** + **Flink 1.20.1** + **Spark 3.5.4** | **4 / 4 PASS** | Streams EOS v2（6.58s）、Connect REST Source/Sink（13s）、Flink EOS 2PC（7.28s）、Spark Checkpoint 续传（16.64s） |
+| **L8. Linux 6.8 性能基准、5 分钟 Soak 与崩溃恢复** | 腾讯云 CVM（4 vCPU Xeon 8576C / 7.4 GiB）同机对比 **Apache Kafka 4.2.2 & 4.4.0** + 60.5 GiB 持续混合压测 + `SIGKILL`/`SIGTERM` | **全部 PASS** | 冷启动 **3 ms** vs 2,446 ms；全 6 项吞吐、均延迟与内存领先最新 Kafka 4.4.0（W1 +39.2%、W4 延迟低 15×、W5 纯读 2.34×、RSS 440 MB vs 1,158 MB）；5 分钟 Soak 零泄漏；硬杀/优雅停机 100% 恢复 |
 
 ### 2. 多版本 × 6 套独立协议栈对照矩阵摘要
 
@@ -255,26 +256,30 @@ await producer.send({ topic: "orders", messages: [{ key: "k1", value: "hello rus
 
 > `*` Kafka `3.9.2` 尚未启用 GA 版 KIP-848，故在 3.9 上自动跳过 KIP-848 用例（6 项）；Kafka `4.0`–`4.4` 与 `rustkafka` 全部 **97/97 零跳过全绿**。
 
-### 3. 本机同口径官方性能工具对比快照（macOS ARM64 POSIX I/O）
+### 3. Linux 6.8 云服务器同机性能基准与耐久性实测快照
 
-使用官方 `apache/kafka:4.2.2` 自带 `kafka-producer-perf-test.sh` / `kafka-consumer-perf-test.sh`（200,000 × 1KB，6 分区，`acks=1`，异步 Page Cache 刷盘）同机实测（[`run_perf_compare.sh`](tests/compat/run_perf_compare.sh)）：
+在腾讯云 CVM（Ubuntu 24.04.5 LTS，Linux 6.8，**4 vCPU Intel Xeon Platinum 8576C**，**7.4 GiB RAM**，ext4 云盘裸写 ~109 MB/s）上，使用官方 Apache Kafka 自带 `kafka-producer-perf-test.sh` / `kafka-consumer-perf-test.sh`（12 分区，`acks=1`，Kafka 4.2.2 & 最新 4.4.0 均分配 `-Xmx3G -Xms3G`）实测结果（完整数据与 macOS 对照见 [`docs/testing-report.md`](docs/testing-report.md)）：
 
-| 实测指标 | RustKafka (release) | Apache Kafka 4.2.2 (KRaft) | 对比 |
-| :--- | :---: | :---: | :---: |
-| **冷启动时间** | **35 ms** | 7,625 ms | **快 218×** |
-| **写吞吐 (`acks=1`)** | **144,928 msg/s (141.53 MB/s)** | 106,440 msg/s (103.94 MB/s) | **+36%** |
-| **写延迟 (avg / p50 / p99)** | **2.11 / 1 / 10 ms** | 8.45 / 6 / 34 ms | **低 3.4×–6×** |
-| **消费吞吐 (含 Rebalance)** | **121,286 msg/s (118.44 MB/s)** | 65,104 msg/s (63.58 MB/s) | **快 1.86×** |
-| **压测后内存占用** | **323 MB** | 401.6 MiB | **低 ~20%** |
+| 实测指标（12 分区，`acks=1`） | RustKafka `v0.1.0` | **RustKafka 优化版（默认 `Periodic` 100ms fsync）** | Apache Kafka `4.2.2`（`-Xmx3G`） | **Apache Kafka `4.4.0`（最新，`-Xmx3G`）** | 优化版 vs Kafka `4.4.0` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **冷启动时间** | 6 ms | **3 ms** | 2,683 ms | 2,446 ms | **快 815×** |
+| **W1 单写 (1M × 1KB)** | 124,008 msg/s (avg 187ms) | **220,459 msg/s (avg 3.20ms, p99 38ms)** | 162,206 msg/s (avg 34.1ms, p99 176ms) | 158,428 msg/s (avg 36.6ms, p99 237ms) | **+39.2% / 延迟低 11.4×** |
+| **W2 低延迟 (200k × 256B, linger=0)** | 138,217 msg/s (avg 269ms) | **209,644 msg/s (avg 8.39ms, p50 5ms)** | 165,563 msg/s (avg 17.8ms, p50 15ms) | 205,550 msg/s (avg 11.7ms, p50 9ms, p99 36ms) | **+2.0% / 均延迟低 28%** |
+| **W3 LZ4 压缩 (1M × 1KB)** | 113,109 msg/s (avg 171ms) | **173,250 msg/s (avg 2.77ms, p99 62ms)** | 141,323 msg/s (avg 29.3ms, p99 430ms) | 117,192 msg/s (avg 77.8ms, p99 752ms) | **+47.8% / p99 低 12.1×** |
+| **W4 4 并发写 (2M × 1KB)** | 114,943 msg/s (avg 652–703ms) | **157,196 msg/s (avg 12.6–15.2ms, p99 158–176ms)** | 136,101 msg/s (avg 351–444ms, p99 1.08–1.45s) | 136,323 msg/s (avg 189–235ms, p99 645–750ms) | **+15.3% / 延迟低 15.2×** |
+| **W5 单消费冷读 (1M × 1KB)** | 360,231 msg/s (fetch 484 MB/s) | **535,045 msg/s (纯 fetch 682.9 MB/s)** | 107,585 msg/s (纯 fetch 197.2 MB/s) | 129,786 msg/s (纯 fetch 291.7 MB/s) | **4.12× 总吞吐 / 2.34× 纯读** |
+| **W6 4 并发消费 (2M × 1KB)** | 253,550 msg/s | **280,308 msg/s (273.7 MB/s)** | 205,318 msg/s (200.5 MB/s) | 199,581 msg/s (194.9 MB/s) | **+40.4%** |
+| **压测后 RSS / 峰值 RSS** | 2,792 MB / 2,892 MB | **440 MB / 448 MB** | 1,624 MB / 1,624 MB | 1,158 MB / 1,158 MB | **内存低 2.63×** |
 
-> 注：以上为 macOS ARM64 单压测机 POSIX I/O 实测数据（且 RustKafka 经过 Docker-to-Host 网桥），Linux 裸机 `io_uring` + NVMe 多客户端基准有待目标服务器补测。
+- **5 分钟持续 Soak 耐久性**：70,000 msg/s 持续写入 2,100 万条（20.5 GiB）+ 双消费组实时消费 4,100 万条（40.0 GiB），高频 32 MB 切段（~640 次）与 256 MB/分区自动保留删除（~540 次）下，RSS 全程锁定 **353–378 MB**（峰值止步 **388 MB**），Open FDs 稳在 **300–346**，写入均延迟恒定 **2.1 ms（p99 34–35 ms）**，零内存/句柄泄漏。
+- **真实崩溃恢复**：`strict-sync + acks=all + SIGKILL` **5,000/5,000（0 丢数）**；默认 `periodic` 写入飞行中 `SIGKILL` **9,941/9,941（100% 恢复、0 损坏）**；`SIGTERM` 优雅停机 **1 ms** 并完整恢复 **20,000/20,000**。
 
 ### 4. 已知边界与未覆盖场景
 
-此前列出的高可用混沌边界、5 项前沿协议、三大真实外部基础设施联调（VersityGW S3 / MIT `krb5kdc` / Keycloak 26 OIDC）、官方 Kafka 4.1.1 `KafkaShareConsumer` 以及四大重型计算生态（Kafka Streams EOS v2 / 分布式 Kafka Connect / Apache Flink EOS 2PC / Apache Spark Structured Streaming）**均已在本机真实跑通**。当前仅余受限于单机 macOS 硬件与时长的两项边界（详见 [`docs/testing-report.md#7-未覆盖场景与已知限制透明声明`](docs/testing-report.md#7-未覆盖场景与已知限制透明声明)）：
+此前列出的高可用混沌边界、5 项前沿协议、三大真实外部基础设施联调（VersityGW S3 / MIT `krb5kdc` / Keycloak 26 OIDC）、官方 Kafka 4.1.1 `KafkaShareConsumer`、四大重型计算生态（Kafka Streams EOS v2 / 分布式 Kafka Connect / Apache Flink EOS 2PC / Apache Spark Structured Streaming），以及 **Linux 6.8 云主机性能对比、5 分钟 60.5 GiB 持续 Soak 与 `SIGKILL` 崩溃恢复**均已真实跑通。当前仅余两项超大规模物理集群边界（详见 [`docs/testing-report.md#7-未覆盖场景与已知限制透明声明`](docs/testing-report.md#7-未覆盖场景与已知限制透明声明)）：
 
-- **Linux 6.x 裸机 `io_uring` 与多机 OpenMessaging Benchmark**：当前实测均在 macOS ARM64（POSIX I/O）完成，Linux 裸机 `io_uring` / `sendfile` 与多压测机万兆极限压测报告待目标服务器产出。
-- **7×24 小时多物理机长周期 Soak 浸泡压测**：多物理机长周期高负载内存/FD/跨机房网络抖动浸泡验证需在生产级预发集群补跑（Kerberos 当前内置主流 `aes128/256-cts-hmac-sha1-96` + `QOP=auth`，建议生产配合 TLS 并按目标 AD/云 S3 环境做上线前联调）。
+- **Linux 6.x 物理裸机 `io_uring` 与多机 OpenMessaging Benchmark**：当前 Linux 实测在 4 vCPU 云服务器（POSIX `pread`/`writev` 后端）完成，物理裸机上的 `io_uring` / `sendfile` 与多压测机万兆极限报告待物理集群产出。
+- **多物理机 7×24 小时超长周期 Soak 与跨机房网络抖动**：多台独立物理机 24–72 小时跨机房网络抖动浸泡建议在生产预发集群补跑（Kerberos 当前内置主流 `aes128/256-cts-hmac-sha1-96` + `QOP=auth`，建议生产配合 TLS 并按目标 AD/云 S3 环境做上线前联调）。
 
 ### 5. 一键复现全部测试
 
@@ -347,7 +352,7 @@ Workspace 包含 14 个内聚 Crate（全部启用 `#![forbid(unsafe_code)]`）�
 
 ## 文档导航
 
-- [**测试与兼容性验证报告 (`docs/testing-report.md`)**](docs/testing-report.md) — 7 层实测结果、覆盖率明细、21 个已修复真实缺陷与诚实缺口清单
+- [**测试与兼容性验证报告 (`docs/testing-report.md`)**](docs/testing-report.md) — 8 层实测结果（含 Linux 6.8 基准与 60.5 GiB Soak）、覆盖率明细、25 个已修复真实缺陷与诚实缺口清单
 - [**设计与架构总览 (`docs/README.md`)**](docs/README.md) — 项目定位、性能口径校准与核心架构决策（ADR）
 - [**系统总体架构 (`docs/architecture.md`)**](docs/architecture.md) — 分层数据流、并发模型、背压与内存预算设计
 - [**Kafka 协议与存储引擎 (`docs/protocol-and-storage.md`)**](docs/protocol-and-storage.md) — 代码生成机制、协议矩阵与 Segment 存储细节

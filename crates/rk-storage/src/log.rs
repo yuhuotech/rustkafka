@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 use rk_common::{ErrorCode, LeaderEpoch, Offset, RkError, RkResult, TimestampMs};
 use rk_config::FlushPolicy;
-use rk_protocol::{RecordBatchHeader, split_raw_batches, validate_and_patch_batch};
+use rk_protocol::{RecordBatchHeader, patch_validated_batch, split_raw_batches};
 
 use crate::compaction::{CompactionStats, compact_sealed_segments};
-use crate::hot_tail::HotTailRing;
+use crate::hot_tail::{GlobalHotTailBudget, HotTailRing};
 use crate::index::{AbortedTxn, LeaderEpochIndex};
 use crate::io::{FileSlice, StorageIo};
 use crate::segment::Segment;
@@ -17,6 +19,7 @@ use crate::segment::Segment;
 pub struct PartitionLogConfig {
     pub segment_size_bytes: u64,
     pub hot_tail_cache_bytes: usize,
+    pub global_hot_tail_budget: Option<Arc<GlobalHotTailBudget>>,
     pub flush_policy: FlushPolicy,
     pub log_append_time: bool,
 }
@@ -26,6 +29,7 @@ impl Default for PartitionLogConfig {
         Self {
             segment_size_bytes: 64 * 1024 * 1024,
             hot_tail_cache_bytes: 4 * 1024 * 1024,
+            global_hot_tail_budget: None,
             flush_policy: FlushPolicy::Periodic,
             log_append_time: false,
         }
@@ -52,6 +56,7 @@ pub struct AppendResult {
 #[derive(Debug, Clone)]
 pub struct FetchLogResult {
     pub batches: Vec<(RecordBatchHeader, Bytes)>,
+    pub contiguous_raw: Option<Bytes>,
     pub aborted_txns: Vec<AbortedTxn>,
     pub high_watermark: Offset,
     pub log_start_offset: Offset,
@@ -72,6 +77,8 @@ pub struct PartitionLog {
     last_stable_offset: Offset,
     epoch_index: LeaderEpochIndex,
     hot_tail: HotTailRing,
+    dirty: AtomicBool,
+    pending_sealed_flush: Mutex<Vec<PathBuf>>,
 }
 
 impl PartitionLog {
@@ -115,7 +122,10 @@ impl PartitionLog {
             .unwrap_or(0);
         let epoch_path = dir.join("leader-epoch-checkpoint");
         let epoch_index = LeaderEpochIndex::load(&epoch_path, io.as_ref())?;
-        let hot_tail = HotTailRing::new(config.hot_tail_cache_bytes);
+        let hot_tail = HotTailRing::with_global_budget(
+            config.hot_tail_cache_bytes,
+            config.global_hot_tail_budget.clone(),
+        );
 
         Ok(Self {
             dir,
@@ -127,6 +137,8 @@ impl PartitionLog {
             last_stable_offset: leo,
             epoch_index,
             hot_tail,
+            dirty: AtomicBool::new(false),
+            pending_sealed_flush: Mutex::new(Vec::new()),
         })
     }
 
@@ -200,6 +212,18 @@ impl PartitionLog {
         advance_hw_immediately: bool,
     ) -> RkResult<AppendResult> {
         let incoming = split_raw_batches(raw_payload)?;
+        self.append_validated_batches(incoming, leader_epoch, now_ms, advance_hw_immediately)
+    }
+
+    /// Fast-path append for batches whose CRC32C & headers were already validated by the caller.
+    /// Mutates `base_offset` and `leader_epoch` in-place with zero copy when uniquely owned.
+    pub fn append_validated_batches(
+        &mut self,
+        incoming: Vec<(RecordBatchHeader, Bytes)>,
+        leader_epoch: LeaderEpoch,
+        now_ms: TimestampMs,
+        advance_hw_immediately: bool,
+    ) -> RkResult<AppendResult> {
         if incoming.is_empty() {
             return Err(RkError::kafka(
                 ErrorCode::InvalidRecord,
@@ -217,9 +241,9 @@ impl PartitionLog {
             None
         };
 
-        for (_, raw_frame) in incoming {
+        for (in_hdr, raw_frame) in incoming {
             let (hdr, frame) =
-                validate_and_patch_batch(&raw_frame, cursor_offset, leader_epoch, log_ts)?;
+                patch_validated_batch(in_hdr, raw_frame, cursor_offset, leader_epoch, log_ts)?;
             cursor_offset = hdr.next_offset();
             total_records += hdr.records_count;
             patched.push((hdr, frame));
@@ -233,6 +257,13 @@ impl PartitionLog {
             .next_back()
             .is_some_and(|s| s.size_bytes > 0 && s.size_bytes + incoming_bytes > self.config.segment_size_bytes);
         if need_roll {
+            if self.dirty.swap(false, Ordering::AcqRel)
+                && let Some(prev) = self.segments.values().next_back()
+            {
+                self.pending_sealed_flush
+                    .lock()
+                    .push(prev.log_path.clone());
+            }
             let new_seg = Segment::create(&self.dir, first_offset, self.io.as_ref())?;
             self.segments.insert(first_offset, new_seg);
         }
@@ -249,6 +280,9 @@ impl PartitionLog {
             .next_back()
             .ok_or_else(|| RkError::Internal("no active segment".into()))?;
         active.append_batches(&patched, self.io.as_ref(), sync)?;
+        if !sync {
+            self.dirty.store(true, Ordering::Release);
+        }
 
         for (hdr, frame) in patched {
             self.hot_tail.push(hdr, frame);
@@ -292,6 +326,13 @@ impl PartitionLog {
             .next_back()
             .is_some_and(|s| s.size_bytes > 0 && s.size_bytes + incoming_bytes > self.config.segment_size_bytes);
         if need_roll {
+            if self.dirty.swap(false, Ordering::AcqRel)
+                && let Some(prev) = self.segments.values().next_back()
+            {
+                self.pending_sealed_flush
+                    .lock()
+                    .push(prev.log_path.clone());
+            }
             let new_seg = Segment::create(&self.dir, first_hdr.base_offset, self.io.as_ref())?;
             self.segments.insert(first_hdr.base_offset, new_seg);
         }
@@ -313,6 +354,9 @@ impl PartitionLog {
             .next_back()
             .ok_or_else(|| RkError::Internal("no active segment".into()))?;
         active.append_batches(&batches, self.io.as_ref(), sync)?;
+        if !sync {
+            self.dirty.store(true, Ordering::Release);
+        }
         for (hdr, frame) in &batches {
             self.hot_tail.push(*hdr, frame.clone());
         }
@@ -326,6 +370,28 @@ impl PartitionLog {
         max_bytes: usize,
         read_committed: bool,
         is_follower: bool,
+    ) -> RkResult<FetchLogResult> {
+        self.read_inner(fetch_offset, max_bytes, read_committed, is_follower, false)
+    }
+
+    /// Zero-copy fast path for Fetch v4+: skips per-batch Vec allocation on disk reads.
+    pub fn read_raw_fast(
+        &self,
+        fetch_offset: Offset,
+        max_bytes: usize,
+        read_committed: bool,
+        is_follower: bool,
+    ) -> RkResult<FetchLogResult> {
+        self.read_inner(fetch_offset, max_bytes, read_committed, is_follower, true)
+    }
+
+    fn read_inner(
+        &self,
+        fetch_offset: Offset,
+        max_bytes: usize,
+        read_committed: bool,
+        is_follower: bool,
+        raw_only: bool,
     ) -> RkResult<FetchLogResult> {
         let leo = self.log_end_offset();
         if fetch_offset < self.log_start_offset || fetch_offset > leo {
@@ -349,6 +415,7 @@ impl PartitionLog {
         if fetch_offset >= upper_offset {
             return Ok(FetchLogResult {
                 batches: Vec::new(),
+                contiguous_raw: None,
                 aborted_txns: Vec::new(),
                 high_watermark: self.high_watermark,
                 log_start_offset: self.log_start_offset,
@@ -367,6 +434,7 @@ impl PartitionLog {
         if let Some(cached) = self.hot_tail.read_from(fetch_offset, upper_offset, max_bytes) {
             return Ok(FetchLogResult {
                 batches: cached,
+                contiguous_raw: None,
                 aborted_txns,
                 high_watermark: self.high_watermark,
                 log_start_offset: self.log_start_offset,
@@ -375,16 +443,21 @@ impl PartitionLog {
             });
         }
 
-        // Cold path: locate segment via BTreeMap range and read (returning FileSlice for sendfile)
+        // Cold path: locate segment via BTreeMap range and read using pooled zero-copy pread
         let Some((_, seg)) = self.segments.range(..=fetch_offset).next_back() else {
             return Err(RkError::kafka(
                 ErrorCode::OffsetMovedToTieredStorage,
                 format!("offset {fetch_offset} evicted locally; fetch from tiered remote storage"),
             ));
         };
-        let res = seg.read_range(fetch_offset, upper_offset, max_bytes, self.io.as_ref())?;
+        let res = if raw_only {
+            seg.read_range_raw_only(fetch_offset, upper_offset, max_bytes, self.io.as_ref())?
+        } else {
+            seg.read_range(fetch_offset, upper_offset, max_bytes, self.io.as_ref())?
+        };
         Ok(FetchLogResult {
             batches: res.batches,
+            contiguous_raw: res.contiguous_raw,
             aborted_txns,
             high_watermark: self.high_watermark,
             log_start_offset: self.log_start_offset,
@@ -480,6 +553,9 @@ impl PartitionLog {
         retention_bytes: i64,
         now_ms: TimestampMs,
     ) -> RkResult<usize> {
+        if self.segments.len() <= 1 {
+            return Ok(0);
+        }
         let mut deleted = 0usize;
         let active_base = *self.segments.keys().next_back().unwrap_or(&0);
 
@@ -568,10 +644,43 @@ impl PartitionLog {
     }
 
     pub fn flush(&self) -> RkResult<()> {
+        let sealed: Vec<PathBuf> = std::mem::take(&mut *self.pending_sealed_flush.lock());
+        for path in sealed {
+            if self.io.exists(&path) {
+                self.io.sync_file(&path)?;
+            }
+        }
         if let Some(active) = self.segments.values().next_back() {
             active.sync(self.io.as_ref())?;
         }
+        self.dirty.store(false, Ordering::Release);
         Ok(())
+    }
+
+    /// Consumes pending dirty state and returns `(io, paths)` so background flushers can
+    /// invoke `fdatasync(2)` completely outside the partition `RwLock`.
+    pub fn take_dirty_flush_targets(&self) -> Option<(Arc<dyn StorageIo>, Vec<PathBuf>)> {
+        let mut paths = {
+            let mut guard = self.pending_sealed_flush.lock();
+            if guard.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *guard)
+            }
+        };
+        if self.dirty.swap(false, Ordering::AcqRel)
+            && let Some(active) = self.segments.values().next_back()
+        {
+            paths.push(active.log_path.clone());
+        }
+        if paths.is_empty() {
+            return None;
+        }
+        Some((Arc::clone(&self.io), paths))
+    }
+
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
 
     /// Reads all sealed (non-active) segments not yet present in `already_uploaded_bases`

@@ -196,6 +196,25 @@ pub fn build_start_config(args: &StartArgs) -> RkResult<Config> {
     Ok(cfg)
 }
 
+async fn wait_for_shutdown_signal() -> RkResult<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())
+            .map_err(|e| RkError::Internal(format!("install SIGTERM handler: {e}")))?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
 pub async fn run_cli(cli: Cli) -> RkResult<String> {
     match cli.command {
         Commands::Start(args) => {
@@ -214,7 +233,7 @@ pub async fn run_cli(cli: Cli) -> RkResult<String> {
             println!("  Web UI/Metrics : http://{}/  (Prometheus: /metrics)", http.addr());
             println!("============================================================");
 
-            tokio::signal::ctrl_c().await?;
+            wait_for_shutdown_signal().await?;
             println!("\nShutting down gracefully (Controlled Shutdown)...");
             http.shutdown();
             broker.shutdown().await?;

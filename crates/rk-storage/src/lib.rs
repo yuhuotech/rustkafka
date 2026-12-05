@@ -8,7 +8,7 @@ pub mod segment;
 pub mod tiered;
 
 pub use compaction::CompactionStats;
-pub use hot_tail::HotTailRing;
+pub use hot_tail::{GlobalHotTailBudget, HotTailRing};
 pub use index::{AbortedTxn, EpochEntry, LeaderEpochIndex, OffsetIndex, TimeIndex, TxnIndex};
 pub use io::{FaultInjectingIo, FileSlice, PosixIo, StorageIo};
 pub use log::{
@@ -52,8 +52,9 @@ mod tests {
             hot_tail_cache_bytes: 256,
             flush_policy: FlushPolicy::StrictSync,
             log_append_time: false,
+            ..Default::default()
         };
-        let mut log = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo)).unwrap();
+        let mut log = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo::new())).unwrap();
 
         for i in 0..10 {
             let batch = make_batch(1000 + i * 100, &[(b"key", Some(b"payload-0123456789abcdef"))]);
@@ -95,6 +96,7 @@ mod tests {
             hot_tail_cache_bytes: 0,
             flush_policy: FlushPolicy::Periodic,
             log_append_time: false,
+            ..Default::default()
         };
         let mut log = PartitionLog::open(dir.path(), cfg.clone(), fault_io.clone()).unwrap();
         log.append_raw(make_batch(1000, &[(b"a", Some(b"1"))]), 1, 1000, true)
@@ -111,7 +113,7 @@ mod tests {
         drop(log);
 
         // Reopen recovers cleanly to offset 2 by truncating partial tail
-        let mut recovered = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo)).unwrap();
+        let mut recovered = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo::new())).unwrap();
         assert_eq!(recovered.log_end_offset(), 2);
         assert_eq!(recovered.end_offset_for_epoch(1), (1, 1));
         assert_eq!(recovered.end_offset_for_epoch(2), (2, 2));
@@ -131,8 +133,9 @@ mod tests {
             hot_tail_cache_bytes: 0,
             flush_policy: FlushPolicy::Periodic,
             log_append_time: false,
+            ..Default::default()
         };
-        let mut log = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo)).unwrap();
+        let mut log = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo::new())).unwrap();
         log.append_raw(make_batch(1000, &[(b"k1", Some(b"v1-old-padding-data"))]), 1, 1000, true)
             .unwrap();
         log.append_raw(make_batch(2000, &[(b"k2", None)]), 1, 2000, true) // tombstone
@@ -214,7 +217,7 @@ mod tests {
     #[test]
     fn indexes_persistence_follower_append_and_io_faults() {
         let dir = tempfile::tempdir().unwrap();
-        let io = PosixIo;
+        let io = PosixIo::new();
 
         // OffsetIndex & TimeIndex load/roundtrip
         let mut oidx = OffsetIndex::new(10);
@@ -241,7 +244,7 @@ mod tests {
         // Follower append & delete_records_before
         let log_dir = tempfile::tempdir().unwrap();
         let mut follower_log =
-            PartitionLog::open(log_dir.path(), PartitionLogConfig::default(), Arc::new(PosixIo))
+            PartitionLog::open(log_dir.path(), PartitionLogConfig::default(), Arc::new(PosixIo::new()))
                 .unwrap();
         let b0 = make_batch(1000, &[(b"k", Some(b"v0"))]);
         let (_, patched0) = rk_protocol::validate_and_patch_batch(&b0, 0, 1, None).unwrap();

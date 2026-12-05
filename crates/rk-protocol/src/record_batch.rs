@@ -94,6 +94,15 @@ impl RecordBatchHeader {
 
 /// Parses the 61-byte header of a single RecordBatch v2 frame and validates CRC32C.
 pub fn parse_batch_header(raw: &[u8]) -> RkResult<RecordBatchHeader> {
+    parse_batch_header_inner(raw, true)
+}
+
+/// Fast-path O(1) header parse for already-validated stored segments (skips redundant CRC32C).
+pub fn parse_batch_header_unchecked(raw: &[u8]) -> RkResult<RecordBatchHeader> {
+    parse_batch_header_inner(raw, false)
+}
+
+fn parse_batch_header_inner(raw: &[u8], verify_crc: bool) -> RkResult<RecordBatchHeader> {
     if raw.len() < RECORD_BATCH_HEADER_LEN {
         return Err(RkError::CorruptData(format!(
             "record batch shorter than {RECORD_BATCH_HEADER_LEN} bytes: {}",
@@ -124,11 +133,13 @@ pub fn parse_batch_header(raw: &[u8]) -> RkResult<RecordBatchHeader> {
         ));
     }
     let crc = cur.get_u32();
-    let computed_crc = crc32c::crc32c(&raw[21..total_len]);
-    if crc != computed_crc {
-        return Err(RkError::CorruptData(format!(
-            "CRC32C mismatch: header={crc:#x}, computed={computed_crc:#x}"
-        )));
+    if verify_crc {
+        let computed_crc = crc32c::crc32c(&raw[21..total_len]);
+        if crc != computed_crc {
+            return Err(RkError::CorruptData(format!(
+                "CRC32C mismatch: header={crc:#x}, computed={computed_crc:#x}"
+            )));
+        }
     }
     let attributes = cur.get_i16();
     let last_offset_delta = cur.get_i32();
@@ -163,18 +174,27 @@ pub fn parse_batch_header(raw: &[u8]) -> RkResult<RecordBatchHeader> {
     })
 }
 
-/// Zero-decompression fast path: validates CRC32C and patches `base_offset`, `leader_epoch`,
-/// and optionally `LogAppendTime` directly on the raw wire frame.
-pub fn validate_and_patch_batch(
-    raw: &[u8],
+/// Patches `base_offset`, `leader_epoch`, and optional `LogAppendTime` on an already
+/// CRC32C-validated RecordBatch v2 frame, mutating in-place with zero copy when uniquely owned.
+pub fn patch_validated_batch(
+    mut header: RecordBatchHeader,
+    raw: Bytes,
     new_base_offset: Offset,
     new_leader_epoch: LeaderEpoch,
     log_append_time: Option<TimestampMs>,
 ) -> RkResult<(RecordBatchHeader, Bytes)> {
-    let mut header = parse_batch_header(raw)?;
     let total_len = header.total_frame_len();
-    let mut patched = BytesMut::with_capacity(total_len);
-    patched.put_slice(&raw[..total_len]);
+    let mut patched = match raw.try_into_mut() {
+        Ok(mut bm) => {
+            bm.truncate(total_len);
+            bm
+        }
+        Err(shared) => {
+            let mut bm = BytesMut::with_capacity(total_len);
+            bm.put_slice(&shared[..total_len]);
+            bm
+        }
+    };
 
     // Bytes 0..8 = base_offset, 12..16 = leader_epoch (both outside CRC32C range 21..)
     patched[0..8].copy_from_slice(&new_base_offset.to_be_bytes());
@@ -195,6 +215,25 @@ pub fn validate_and_patch_batch(
     }
 
     Ok((header, patched.freeze()))
+}
+
+/// Zero-decompression fast path: validates CRC32C and patches `base_offset`, `leader_epoch`,
+/// and optionally `LogAppendTime` directly on the raw wire frame.
+pub fn validate_and_patch_batch(
+    raw: &[u8],
+    new_base_offset: Offset,
+    new_leader_epoch: LeaderEpoch,
+    log_append_time: Option<TimestampMs>,
+) -> RkResult<(RecordBatchHeader, Bytes)> {
+    let header = parse_batch_header(raw)?;
+    let total_len = header.total_frame_len();
+    patch_validated_batch(
+        header,
+        Bytes::copy_from_slice(&raw[..total_len]),
+        new_base_offset,
+        new_leader_epoch,
+        log_append_time,
+    )
 }
 
 /// Splits a buffer containing one or more concatenated RecordBatch v2 frames into validated slices.

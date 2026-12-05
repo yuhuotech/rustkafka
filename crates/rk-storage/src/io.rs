@@ -1,9 +1,50 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{IoSlice, Write};
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use bytes::Bytes;
+use dashmap::DashMap;
+use parking_lot::Mutex;
 use rk_common::{RkError, RkResult};
+
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+
+const MAX_CACHED_FDS: usize = 512;
+const MAX_POOLED_READ_BUFS: usize = 32;
+const MAX_POOLED_BUF_CAP: usize = 4 * 1024 * 1024;
+
+/// Recycled page-faulted read buffer returned to the pool automatically when the last
+/// zero-copy `Bytes` slice drops after `writev(2)` completes — eliminates Linux `mmap`/`munmap`
+/// page-fault storms and `memset(0)` zero-fills in 100% safe Rust (`#![forbid(unsafe_code)]`).
+struct PooledBuf {
+    buf: Vec<u8>,
+    len: usize,
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AsRef<[u8]> for PooledBuf {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for PooledBuf {
+    fn drop(&mut self) {
+        let v = std::mem::take(&mut self.buf);
+        if v.capacity() >= 64 * 1024 && v.capacity() <= MAX_POOLED_BUF_CAP {
+            let mut pool = self.pool.lock();
+            if pool.len() < MAX_POOLED_READ_BUFS {
+                pool.push(v);
+            }
+        }
+    }
+}
 
 /// Descriptor for zero-copy `sendfile()` transfer on Linux plain-TCP Fetch paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +60,9 @@ pub trait StorageIo: Send + Sync + std::fmt::Debug {
     fn append_vectored(&self, path: &Path, chunks: &[&[u8]]) -> RkResult<u64>;
     fn write_all_overwrite(&self, path: &Path, data: &[u8]) -> RkResult<()>;
     fn read_at(&self, path: &Path, offset: u64, len: usize) -> RkResult<Vec<u8>>;
+    fn read_at_bytes(&self, path: &Path, offset: u64, len: usize) -> RkResult<Bytes> {
+        Ok(Bytes::from(self.read_at(path, offset, len)?))
+    }
     fn read_all(&self, path: &Path) -> RkResult<Vec<u8>>;
     fn file_len(&self, path: &Path) -> RkResult<u64>;
     fn sync_file(&self, path: &Path) -> RkResult<()>;
@@ -28,9 +72,151 @@ pub trait StorageIo: Send + Sync + std::fmt::Debug {
     fn exists(&self, path: &Path) -> bool;
 }
 
-/// Portable high-performance POSIX file I/O backend (macOS & Linux).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PosixIo;
+#[derive(Debug)]
+struct CachedWriter {
+    file: Arc<File>,
+    len: u64,
+}
+
+#[cfg(unix)]
+type CachedReader = Arc<File>;
+
+#[cfg(not(unix))]
+type CachedReader = Arc<Mutex<File>>;
+
+/// High-performance POSIX file I/O backend with bounded open-FD caching:
+/// - Appends reuse cached append-mode FDs + `write_vectored` (eliminates open/fstat/close per batch).
+/// - Reads on Unix reuse cached FDs + lock-free `FileExt::read_at` (`pread(2)`) for concurrent consumers.
+#[derive(Debug, Default)]
+pub struct PosixIo {
+    writers: DashMap<PathBuf, Arc<Mutex<CachedWriter>>>,
+    readers: DashMap<PathBuf, CachedReader>,
+    read_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl PosixIo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn take_read_buf(&self, min_len: usize) -> Vec<u8> {
+        let mut buf = self.read_pool.lock().pop().unwrap_or_default();
+        if buf.len() < min_len {
+            buf.resize(min_len, 0);
+        }
+        buf
+    }
+
+    fn invalidate(&self, path: &Path) {
+        self.writers.remove(path);
+        self.readers.remove(path);
+    }
+
+    fn get_or_open_writer(&self, path: &Path) -> RkResult<Arc<Mutex<CachedWriter>>> {
+        if let Some(w) = self.writers.get(path) {
+            return Ok(Arc::clone(w.value()));
+        }
+        if self.writers.len() >= MAX_CACHED_FDS {
+            // Bounded eviction keeps FD count strictly controlled under high partition counts
+            let evict: Vec<PathBuf> = self
+                .writers
+                .iter()
+                .take(MAX_CACHED_FDS / 2)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in evict {
+                self.writers.remove(&k);
+            }
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let len = file.metadata()?.len();
+        let entry = Arc::new(Mutex::new(CachedWriter {
+            file: Arc::new(file),
+            len,
+        }));
+        let arc = self
+            .writers
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::clone(&entry));
+        Ok(Arc::clone(arc.value()))
+    }
+
+    fn get_or_open_reader(&self, path: &Path) -> RkResult<CachedReader> {
+        if let Some(r) = self.readers.get(path) {
+            return Ok(Arc::clone(r.value()));
+        }
+        if self.readers.len() >= MAX_CACHED_FDS {
+            let evict: Vec<PathBuf> = self
+                .readers
+                .iter()
+                .take(MAX_CACHED_FDS / 2)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in evict {
+                self.readers.remove(&k);
+            }
+        }
+        let file = File::open(path)?;
+        #[cfg(unix)]
+        let entry = Arc::new(file);
+        #[cfg(not(unix))]
+        let entry = Arc::new(Mutex::new(file));
+        let arc = self
+            .readers
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::clone(&entry));
+        Ok(Arc::clone(arc.value()))
+    }
+}
+
+fn write_all_slices(mut file: &File, chunks: &[&[u8]]) -> std::io::Result<usize> {
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+    if chunks.len() == 1 {
+        file.write_all(chunks[0])?;
+        return Ok(chunks[0].len());
+    }
+    let total: usize = chunks.iter().map(|c| c.len()).sum();
+    if chunks.len() <= 16 {
+        let mut io_slices = [IoSlice::new(&[]); 16];
+        for (i, c) in chunks.iter().enumerate() {
+            io_slices[i] = IoSlice::new(c);
+        }
+        let mut slice_idx = 0usize;
+        let mut inner_off = 0usize;
+        while slice_idx < chunks.len() {
+            let written = if inner_off == 0 {
+                file.write_vectored(&io_slices[slice_idx..chunks.len()])?
+            } else {
+                file.write(&chunks[slice_idx][inner_off..])?
+            };
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write_vectored returned 0 bytes",
+                ));
+            }
+            let mut rem = written;
+            while rem > 0 && slice_idx < chunks.len() {
+                let avail = chunks[slice_idx].len() - inner_off;
+                if rem >= avail {
+                    rem -= avail;
+                    slice_idx += 1;
+                    inner_off = 0;
+                } else {
+                    inner_off += rem;
+                    rem = 0;
+                }
+            }
+        }
+    } else {
+        for c in chunks {
+            file.write_all(c)?;
+        }
+    }
+    Ok(total)
+}
 
 impl StorageIo for PosixIo {
     fn create_dir_all(&self, path: &Path) -> RkResult<()> {
@@ -39,15 +225,27 @@ impl StorageIo for PosixIo {
     }
 
     fn append_vectored(&self, path: &Path, chunks: &[&[u8]]) -> RkResult<u64> {
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-        let start_pos = file.metadata()?.len();
-        for chunk in chunks {
-            file.write_all(chunk)?;
+        let writer = self.get_or_open_writer(path)?;
+        let mut w = writer.lock();
+        let start_pos = w.len;
+        if chunks.is_empty() {
+            return Ok(start_pos);
         }
-        Ok(start_pos)
+        match write_all_slices(&w.file, chunks) {
+            Ok(written) => {
+                w.len += written as u64;
+                Ok(start_pos)
+            }
+            Err(e) => {
+                drop(w);
+                self.invalidate(path);
+                Err(RkError::Io(e))
+            }
+        }
     }
 
     fn write_all_overwrite(&self, path: &Path, data: &[u8]) -> RkResult<()> {
+        self.invalidate(path);
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -59,16 +257,75 @@ impl StorageIo for PosixIo {
     }
 
     fn read_at(&self, path: &Path, offset: u64, len: usize) -> RkResult<Vec<u8>> {
-        let mut file = File::open(path)?;
-        let file_len = file.metadata()?.len();
-        if offset >= file_len {
+        if len == 0 {
             return Ok(Vec::new());
         }
-        let readable = ((file_len - offset) as usize).min(len);
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; readable];
-        file.read_exact(&mut buf)?;
-        Ok(buf)
+        let reader = self.get_or_open_reader(path)?;
+        #[cfg(unix)]
+        {
+            let mut buf = vec![0u8; len];
+            let mut filled = 0usize;
+            while filled < len {
+                let n = reader.read_at(&mut buf[filled..], offset + filled as u64)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            buf.truncate(filled);
+            Ok(buf)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut file = reader.lock();
+            let file_len = file.metadata()?.len();
+            if offset >= file_len {
+                return Ok(Vec::new());
+            }
+            let readable = ((file_len - offset) as usize).min(len);
+            file.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0u8; readable];
+            file.read_exact(&mut buf)?;
+            Ok(buf)
+        }
+    }
+
+    fn read_at_bytes(&self, path: &Path, offset: u64, len: usize) -> RkResult<Bytes> {
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let reader = self.get_or_open_reader(path)?;
+        let mut buf = self.take_read_buf(len);
+        #[cfg(unix)]
+        let filled = {
+            let mut filled = 0usize;
+            while filled < len {
+                let n = reader.read_at(&mut buf[filled..len], offset + filled as u64)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            filled
+        };
+        #[cfg(not(unix))]
+        let filled = {
+            let mut file = reader.lock();
+            let file_len = file.metadata()?.len();
+            if offset >= file_len {
+                0
+            } else {
+                let readable = ((file_len - offset) as usize).min(len);
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut buf[..readable])?;
+                readable
+            }
+        };
+        Ok(Bytes::from_owner(PooledBuf {
+            buf,
+            len: filled,
+            pool: Arc::clone(&self.read_pool),
+        }))
     }
 
     fn read_all(&self, path: &Path) -> RkResult<Vec<u8>> {
@@ -76,16 +333,30 @@ impl StorageIo for PosixIo {
     }
 
     fn file_len(&self, path: &Path) -> RkResult<u64> {
+        if let Some(w) = self.writers.get(path) {
+            return Ok(w.value().lock().len);
+        }
         Ok(std::fs::metadata(path)?.len())
     }
 
     fn sync_file(&self, path: &Path) -> RkResult<()> {
+        // Clone the Arc<File> and drop both the DashMap ref and writer mutex before
+        // invoking fdatasync(2), so concurrent appends are never stalled by disk flush latency.
+        let cached = self
+            .writers
+            .get(path)
+            .map(|w| Arc::clone(&w.value().lock().file));
+        if let Some(file) = cached {
+            file.sync_data()?;
+            return Ok(());
+        }
         let file = OpenOptions::new().write(true).open(path)?;
         file.sync_data()?;
         Ok(())
     }
 
     fn truncate(&self, path: &Path, len: u64) -> RkResult<()> {
+        self.invalidate(path);
         let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(len)?;
         file.sync_data()?;
@@ -93,11 +364,14 @@ impl StorageIo for PosixIo {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> RkResult<()> {
+        self.invalidate(from);
+        self.invalidate(to);
         std::fs::rename(from, to)?;
         Ok(())
     }
 
     fn remove_file(&self, path: &Path) -> RkResult<()> {
+        self.invalidate(path);
         if path.exists() {
             std::fs::remove_file(path)?;
         }
@@ -206,6 +480,10 @@ impl StorageIo for FaultInjectingIo {
 
     fn read_at(&self, path: &Path, offset: u64, len: usize) -> RkResult<Vec<u8>> {
         self.inner.read_at(path, offset, len)
+    }
+
+    fn read_at_bytes(&self, path: &Path, offset: u64, len: usize) -> RkResult<Bytes> {
+        self.inner.read_at_bytes(path, offset, len)
     }
 
     fn read_all(&self, path: &Path) -> RkResult<Vec<u8>> {

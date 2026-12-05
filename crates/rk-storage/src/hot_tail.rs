@@ -1,8 +1,62 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use rk_common::{Offset, TimestampMs};
 use rk_protocol::RecordBatchHeader;
+
+/// Broker-wide shared hot-tail RAM budget preventing multi-partition RSS blowup.
+#[derive(Debug)]
+pub struct GlobalHotTailBudget {
+    max_bytes: usize,
+    used_bytes: AtomicUsize,
+}
+
+impl GlobalHotTailBudget {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn try_reserve(&self, bytes: usize) -> bool {
+        if self.max_bytes == 0 || bytes > self.max_bytes {
+            return false;
+        }
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > self.max_bytes {
+                return false;
+            }
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedBatch {
@@ -11,12 +65,13 @@ pub struct CachedBatch {
 }
 
 /// Bounded in-memory hot-tail ring cache serving live consumers with zero disk I/O
-/// and isolating real-time P99 latency from historical backfill reads.
+/// using O(log N) binary search and an optional broker-wide shared memory cap.
 #[derive(Debug)]
 pub struct HotTailRing {
     max_bytes: usize,
     used_bytes: usize,
     entries: VecDeque<CachedBatch>,
+    global_budget: Option<Arc<GlobalHotTailBudget>>,
 }
 
 impl HotTailRing {
@@ -25,25 +80,60 @@ impl HotTailRing {
             max_bytes,
             used_bytes: 0,
             entries: VecDeque::new(),
+            global_budget: None,
+        }
+    }
+
+    pub fn with_global_budget(
+        max_bytes: usize,
+        global_budget: Option<Arc<GlobalHotTailBudget>>,
+    ) -> Self {
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            entries: VecDeque::new(),
+            global_budget,
+        }
+    }
+
+    fn release_global(&self, bytes: usize) {
+        if let Some(ref g) = self.global_budget {
+            g.release(bytes);
         }
     }
 
     pub fn push(&mut self, header: RecordBatchHeader, raw: Bytes) {
-        if self.max_bytes == 0 || raw.len() > self.max_bytes {
+        let len = raw.len();
+        if self.max_bytes == 0 || len > self.max_bytes {
             return;
         }
-        while self.used_bytes + raw.len() > self.max_bytes {
+        while self.used_bytes + len > self.max_bytes {
             if let Some(evicted) = self.entries.pop_front() {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted.raw.len());
+                let elen = evicted.raw.len();
+                self.used_bytes = self.used_bytes.saturating_sub(elen);
+                self.release_global(elen);
             } else {
                 break;
             }
         }
-        self.used_bytes += raw.len();
+        if let Some(ref g) = self.global_budget {
+            while !g.try_reserve(len) {
+                if let Some(evicted) = self.entries.pop_front() {
+                    let elen = evicted.raw.len();
+                    self.used_bytes = self.used_bytes.saturating_sub(elen);
+                    g.release(elen);
+                } else {
+                    // Global cap saturated by other partitions; OS page cache serves reads cleanly
+                    return;
+                }
+            }
+        }
+        self.used_bytes += len;
         self.entries.push_back(CachedBatch { header, raw });
     }
 
-    /// Attempts to satisfy a Fetch directly from RAM if `start_offset` lies inside the cached tail.
+    /// Attempts to satisfy a Fetch directly from RAM in O(log N) time if `start_offset`
+    /// lies inside the cached tail.
     pub fn read_from(
         &self,
         start_offset: Offset,
@@ -54,12 +144,13 @@ impl HotTailRing {
         if start_offset < first.header.base_offset {
             return None;
         }
+        let start_idx = self
+            .entries
+            .partition_point(|e| e.header.next_offset() <= start_offset);
         let mut out = Vec::new();
         let mut total = 0usize;
-        for entry in &self.entries {
-            if entry.header.next_offset() <= start_offset {
-                continue;
-            }
+        for idx in start_idx..self.entries.len() {
+            let entry = &self.entries[idx];
             if entry.header.base_offset >= max_offset {
                 break;
             }
@@ -79,7 +170,9 @@ impl HotTailRing {
         while let Some(back) = self.entries.back() {
             if back.header.base_offset >= offset {
                 let removed = self.entries.pop_back().unwrap();
-                self.used_bytes = self.used_bytes.saturating_sub(removed.raw.len());
+                let rlen = removed.raw.len();
+                self.used_bytes = self.used_bytes.saturating_sub(rlen);
+                self.release_global(rlen);
             } else {
                 break;
             }
@@ -87,8 +180,10 @@ impl HotTailRing {
     }
 
     pub fn clear(&mut self) {
+        let prev = self.used_bytes;
         self.entries.clear();
         self.used_bytes = 0;
+        self.release_global(prev);
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -97,5 +192,13 @@ impl HotTailRing {
 
     pub fn latest_timestamp(&self) -> Option<TimestampMs> {
         self.entries.back().map(|e| e.header.max_timestamp)
+    }
+}
+
+impl Drop for HotTailRing {
+    fn drop(&mut self) {
+        let prev = self.used_bytes;
+        self.used_bytes = 0;
+        self.release_global(prev);
     }
 }

@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use rk_common::{Offset, RkError, RkResult, TimestampMs};
-use rk_protocol::{RECORD_BATCH_HEADER_LEN, RecordBatchHeader, parse_batch_header};
+use rk_protocol::{
+    RECORD_BATCH_HEADER_LEN, RecordBatchHeader, parse_batch_header, parse_batch_header_unchecked,
+};
 
 use crate::index::{AbortedTxn, OffsetIndex, TimeIndex, TxnIndex};
 use crate::io::{FileSlice, StorageIo};
@@ -12,6 +14,7 @@ const INDEX_INTERVAL_BYTES: u64 = 4096;
 #[derive(Debug, Clone)]
 pub struct SegmentReadResult {
     pub batches: Vec<(RecordBatchHeader, Bytes)>,
+    pub contiguous_raw: Option<Bytes>,
     pub file_slice: Option<FileSlice>,
 }
 
@@ -146,8 +149,13 @@ impl Segment {
             return Ok(());
         }
         let pre_size = self.size_bytes;
-        let slices: Vec<&[u8]> = batches.iter().map(|(_, b)| b.as_ref()).collect();
-        let start_pos = match io.append_vectored(&self.log_path, &slices) {
+        let append_res = if batches.len() == 1 {
+            io.append_vectored(&self.log_path, &[batches[0].1.as_ref()])
+        } else {
+            let slices: Vec<&[u8]> = batches.iter().map(|(_, b)| b.as_ref()).collect();
+            io.append_vectored(&self.log_path, &slices)
+        };
+        let start_pos = match append_res {
             Ok(pos) => pos,
             Err(e) => {
                 // Roll back any partial bytes on ENOSPC (StorageFull) to protect existing committed data
@@ -204,9 +212,33 @@ impl Segment {
         max_bytes: usize,
         io: &dyn StorageIo,
     ) -> RkResult<SegmentReadResult> {
+        self.read_range_inner(start_offset, max_offset, max_bytes, io, true)
+    }
+
+    /// Zero-copy fast path for modern Fetch v4+: avoids building per-batch Vec when caller
+    /// only transmits the contiguous wire slice directly via `writev(2)`.
+    pub fn read_range_raw_only(
+        &self,
+        start_offset: Offset,
+        max_offset: Offset,
+        max_bytes: usize,
+        io: &dyn StorageIo,
+    ) -> RkResult<SegmentReadResult> {
+        self.read_range_inner(start_offset, max_offset, max_bytes, io, false)
+    }
+
+    fn read_range_inner(
+        &self,
+        start_offset: Offset,
+        max_offset: Offset,
+        max_bytes: usize,
+        io: &dyn StorageIo,
+        collect_batches: bool,
+    ) -> RkResult<SegmentReadResult> {
         if self.size_bytes == 0 || start_offset >= self.next_offset || start_offset >= max_offset {
             return Ok(SegmentReadResult {
                 batches: Vec::new(),
+                contiguous_raw: None,
                 file_slice: None,
             });
         }
@@ -215,39 +247,51 @@ impl Segment {
         // Read window bounded generously enough to cover full batch boundaries
         let read_window = (max_bytes.saturating_add(64 * 1024))
             .min((self.size_bytes.saturating_sub(scan_pos)) as usize);
-        let raw = io.read_at(&self.log_path, scan_pos, read_window)?;
+        let raw_bytes = io.read_at_bytes(&self.log_path, scan_pos, read_window)?;
 
         let mut cursor = 0usize;
         let mut out = Vec::new();
         let mut collected_bytes = 0usize;
+        let mut buf_start: Option<usize> = None;
+        let mut buf_end: usize = 0;
         let mut slice_start: Option<u64> = None;
         let mut slice_end: u64 = 0;
+        let mut single_oversized: Option<Bytes> = None;
 
-        while cursor + RECORD_BATCH_HEADER_LEN <= raw.len() {
+        while cursor + RECORD_BATCH_HEADER_LEN <= raw_bytes.len() {
             let batch_len = i32::from_be_bytes([
-                raw[cursor + 8],
-                raw[cursor + 9],
-                raw[cursor + 10],
-                raw[cursor + 11],
+                raw_bytes[cursor + 8],
+                raw_bytes[cursor + 9],
+                raw_bytes[cursor + 10],
+                raw_bytes[cursor + 11],
             ]);
             if batch_len < 0 {
                 return Err(RkError::CorruptData("negative batch length on disk".into()));
             }
             let frame_len = 12 + batch_len as usize;
-            if cursor + frame_len > raw.len() {
-                if out.is_empty() && scan_pos + (cursor + frame_len) as u64 <= self.size_bytes {
+            if cursor + frame_len > raw_bytes.len() {
+                if collected_bytes == 0
+                    && scan_pos + (cursor + frame_len) as u64 <= self.size_bytes
+                {
                     // Single batch larger than read_window: read the exact single frame
-                    let full = io.read_at(&self.log_path, scan_pos + cursor as u64, frame_len)?;
-                    let hdr = parse_batch_header(&full)?;
+                    let full = io.read_at_bytes(
+                        &self.log_path,
+                        scan_pos + cursor as u64,
+                        frame_len,
+                    )?;
+                    let hdr = parse_batch_header_unchecked(&full)?;
                     if hdr.next_offset() > start_offset && hdr.base_offset < max_offset {
                         slice_start = Some(scan_pos + cursor as u64);
                         slice_end = scan_pos + (cursor + frame_len) as u64;
-                        out.push((hdr, Bytes::from(full)));
+                        single_oversized = Some(full.clone());
+                        if collect_batches {
+                            out.push((hdr, full));
+                        }
                     }
                 }
                 break;
             }
-            let hdr = parse_batch_header(&raw[cursor..cursor + frame_len])?;
+            let hdr = parse_batch_header_unchecked(&raw_bytes[cursor..cursor + frame_len])?;
             if hdr.next_offset() <= start_offset {
                 cursor += frame_len;
                 continue;
@@ -255,22 +299,28 @@ impl Segment {
             if hdr.base_offset >= max_offset {
                 break;
             }
-            if !out.is_empty() && collected_bytes + frame_len > max_bytes {
+            if collected_bytes > 0 && collected_bytes + frame_len > max_bytes {
                 break;
             }
             let abs_pos = scan_pos + cursor as u64;
             if slice_start.is_none() {
                 slice_start = Some(abs_pos);
+                buf_start = Some(cursor);
             }
             slice_end = abs_pos + frame_len as u64;
+            buf_end = cursor + frame_len;
             collected_bytes += frame_len;
-            out.push((hdr, Bytes::copy_from_slice(&raw[cursor..cursor + frame_len])));
+            if collect_batches {
+                out.push((hdr, raw_bytes.slice(cursor..cursor + frame_len)));
+            }
             cursor += frame_len;
             if collected_bytes >= max_bytes {
                 break;
             }
         }
 
+        let contiguous_raw = single_oversized
+            .or_else(|| buf_start.map(|s| raw_bytes.slice(s..buf_end)));
         let file_slice = slice_start.map(|off| FileSlice {
             path: self.log_path.clone(),
             file_offset: off,
@@ -279,6 +329,7 @@ impl Segment {
 
         Ok(SegmentReadResult {
             batches: out,
+            contiguous_raw,
             file_slice,
         })
     }

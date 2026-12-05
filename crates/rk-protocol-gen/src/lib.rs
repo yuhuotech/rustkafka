@@ -552,7 +552,7 @@ fn gen_encode_scalar(out: &mut String, indent: &str, expr: &str, ty: &str, compa
 fn gen_encode_method(out: &mut String, fields: &[FieldSpec], msg_flex: VersionRange) -> Result<(), String> {
     writeln!(
         out,
-        "    fn encode(&self, buf: &mut bytes::BytesMut, version: i16) -> rk_common::RkResult<()> {{"
+        "    fn encode(&self, buf: &mut crate::wire::EncodeBuf, version: i16) -> rk_common::RkResult<()> {{"
     )
     .unwrap();
     writeln!(out, "        use bytes::BufMut;").unwrap();
@@ -636,7 +636,7 @@ fn gen_encode_method(out: &mut String, fields: &[FieldSpec], msg_flex: VersionRa
             writeln!(out, "            if {eff_cond} {{").unwrap();
             writeln!(out, "                let _def: {fty} = {def_expr};").unwrap();
             writeln!(out, "                if self.{fname} != _def {{").unwrap();
-            writeln!(out, "                let mut tbuf = bytes::BytesMut::new();").unwrap();
+            writeln!(out, "                let mut tbuf = crate::wire::EncodeBuf::new();").unwrap();
             writeln!(out, "                {{ let buf = &mut tbuf;").unwrap();
             if !field_is_nullable(f) || field_is_array(f).is_some() || is_primitive_type(&f.field_type) {
                 gen_encode_field_value(out, "                    ", &format!("self.{fname}"), f, "true", &null_cond);
@@ -1045,7 +1045,7 @@ pub fn generate_from_specs_dir(specs_dir: &Path, out_file: &Path) -> Result<usiz
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
-    writeln!(out, "    pub fn encode(&self, version: i16, buf: &mut bytes::BytesMut) -> rk_common::RkResult<()> {{").unwrap();
+    writeln!(out, "    pub fn encode(&self, version: i16, buf: &mut crate::wire::EncodeBuf) -> rk_common::RkResult<()> {{").unwrap();
     writeln!(out, "        use crate::wire::VersionedCodec;").unwrap();
     writeln!(out, "        match self {{").unwrap();
     for (req_name, _, _, _) in requests.values() {
@@ -1075,7 +1075,7 @@ pub fn generate_from_specs_dir(specs_dir: &Path, out_file: &Path) -> Result<usiz
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
-    writeln!(out, "    pub fn encode(&self, version: i16, buf: &mut bytes::BytesMut) -> rk_common::RkResult<()> {{").unwrap();
+    writeln!(out, "    pub fn encode(&self, version: i16, buf: &mut crate::wire::EncodeBuf) -> rk_common::RkResult<()> {{").unwrap();
     writeln!(out, "        use crate::wire::VersionedCodec;").unwrap();
     writeln!(out, "        match self {{").unwrap();
     for (resp_name, _, _, _) in responses.values() {
@@ -1094,7 +1094,7 @@ pub fn generate_from_specs_dir(specs_dir: &Path, out_file: &Path) -> Result<usiz
     for (mod_name, struct_name, valid) in &all_msgs {
         writeln!(out, "    for v in {}..={} {{", valid.min, valid.max).unwrap();
         writeln!(out, "        let orig = messages::{mod_name}::{struct_name}::default();").unwrap();
-        writeln!(out, "        let mut buf = bytes::BytesMut::new();").unwrap();
+        writeln!(out, "        let mut buf = crate::wire::EncodeBuf::new();").unwrap();
         writeln!(out, "        if orig.encode(&mut buf, v).is_ok() {{").unwrap();
         writeln!(out, "            let mut frozen = buf.freeze();").unwrap();
         writeln!(out, "            let decoded = messages::{mod_name}::{struct_name}::decode(&mut frozen, v).expect(\"decode {struct_name}\");").unwrap();

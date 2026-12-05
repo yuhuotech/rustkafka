@@ -1,9 +1,85 @@
+use std::ops::{Deref, DerefMut};
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rk_common::{RkError, RkResult};
 use uuid::Uuid;
 
+/// Zero-copy vectored encoder buffer. Small protocol metadata writes directly into `cur`,
+/// while large `Bytes` payloads (>= 4 KB, e.g. Fetch `records`) are appended by refcount
+/// without copying so `handle_connection` can transmit them via `writev(2)`.
+#[derive(Debug, Default)]
+pub struct EncodeBuf {
+    vectored: bool,
+    chunks: Vec<Bytes>,
+    cur: BytesMut,
+}
+
+impl EncodeBuf {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            vectored: false,
+            chunks: Vec::new(),
+            cur: BytesMut::with_capacity(cap),
+        }
+    }
+
+    pub fn vectored(header_cap: usize) -> Self {
+        let mut chunks = Vec::with_capacity(16);
+        chunks.push(Bytes::new()); // Slot 0 reserved for 4-byte frame length prefix
+        Self {
+            vectored: true,
+            chunks,
+            cur: BytesMut::with_capacity(header_cap),
+        }
+    }
+
+    #[inline]
+    pub fn put_zero_copy_bytes(&mut self, data: &Bytes) {
+        if self.vectored && data.len() >= 4096 {
+            if !self.cur.is_empty() {
+                self.chunks.push(self.cur.split().freeze());
+            }
+            self.chunks.push(data.clone());
+        } else {
+            self.cur.put_slice(data);
+        }
+    }
+
+    pub fn finish_vectored_frame(mut self) -> Vec<Bytes> {
+        if !self.cur.is_empty() {
+            self.chunks.push(self.cur.freeze());
+        }
+        let body_len: usize = self.chunks[1..].iter().map(Bytes::len).sum();
+        self.chunks[0] = Bytes::copy_from_slice(&(body_len as i32).to_be_bytes());
+        self.chunks
+    }
+
+    pub fn freeze(self) -> Bytes {
+        self.cur.freeze()
+    }
+}
+
+impl Deref for EncodeBuf {
+    type Target = BytesMut;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.cur
+    }
+}
+
+impl DerefMut for EncodeBuf {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.cur
+    }
+}
+
 pub trait VersionedCodec: Sized {
-    fn encode(&self, buf: &mut BytesMut, version: i16) -> RkResult<()>;
+    fn encode(&self, buf: &mut EncodeBuf, version: i16) -> RkResult<()>;
     fn decode(buf: &mut Bytes, version: i16) -> RkResult<Self>;
 }
 
@@ -217,17 +293,17 @@ pub fn read_opt_string(
     }
 }
 
-pub fn write_bytes(buf: &mut BytesMut, data: &Bytes, compact: bool) {
+pub fn write_bytes(buf: &mut EncodeBuf, data: &Bytes, compact: bool) {
     if compact {
         write_uvarint(buf, (data.len() as u32).saturating_add(1));
     } else {
         buf.put_i32(data.len() as i32);
     }
-    buf.put_slice(data);
+    buf.put_zero_copy_bytes(data);
 }
 
 pub fn write_opt_bytes(
-    buf: &mut BytesMut,
+    buf: &mut EncodeBuf,
     data: Option<&Bytes>,
     compact: bool,
     nullable: bool,
@@ -374,7 +450,7 @@ mod tests {
     #[test]
     fn strings_bytes_and_arrays_both_modes() {
         for compact in [false, true] {
-            let mut b = BytesMut::new();
+            let mut b = EncodeBuf::new();
             write_string(&mut b, "hello-kafka", compact);
             write_opt_string(&mut b, None, compact, true).unwrap();
             write_opt_string(&mut b, Some("opt"), compact, true).unwrap();
@@ -395,7 +471,7 @@ mod tests {
         }
 
         // Error paths
-        let mut b = BytesMut::new();
+        let mut b = EncodeBuf::new();
         assert!(write_opt_string(&mut b, None, false, false).is_err());
         assert!(write_opt_bytes(&mut b, None, true, false).is_err());
         let mut empty = Bytes::new();
