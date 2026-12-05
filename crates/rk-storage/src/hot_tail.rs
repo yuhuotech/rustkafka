@@ -149,8 +149,7 @@ impl HotTailRing {
             .partition_point(|e| e.header.next_offset() <= start_offset);
         let mut out = Vec::new();
         let mut total = 0usize;
-        for idx in start_idx..self.entries.len() {
-            let entry = &self.entries[idx];
+        for entry in self.entries.iter().skip(start_idx) {
             if entry.header.base_offset >= max_offset {
                 break;
             }
