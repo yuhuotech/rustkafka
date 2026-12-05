@@ -380,7 +380,7 @@ fn default_cluster_addr() -> String {
     "0.0.0.0:9093".to_string()
 }
 fn default_http_addr() -> String {
-    "0.0.0.0:8080".to_string()
+    "0.0.0.0:18080".to_string()
 }
 fn default_data_dirs() -> Vec<PathBuf> {
     vec![PathBuf::from("./data")]

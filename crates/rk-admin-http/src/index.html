@@ -1,125 +1,1685 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RustKafka Console</title>
   <style>
-    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; --ok: #22c55e; }
+    :root {
+      --bg: #f7f7f8;
+      --surface: #ffffff;
+      --surface-subtle: #fafafa;
+      --sidebar-bg: #18181b;
+      --sidebar-border: #27272a;
+      --sidebar-text: #a1a1aa;
+      --sidebar-muted: #71717a;
+      --sidebar-hover: rgba(255, 255, 255, 0.06);
+      --sidebar-active: #27272a;
+      --sidebar-active-text: #fafafa;
+      --border: #e4e4e7;
+      --border-strong: #d4d4d8;
+      --text: #18181b;
+      --text-secondary: #52525b;
+      --muted: #71717a;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --primary-soft: rgba(37, 99, 235, 0.09);
+      --ok: #059669;
+      --ok-soft: rgba(5, 150, 105, 0.11);
+      --warn: #d97706;
+      --warn-soft: rgba(217, 119, 6, 0.11);
+      --danger: #dc2626;
+      --danger-soft: rgba(220, 38, 38, 0.10);
+      --code-bg: #f4f4f5;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.04);
+      --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.10);
+      --radius: 10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, sans-serif;
+    }
+
+    [data-theme="dark"] {
+      --bg: #09090b;
+      --surface: #121215;
+      --surface-subtle: #18181c;
+      --sidebar-bg: #0e0e11;
+      --sidebar-border: #232329;
+      --sidebar-text: #a1a1aa;
+      --sidebar-muted: #71717a;
+      --sidebar-hover: rgba(255, 255, 255, 0.06);
+      --sidebar-active: #232329;
+      --sidebar-active-text: #fafafa;
+      --border: #232329;
+      --border-strong: #32323b;
+      --text: #f4f4f5;
+      --text-secondary: #d4d4d8;
+      --muted: #8e8e98;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --primary-soft: rgba(59, 130, 246, 0.15);
+      --ok: #10b981;
+      --ok-soft: rgba(16, 185, 129, 0.15);
+      --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.15);
+      --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.15);
+      --code-bg: #18181c;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.5);
+    }
+
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
-    header { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--border); background: #0b1220; }
-    header h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
-    .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: rgba(34,197,94,.18); color: var(--ok); border: 1px solid rgba(34,197,94,.4); }
-    main { max-width: 1280px; margin: 0 auto; padding: 20px 24px; display: grid; gap: 20px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px; }
-    .card .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
-    .card .val { font-size: 24px; font-weight: 700; margin-top: 6px; color: var(--accent); }
-    section { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
-    section h2 { margin: 0 0 12px; font-size: 16px; display: flex; justify-content: space-between; align-items: center; }
+    html, body { height: 100%; margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+    /* Layout Shell */
+    .app-shell { display: flex; min-height: 100vh; }
+
+    /* Sidebar */
+    .sidebar {
+      width: 244px; flex-shrink: 0; background: var(--sidebar-bg); color: var(--sidebar-text);
+      border-right: 1px solid var(--sidebar-border); display: flex; flex-direction: column;
+      position: sticky; top: 0; height: 100vh; z-index: 20;
+    }
+    .brand {
+      height: 58px; padding: 0 18px; display: flex; align-items: center; gap: 10px;
+      border-bottom: 1px solid var(--sidebar-border);
+    }
+    .brand-icon {
+      width: 28px; height: 28px; border-radius: 7px; background: #fafafa;
+      display: flex; align-items: center; justify-content: center; color: #18181b; flex-shrink: 0;
+    }
+    .brand-title { font-weight: 700; font-size: 15px; color: #fafafa; letter-spacing: -0.015em; }
+    .brand-ver { font-size: 11px; color: #a1a1aa; background: #27272a; padding: 1px 7px; border-radius: 999px; font-family: var(--mono); margin-left: auto; border: 1px solid #3f3f46; }
+
+    .nav-section { padding: 16px 14px 6px; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--sidebar-muted); }
+    .nav-list { list-style: none; margin: 0; padding: 0 10px; display: flex; flex-direction: column; gap: 2px; }
+    .nav-item {
+      position: relative; display: flex; align-items: center; gap: 10px; padding: 8.5px 12px; border-radius: 7px;
+      cursor: pointer; color: var(--sidebar-text); font-size: 13.5px; font-weight: 500;
+      transition: background 0.14s, color 0.14s; user-select: none;
+    }
+    .nav-item svg { width: 16px; height: 16px; opacity: 0.72; flex-shrink: 0; }
+    .nav-item:hover { background: var(--sidebar-hover); color: #f4f4f5; }
+    .nav-item:hover svg { opacity: 0.95; }
+    .nav-item.active { background: var(--sidebar-active); color: var(--sidebar-active-text); font-weight: 600; }
+    .nav-item.active::before {
+      content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 3px;
+      border-radius: 0 3px 3px 0; background: #fafafa;
+    }
+    .nav-item.active svg { opacity: 1; color: #fafafa; }
+    .nav-count {
+      margin-left: auto; font-size: 11px; font-family: var(--mono);
+      background: rgba(255, 255, 255, 0.07); color: #a1a1aa; padding: 1px 7px; border-radius: 999px;
+    }
+    .nav-item.active .nav-count { background: rgba(255, 255, 255, 0.14); color: #fafafa; }
+
+    .sidebar-footer {
+      margin-top: auto; padding: 14px 16px; border-top: 1px solid var(--sidebar-border);
+      font-size: 12px; color: var(--sidebar-muted); display: flex; flex-direction: column; gap: 5px;
+    }
+    .health-pill { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; color: #e4e4e7; font-size: 12px; letter-spacing: 0.02em; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #10b981; }
+    .dot.warn { background: #f59e0b; }
+    .dot.err { background: #ef4444; }
+
+    /* Main Content */
+    .main-wrap { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .topbar {
+      height: 58px; background: var(--surface); border-bottom: 1px solid var(--border);
+      padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      position: sticky; top: 0; z-index: 15;
+    }
+    .topbar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .page-title { margin: 0; font-size: 16px; font-weight: 700; white-space: nowrap; }
+    .cluster-chip {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+      background: var(--surface-subtle); border: 1px solid var(--border); font-size: 12px;
+      color: var(--text-secondary); font-family: var(--mono); cursor: pointer;
+    }
+    .cluster-chip:hover { border-color: var(--primary); color: var(--primary); }
+    .topbar-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    .workspace { padding: 22px 24px 36px; max-width: 1480px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+
+    /* Controls */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 7px 13px; border-radius: 7px; font-size: 13px; font-weight: 600;
+      border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+      cursor: pointer; transition: all 0.14s; white-space: nowrap; font-family: var(--sans);
+    }
+    .btn:hover { background: var(--surface-subtle); border-color: var(--muted); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .btn-primary:hover { background: var(--primary-hover); border-color: var(--primary-hover); }
+    .btn-danger { color: var(--danger); border-color: rgba(220, 38, 38, 0.35); background: var(--danger-soft); }
+    .btn-danger:hover { background: var(--danger); color: #fff; border-color: var(--danger); }
+    .btn-ghost { border-color: transparent; background: transparent; color: var(--text-secondary); padding: 6px 10px; }
+    .btn-ghost:hover { background: var(--surface-subtle); color: var(--text); border-color: var(--border); }
+    .btn-sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
+
+    .input, .select, .textarea {
+      background: var(--surface); color: var(--text); border: 1px solid var(--border-strong);
+      border-radius: 7px; padding: 7px 11px; font-size: 13px; font-family: var(--sans);
+      outline: none; transition: border-color 0.14s, box-shadow 0.14s;
+    }
+    .input:focus, .select:focus, .textarea:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
+    .textarea { width: 100%; min-height: 120px; font-family: var(--mono); font-size: 12.5px; resize: vertical; }
+
+    /* Cards & Panels */
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+    .kpi-grid-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+    @media (max-width: 1024px) {
+      .kpi-grid-6 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 640px) {
+      .kpi-grid-6, .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .kpi-card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 13px 14px; box-shadow: var(--shadow-sm); display: flex; flex-direction: column; gap: 5px; min-width: 0;
+    }
+    .kpi-head { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 11.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kpi-val { font-size: 21px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kpi-sub { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    @media (max-width: 1024px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .panel {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      box-shadow: var(--shadow-sm); overflow: hidden;
+    }
+    .panel-header {
+      padding: 14px 18px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .panel-title { margin: 0; font-size: 14.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .panel-body { padding: 16px 18px; }
+    .panel-body.flush { padding: 0; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; }
-    input, button { background: #0f172a; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; font-size: 13px; }
-    button { background: var(--accent); color: #0b1220; font-weight: 600; cursor: pointer; border: none; }
-    button:hover { opacity: .9; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    pre { background: #0b1220; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; max-height: 240px; }
+    th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th {
+      background: var(--surface-subtle); color: var(--muted); font-weight: 600;
+      font-size: 12px; white-space: nowrap;
+    }
+    tbody tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: var(--surface-subtle); }
+    tr.clickable { cursor: pointer; }
+
+    /* Badges & Pills */
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 600; white-space: nowrap;
+    }
+    .pill-ok { background: var(--ok-soft); color: var(--ok); }
+    .pill-warn { background: var(--warn-soft); color: var(--warn); }
+    .pill-danger { background: var(--danger-soft); color: var(--danger); }
+    .pill-info { background: var(--primary-soft); color: var(--primary); }
+    .pill-neutral { background: var(--surface-subtle); color: var(--text-secondary); border: 1px solid var(--border); }
+
+    /* Bars & Charts */
+    .progress-track { height: 7px; border-radius: 999px; background: var(--code-bg); overflow: hidden; margin-top: 4px; }
+    .progress-fill { height: 100%; border-radius: 999px; background: var(--primary); transition: width 0.3s ease; }
+    .progress-fill.ok { background: var(--ok); }
+    .progress-fill.warn { background: var(--warn); }
+    .progress-fill.danger { background: var(--danger); }
+
+    .lat-row { display: grid; grid-template-columns: 74px 1fr 86px; align-items: center; gap: 10px; margin-bottom: 9px; font-size: 12.5px; }
+    .lat-row:last-child { margin-bottom: 0; }
+    .lat-bar-bg { height: 10px; border-radius: 999px; background: var(--code-bg); overflow: hidden; }
+    .lat-bar { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #3b82f6, #0ea5e9); transition: width 0.3s; }
+
+    .spark-wrap { width: 100%; height: 148px; }
+
+    /* Tabs */
+    .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); padding: 0 18px; background: var(--surface-subtle); }
+    .tab-btn {
+      padding: 11px 14px; font-size: 13px; font-weight: 600; color: var(--muted);
+      background: transparent; border: none; border-bottom: 2px solid transparent;
+      cursor: pointer; transition: color 0.14s, border-color 0.14s;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active { color: var(--primary); border-bottom-color: var(--primary); }
+
+    /* Code / Message Inspector */
+    .code-box {
+      background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px 14px; font-family: var(--mono); font-size: 12.5px; overflow: auto;
+      max-height: 360px; white-space: pre-wrap; word-break: break-word; margin: 0;
+    }
+    .msg-split { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(300px, 0.9fr); gap: 14px; }
+    @media (max-width: 1100px) { .msg-split { grid-template-columns: 1fr; } }
+
+    .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .spacer { flex: 1; }
+    .empty-state { padding: 36px 18px; text-align: center; color: var(--muted); font-size: 13.5px; }
+
+    /* Form Grid */
+    .form-grid { display: grid; gap: 14px; }
+    .form-field { display: flex; flex-direction: column; gap: 5px; }
+    .form-label { font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
+    .form-hint { font-size: 11.5px; color: var(--muted); }
+
+    /* Modals */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(15, 23, 42, 0.52); backdrop-filter: blur(2px);
+      display: none; align-items: center; justify-content: center; z-index: 100; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      width: 100%; max-width: 480px; box-shadow: var(--shadow-md); overflow: hidden;
+    }
+    .modal-header { padding: 15px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+    .modal-header h3 { margin: 0; font-size: 15.5px; }
+    .modal-body { padding: 18px 20px; }
+    .modal-footer { padding: 12px 20px; border-top: 1px solid var(--border); background: var(--surface-subtle); display: flex; justify-content: flex-end; gap: 8px; }
+
+    /* Toasts */
+    .toast-stack { position: fixed; right: 20px; bottom: 20px; z-index: 200; display: flex; flex-direction: column; gap: 8px; max-width: 360px; }
+    .toast {
+      background: var(--sidebar-bg); color: #f8fafc; padding: 11px 15px; border-radius: 8px;
+      font-size: 13px; box-shadow: var(--shadow-md); border-left: 4px solid var(--primary);
+      animation: slideIn 0.2s ease;
+    }
+    .toast.ok { border-left-color: var(--ok); }
+    .toast.err { border-left-color: var(--danger); }
+    @keyframes slideIn { from { transform: translateY(10px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+
+    .expand-row td { background: var(--surface-subtle); padding: 14px 18px; }
+    .view { display: none; flex-direction: column; gap: 18px; }
+    .view.active { display: flex; }
+
+    @media (max-width: 820px) {
+      .sidebar { width: 64px; }
+      .brand-title, .brand-ver, .nav-section, .nav-item span, .nav-count, .sidebar-footer .meta-txt { display: none; }
+      .nav-item { justify-content: center; padding: 10px; }
+      .topbar { padding: 0 14px; }
+      .workspace { padding: 14px; }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <h1>RustKafka Console <span class="badge" id="status-badge">ONLINE</span></h1>
-    <div class="row">
-      <a href="/metrics" target="_blank" style="color:var(--accent);font-size:13px;">Prometheus /metrics</a>
-      <button onclick="refreshAll()">Refresh</button>
-    </div>
-  </header>
-  <main>
-    <div class="cards" id="kpi-cards"></div>
-
-    <section>
-      <h2>
-        <span>Topics</span>
-        <span class="row">
-          <input id="new-topic-name" placeholder="topic name" />
-          <input id="new-topic-parts" type="number" value="3" min="1" style="width:72px" />
-          <button onclick="createTopic()">Create Topic</button>
-        </span>
-      </h2>
-      <table>
-        <thead><tr><th>Topic</th><th>Partitions</th><th>Replicas</th><th>Messages (LEO)</th><th>Action</th></tr></thead>
-        <tbody id="topics-body"></tbody>
-      </table>
-      <div id="msg-preview" style="margin-top:12px;display:none;">
-        <h3 style="margin:0 0 6px;font-size:14px;" id="msg-preview-title"></h3>
-        <pre id="msg-preview-body"></pre>
+  <div class="app-shell">
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+            <polyline points="2 17 12 22 22 17"></polyline>
+            <polyline points="2 12 12 17 22 12"></polyline>
+          </svg>
+        </div>
+        <span class="brand-title">RustKafka</span>
+        <span class="brand-ver" id="sb-ver">v0.1.2</span>
       </div>
-    </section>
 
-    <section>
-      <h2><span>Brokers</span></h2>
-      <table>
-        <thead><tr><th>Node ID</th><th>Endpoint</th><th>Cluster RPC</th><th>Rack</th><th>Status</th></tr></thead>
-        <tbody id="brokers-body"></tbody>
-      </table>
-    </section>
+      <div class="nav-section" data-i18n="nav_cluster">集群监控</div>
+      <ul class="nav-list">
+        <li class="nav-item active" data-view="overview" onclick="switchView('overview')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+          <span data-i18n="menu_overview">集群概览</span>
+        </li>
+        <li class="nav-item" data-view="brokers" onclick="switchView('brokers')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
+          <span data-i18n="menu_brokers">节点与 Raft</span>
+          <span class="nav-count" id="nc-brokers">0</span>
+        </li>
+      </ul>
 
-    <section>
-      <h2><span>Consumer Groups (Classic &amp; KIP-848)</span></h2>
-      <table>
-        <thead><tr><th>Group ID</th><th>Protocol</th><th>State</th><th>Type</th></tr></thead>
-        <tbody id="groups-body"></tbody>
-      </table>
-    </section>
-  </main>
+      <div class="nav-section" data-i18n="nav_data">数据与消费</div>
+      <ul class="nav-list">
+        <li class="nav-item" data-view="topics" onclick="switchView('topics')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+          <span data-i18n="menu_topics">主题管理</span>
+          <span class="nav-count" id="nc-topics">0</span>
+        </li>
+        <li class="nav-item" data-view="groups" onclick="switchView('groups')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span data-i18n="menu_groups">消费组与 Lag</span>
+          <span class="nav-count" id="nc-groups">0</span>
+        </li>
+        <li class="nav-item" data-view="transactions" onclick="switchView('transactions')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          <span data-i18n="menu_txns">事务与共享队列</span>
+          <span class="nav-count" id="nc-txns">0</span>
+        </li>
+      </ul>
+
+      <div class="nav-section" data-i18n="nav_ops">运维诊断</div>
+      <ul class="nav-list">
+        <li class="nav-item" data-view="metrics" onclick="switchView('metrics')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span data-i18n="menu_metrics">指标与配置</span>
+        </li>
+      </ul>
+
+      <div class="sidebar-footer">
+        <div class="health-pill">
+          <span class="dot" id="sb-dot"></span>
+          <span id="sb-health">HEALTHY</span>
+        </div>
+        <div class="meta-txt mono" id="sb-meta">Node 1 · Standalone</div>
+        <div class="meta-txt" style="font-size:11px;opacity:0.75;" id="sb-updated">-</div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="topbar-title">集群概览</h1>
+          <span class="cluster-chip" id="cluster-chip" onclick="copyClusterId()" title="Click to copy Cluster ID">
+            <span style="opacity:.65;">ID</span>
+            <span id="cluster-id-short">-</span>
+          </span>
+        </div>
+        <div class="topbar-right">
+          <select class="select" id="poll-select" onchange="setPollInterval(this.value)" title="Auto refresh">
+            <option value="3000" data-i18n="poll_3s">自动刷新 3s</option>
+            <option value="5000" selected data-i18n="poll_5s">自动刷新 5s</option>
+            <option value="15000" data-i18n="poll_15s">自动刷新 15s</option>
+            <option value="0" data-i18n="poll_off">暂停刷新</option>
+          </select>
+          <button class="btn btn-ghost" onclick="toggleLang()" id="lang-btn" title="Switch Language">EN</button>
+          <button class="btn btn-ghost" onclick="toggleTheme()" id="theme-btn" title="Toggle Light/Dark Theme">🌙</button>
+          <button class="btn" onclick="refreshAll(true)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            <span data-i18n="btn_refresh">刷新</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <!-- VIEW 1: OVERVIEW -->
+        <section class="view active" id="view-overview">
+          <div class="kpi-grid kpi-grid-6" id="ov-kpis"></div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="chart_rate_title">实时吞吐与请求趋势</h2>
+                <span class="row" style="font-size:12px;color:var(--muted);">
+                  <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:10px;height:3px;background:#2563eb;display:inline-block;"></span><span id="rate-msg-lbl">0 msg/s</span></span>
+                  <span style="display:inline-flex;align-items:center;gap:5px;"><span style="width:10px;height:3px;background:#059669;display:inline-block;"></span><span id="rate-req-lbl">0 req/s</span></span>
+                </span>
+              </div>
+              <div class="panel-body">
+                <div class="spark-wrap" id="spark-container"></div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="chart_lat_title">请求延迟分布</h2>
+                <span class="mono" style="font-size:12px;color:var(--muted);" id="lat-total-lbl">0 samples</span>
+              </div>
+              <div class="panel-body" id="lat-bars"></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="ov_top_topics">热点主题 Top 6</h2>
+                <button class="btn btn-sm btn-ghost" onclick="switchView('topics')" data-i18n="view_all">查看全部 →</button>
+              </div>
+              <div class="panel-body flush table-wrap">
+                <table>
+                  <thead><tr>
+                    <th data-i18n="col_topic">主题名称</th>
+                    <th data-i18n="col_parts">分区</th>
+                    <th data-i18n="col_msgs">消息数</th>
+                    <th data-i18n="col_size">存储占用</th>
+                  </tr></thead>
+                  <tbody id="ov-topics-body"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="ov_brokers">Broker 节点状态</h2>
+                <button class="btn btn-sm btn-ghost" onclick="switchView('brokers')" data-i18n="view_all">查看全部 →</button>
+              </div>
+              <div class="panel-body flush table-wrap">
+                <table>
+                  <thead><tr>
+                    <th data-i18n="col_node">节点</th>
+                    <th data-i18n="col_endpoint">Kafka 地址</th>
+                    <th data-i18n="col_rack">机架</th>
+                    <th data-i18n="col_status">状态</th>
+                  </tr></thead>
+                  <tbody id="ov-brokers-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: TOPICS (List + Detail) -->
+        <section class="view" id="view-topics">
+          <!-- Topics List Panel -->
+          <div class="panel" id="topics-list-panel">
+            <div class="panel-header">
+              <div class="row">
+                <input class="input" id="topic-search" style="width:240px;" oninput="renderTopicsTable()" placeholder="搜索主题名称..." data-i18n-ph="ph_search_topic" />
+                <label class="row" style="font-size:12.5px;color:var(--text-secondary);cursor:pointer;user-select:none;">
+                  <input type="checkbox" id="hide-internal" checked onchange="renderTopicsTable()" />
+                  <span data-i18n="hide_internal">隐藏内部主题</span>
+                </label>
+              </div>
+              <button class="btn btn-primary" onclick="openCreateTopicModal()">
+                <span>+</span>
+                <span data-i18n="btn_create_topic">创建主题</span>
+              </button>
+            </div>
+            <div class="panel-body flush table-wrap">
+              <table>
+                <thead><tr>
+                  <th data-i18n="col_topic">主题名称</th>
+                  <th data-i18n="col_parts">分区数</th>
+                  <th data-i18n="col_rf">副本因子</th>
+                  <th data-i18n="col_msgs">消息总量</th>
+                  <th data-i18n="col_size">存储大小</th>
+                  <th data-i18n="col_isr_health">同步状态</th>
+                  <th style="text-align:right;" data-i18n="col_action">操作</th>
+                </tr></thead>
+                <tbody id="topics-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Topic Detail View -->
+          <div id="topic-detail-wrap" style="display:none;flex-direction:column;gap:16px;">
+            <div class="panel">
+              <div class="panel-header">
+                <div class="row">
+                  <button class="btn btn-sm" onclick="closeTopicDetail()">← <span data-i18n="btn_back">返回列表</span></button>
+                  <h2 class="panel-title mono" id="td-name">-</h2>
+                  <span class="pill pill-info mono" id="td-summary">-</span>
+                </div>
+                <div class="row">
+                  <button class="btn btn-sm" onclick="openScaleModal()" data-i18n="btn_scale">扩容分区</button>
+                  <button class="btn btn-sm btn-primary" onclick="switchTopicTab('produce')" data-i18n="btn_produce_msg">发送消息</button>
+                  <button class="btn btn-sm btn-danger" onclick="openDeleteModal(state.selectedTopic)" data-i18n="btn_delete">删除主题</button>
+                </div>
+              </div>
+              <div class="tabs">
+                <button class="tab-btn active" data-ttab="partitions" onclick="switchTopicTab('partitions')" data-i18n="ttab_parts">分区分布</button>
+                <button class="tab-btn" data-ttab="messages" onclick="switchTopicTab('messages')" data-i18n="ttab_msgs">消息浏览器</button>
+                <button class="tab-btn" data-ttab="produce" onclick="switchTopicTab('produce')" data-i18n="ttab_produce">在线发送测试消息</button>
+                <button class="tab-btn" data-ttab="configs" onclick="switchTopicTab('configs')" data-i18n="ttab_configs">主题配置</button>
+              </div>
+
+              <!-- Sub-tab: Partitions -->
+              <div class="panel-body flush table-wrap" id="ttab-partitions">
+                <table>
+                  <thead><tr>
+                    <th>Partition</th>
+                    <th>Leader</th>
+                    <th>Epoch</th>
+                    <th>Replicas</th>
+                    <th>ISR</th>
+                    <th data-i18n="col_offsets">水位 (Start / HW / LEO)</th>
+                    <th data-i18n="col_msgs">消息数</th>
+                    <th data-i18n="col_size">磁盘 / 段数</th>
+                  </tr></thead>
+                  <tbody id="td-parts-body"></tbody>
+                </table>
+              </div>
+
+              <!-- Sub-tab: Messages -->
+              <div class="panel-body" id="ttab-messages" style="display:none;">
+                <div class="row" style="margin-bottom:14px;">
+                  <select class="select" id="msg-part-filter" onchange="loadTopicMessages()"></select>
+                  <input class="input mono" id="msg-offset-input" type="number" min="0" style="width:140px;" placeholder="起始 Offset (可选)" data-i18n-ph="ph_offset" />
+                  <select class="select" id="msg-limit-select" onchange="loadTopicMessages()">
+                    <option value="20">20 条</option>
+                    <option value="50" selected>50 条</option>
+                    <option value="100">100 条</option>
+                    <option value="200">200 条</option>
+                  </select>
+                  <input class="input" id="msg-search-input" style="flex:1;min-width:180px;" placeholder="按 Key 或 Value 关键词过滤..." data-i18n-ph="ph_search_msg" onkeydown="if(event.key==='Enter')loadTopicMessages()" />
+                  <button class="btn btn-primary" onclick="loadTopicMessages()" data-i18n="btn_query">查询</button>
+                </div>
+                <div class="msg-split">
+                  <div class="panel" style="box-shadow:none;">
+                    <div class="table-wrap" style="max-height:460px;overflow-y:auto;">
+                      <table>
+                        <thead><tr>
+                          <th>P</th>
+                          <th>Offset</th>
+                          <th data-i18n="col_time">时间</th>
+                          <th>Key</th>
+                          <th>Value</th>
+                          <th data-i18n="col_bytes">大小</th>
+                        </tr></thead>
+                        <tbody id="td-msgs-body"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                  <div class="panel" style="box-shadow:none;">
+                    <div class="panel-header" style="padding:10px 14px;">
+                      <span style="font-weight:700;font-size:13px;" id="insp-title" data-i18n="insp_title">消息详情检视</span>
+                      <button class="btn btn-sm" id="insp-copy-btn" style="display:none;" onclick="copySelectedMsg()" data-i18n="btn_copy">复制 Value</button>
+                    </div>
+                    <div class="panel-body" id="insp-body" style="padding:12px 14px;">
+                      <div class="empty-state" data-i18n="insp_empty">点击左侧任意一条消息查看完整 Payload 与 Headers</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Sub-tab: Produce -->
+              <div class="panel-body" id="ttab-produce" style="display:none;">
+                <div class="form-grid" style="max-width:760px;">
+                  <div class="grid-2">
+                    <div class="form-field">
+                      <label class="form-label" data-i18n="lbl_target_part">目标分区</label>
+                      <select class="select" id="prod-part"></select>
+                    </div>
+                    <div class="form-field">
+                      <label class="form-label" data-i18n="lbl_msg_key">消息 Key（可选）</label>
+                      <input class="input mono" id="prod-key" placeholder="order-10001" />
+                    </div>
+                  </div>
+                  <div class="form-field">
+                    <div class="row" style="justify-content:space-between;">
+                      <label class="form-label" data-i18n="lbl_msg_val">消息 Value</label>
+                      <button class="btn btn-sm btn-ghost" onclick="prettyProduceJson()" data-i18n="btn_fmt_json">格式化 JSON</button>
+                    </div>
+                    <textarea class="textarea" id="prod-val" placeholder='{"event":"order_created","amount":199.00}'></textarea>
+                  </div>
+                  <div class="form-field">
+                    <div class="row" style="justify-content:space-between;">
+                      <label class="form-label" data-i18n="lbl_headers">自定义 Headers（可选）</label>
+                      <button class="btn btn-sm" onclick="addHeaderRow()">+ Header</button>
+                    </div>
+                    <div id="prod-headers" style="display:flex;flex-direction:column;gap:6px;"></div>
+                  </div>
+                  <div class="row">
+                    <button class="btn btn-primary" onclick="sendTestMessage()" data-i18n="btn_send_now">立即发送至 Broker</button>
+                    <span class="mono" style="font-size:12.5px;color:var(--ok);" id="prod-result"></span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Sub-tab: Configs -->
+              <div class="panel-body flush table-wrap" id="ttab-configs" style="display:none;">
+                <table>
+                  <thead><tr>
+                    <th data-i18n="col_cfg_key">配置项</th>
+                    <th data-i18n="col_cfg_val">当前值</th>
+                  </tr></thead>
+                  <tbody id="td-configs-body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: CONSUMER GROUPS -->
+        <section class="view" id="view-groups">
+          <div class="kpi-grid" id="grp-kpis"></div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="grp_table_title">Classic &amp; KIP-848 消费组</h2>
+              <input class="input" id="group-search" style="width:240px;" oninput="renderGroups()" placeholder="搜索 Group ID..." data-i18n-ph="ph_search_group" />
+            </div>
+            <div class="panel-body flush table-wrap">
+              <table>
+                <thead><tr>
+                  <th>Group ID</th>
+                  <th data-i18n="col_type">协议类型</th>
+                  <th data-i18n="col_state">状态</th>
+                  <th data-i18n="col_members">活跃成员</th>
+                  <th data-i18n="col_lag">总堆积 (Lag)</th>
+                  <th style="text-align:right;" data-i18n="col_action">详情</th>
+                </tr></thead>
+                <tbody id="groups-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: BROKERS & RAFT -->
+        <section class="view" id="view-brokers">
+          <div class="kpi-grid" id="brk-kpis"></div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="brk_table_title">集群节点拓扑（Kafka + Raft 控制面）</h2>
+            </div>
+            <div class="panel-body flush table-wrap">
+              <table>
+                <thead><tr>
+                  <th data-i18n="col_node">Node ID</th>
+                  <th data-i18n="col_role">角色</th>
+                  <th data-i18n="col_endpoint">Kafka 接入地址</th>
+                  <th>Raft RPC</th>
+                  <th data-i18n="col_rack">机架</th>
+                  <th>Epoch</th>
+                  <th data-i18n="col_status">状态</th>
+                  <th data-i18n="col_hb">最近心跳</th>
+                </tr></thead>
+                <tbody id="brokers-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: TRANSACTIONS & SHARE GROUPS -->
+        <section class="view" id="view-transactions">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="txn_table_title">EOS 事务协调器状态</h2>
+            </div>
+            <div class="panel-body flush table-wrap">
+              <table>
+                <thead><tr>
+                  <th>Transactional ID</th>
+                  <th>Producer ID</th>
+                  <th>Epoch</th>
+                  <th data-i18n="col_state">事务状态</th>
+                  <th data-i18n="col_parts">涉及分区</th>
+                  <th>Timeout</th>
+                  <th data-i18n="col_time">最近更新</th>
+                </tr></thead>
+                <tbody id="txns-body"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="share_table_title">KIP-932 共享队列消费组 (Share Groups)</h2>
+            </div>
+            <div class="panel-body flush table-wrap">
+              <table>
+                <thead><tr>
+                  <th>Group ID</th>
+                  <th data-i18n="col_state">状态</th>
+                  <th data-i18n="col_members">成员数</th>
+                  <th>Group Epoch</th>
+                </tr></thead>
+                <tbody id="share-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 6: METRICS & CONFIG -->
+        <section class="view" id="view-metrics">
+          <div class="grid-2">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="ops_endpoints">运维探针与 API 端点</h2>
+              </div>
+              <div class="panel-body" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="row" style="justify-content:space-between;padding:8px 12px;background:var(--surface-subtle);border-radius:8px;border:1px solid var(--border);">
+                  <div><strong class="mono">/metrics</strong> <span style="color:var(--muted);font-size:12px;">Prometheus 指标抓取端点</span></div>
+                  <a href="/metrics" target="_blank" class="btn btn-sm">Open ↗</a>
+                </div>
+                <div class="row" style="justify-content:space-between;padding:8px 12px;background:var(--surface-subtle);border-radius:8px;border:1px solid var(--border);">
+                  <div><strong class="mono">/healthz</strong> <span style="color:var(--muted);font-size:12px;">Liveness 存活探针</span></div>
+                  <a href="/healthz" target="_blank" class="btn btn-sm">Open ↗</a>
+                </div>
+                <div class="row" style="justify-content:space-between;padding:8px 12px;background:var(--surface-subtle);border-radius:8px;border:1px solid var(--border);">
+                  <div><strong class="mono">/readyz</strong> <span style="color:var(--muted);font-size:12px;">Readiness 就绪探针（含 Raft Leader 校验）</span></div>
+                  <a href="/readyz" target="_blank" class="btn btn-sm">Open ↗</a>
+                </div>
+                <div class="row" style="justify-content:space-between;padding:8px 12px;background:var(--surface-subtle);border-radius:8px;border:1px solid var(--border);">
+                  <div><strong class="mono">/api/v1/overview</strong> <span style="color:var(--muted);font-size:12px;">集群状态 JSON 接口</span></div>
+                  <a href="/api/v1/overview" target="_blank" class="btn btn-sm">Open ↗</a>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title" data-i18n="cfg_title">当前生效运行配置（敏感凭据已脱敏）</h2>
+                <button class="btn btn-sm" onclick="copyText(document.getElementById('cfg-pre').textContent)" data-i18n="btn_copy">复制</button>
+              </div>
+              <div class="panel-body">
+                <pre class="code-box" id="cfg-pre">Loading...</pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title" data-i18n="prom_title">实时 Prometheus 指标预览</h2>
+              <div class="row">
+                <input class="input mono" id="prom-filter" style="width:240px;" oninput="renderPromMetrics()" placeholder="过滤指标名..." />
+                <button class="btn btn-sm" onclick="loadMetricsView()" data-i18n="btn_refresh">刷新</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <pre class="code-box" id="prom-pre">Loading...</pre>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- MODAL: CREATE TOPIC -->
+  <div class="modal-backdrop" id="modal-create">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 data-i18n="modal_create_title">创建新主题 (Topic)</h3>
+        <button class="btn btn-sm btn-ghost" onclick="closeModal('modal-create')">✕</button>
+      </div>
+      <div class="modal-body form-grid">
+        <div class="form-field">
+          <label class="form-label" data-i18n="col_topic">主题名称</label>
+          <input class="input mono" id="ct-name" placeholder="e.g. orders-v2" />
+          <span class="form-hint" data-i18n="hint_topic_name">支持字母、数字、点(.)、下划线(_)与短横线(-)</span>
+        </div>
+        <div class="grid-2">
+          <div class="form-field">
+            <label class="form-label" data-i18n="col_parts">分区数</label>
+            <input class="input mono" id="ct-parts" type="number" min="1" max="512" value="3" />
+          </div>
+          <div class="form-field">
+            <label class="form-label" data-i18n="col_rf">副本因子</label>
+            <input class="input mono" id="ct-rf" type="number" min="1" max="9" value="1" />
+          </div>
+        </div>
+        <div class="form-field">
+          <label class="form-label" data-i18n="lbl_cleanup">日志清理策略 (cleanup.policy)</label>
+          <select class="select" id="ct-cleanup">
+            <option value="">默认 (delete)</option>
+            <option value="delete">delete（按时间/容量过期删除）</option>
+            <option value="compact">compact（按 Key 压缩保留最新值）</option>
+            <option value="compact,delete">compact,delete</option>
+          </select>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('modal-create')" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-primary" onclick="submitCreateTopic()" data-i18n="btn_confirm_create">确认创建</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SCALE PARTITIONS -->
+  <div class="modal-backdrop" id="modal-scale">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 data-i18n="modal_scale_title">在线扩容分区</h3>
+        <button class="btn btn-sm btn-ghost" onclick="closeModal('modal-scale')">✕</button>
+      </div>
+      <div class="modal-body form-grid">
+        <div style="font-size:13px;color:var(--text-secondary);" id="scale-info"></div>
+        <div class="form-field">
+          <label class="form-label" data-i18n="lbl_new_parts">目标总分区数（须大于当前值）</label>
+          <input class="input mono" id="scale-count" type="number" min="2" max="512" />
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('modal-scale')" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-primary" onclick="submitScalePartitions()" data-i18n="btn_confirm">确认扩容</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: DELETE TOPIC -->
+  <div class="modal-backdrop" id="modal-delete">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 style="color:var(--danger);" data-i18n="modal_del_title">确认删除主题</h3>
+        <button class="btn btn-sm btn-ghost" onclick="closeModal('modal-delete')">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="margin:0;font-size:13.5px;color:var(--text-secondary);" id="del-confirm-text"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('modal-delete')" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-danger" onclick="submitDeleteTopic()" data-i18n="btn_confirm_del">永久删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toasts"></div>
+
   <script>
-    async function refreshAll() {
-      const [ov, topics, groups] = await Promise.all([
-        fetch('/api/v1/overview').then(r => r.json()),
-        fetch('/api/v1/topics').then(r => r.json()),
-        fetch('/api/v1/groups').then(r => r.json())
-      ]);
+    const I18N = {
+      zh: {
+        nav_cluster: '集群监控', nav_data: '数据与消费', nav_ops: '运维诊断',
+        menu_overview: '集群概览', menu_brokers: '节点与 Raft', menu_topics: '主题管理',
+        menu_groups: '消费组与 Lag', menu_txns: '事务与共享队列', menu_metrics: '指标与配置',
+        poll_3s: '自动刷新 3s', poll_5s: '自动刷新 5s', poll_15s: '自动刷新 15s', poll_off: '暂停刷新',
+        btn_refresh: '刷新', btn_create_topic: '创建主题', btn_back: '返回列表', btn_scale: '扩容分区',
+        btn_produce_msg: '发送消息', btn_delete: '删除主题', btn_query: '查询', btn_copy: '复制',
+        btn_fmt_json: '格式化 JSON', btn_send_now: '立即发送至 Broker', btn_cancel: '取消',
+        btn_confirm_create: '确认创建', btn_confirm: '确认扩容', btn_confirm_del: '永久删除',
+        view_all: '查看全部 →',
+        chart_rate_title: '实时吞吐与请求趋势', chart_lat_title: '请求延迟分布',
+        ov_top_topics: '热点主题 Top 6', ov_brokers: 'Broker 节点状态',
+        col_topic: '主题名称', col_parts: '分区数', col_rf: '副本因子', col_msgs: '消息总量',
+        col_size: '存储大小', col_isr_health: '同步状态', col_action: '操作', col_node: '节点',
+        col_endpoint: 'Kafka 地址', col_rack: '机架', col_status: '状态', col_role: '角色',
+        col_hb: '最近心跳', col_offsets: '水位 (Start / HW / LEO)', col_time: '时间', col_bytes: '大小',
+        col_cfg_key: '配置项', col_cfg_val: '当前值', col_type: '协议类型', col_state: '状态',
+        col_members: '活跃成员', col_lag: '总堆积 (Lag)',
+        hide_internal: '隐藏内部主题', ttab_parts: '分区分布', ttab_msgs: '消息浏览器',
+        ttab_produce: '在线发送测试消息', ttab_configs: '主题配置',
+        insp_title: '消息详情检视', insp_empty: '点击左侧任意一条消息查看完整 Payload 与 Headers',
+        lbl_target_part: '目标分区', lbl_msg_key: '消息 Key（可选）', lbl_msg_val: '消息 Value',
+        lbl_headers: '自定义 Headers（可选）', lbl_cleanup: '日志清理策略 (cleanup.policy)',
+        lbl_new_parts: '目标总分区数（须大于当前值）',
+        grp_table_title: 'Classic & KIP-848 消费组', brk_table_title: '集群节点拓扑（Kafka + Raft 控制面）',
+        txn_table_title: 'EOS 事务协调器状态', share_table_title: 'KIP-932 共享队列消费组 (Share Groups)',
+        ops_endpoints: '运维探针与 API 端点', cfg_title: '当前生效运行配置（敏感凭据已脱敏）',
+        prom_title: '实时 Prometheus 指标预览',
+        modal_create_title: '创建新主题 (Topic)', modal_scale_title: '在线扩容分区', modal_del_title: '确认删除主题',
+        hint_topic_name: '支持字母、数字、点(.)、下划线(_)与短横线(-)',
+        ph_search_topic: '搜索主题名称...', ph_offset: '起始 Offset (可选)',
+        ph_search_msg: '按 Key 或 Value 关键词过滤...', ph_search_group: '搜索 Group ID...',
+        no_topics: '暂无主题，点击右上角「创建主题」开始', no_groups: '当前无活跃或已提交位点的消费组',
+        no_txns: '当前无活跃或历史 EOS 事务记录', no_share: '当前无 KIP-932 共享队列消费组',
+        no_msgs: '当前过滤条件下暂无消息',
+        all_parts: '全部分区', auto_part: '自动路由（按 Key 哈希 / P0）'
+      },
+      en: {
+        nav_cluster: 'Cluster', nav_data: 'Data & Streams', nav_ops: 'Diagnostics',
+        menu_overview: 'Overview', menu_brokers: 'Brokers & Raft', menu_topics: 'Topics',
+        menu_groups: 'Consumer Groups', menu_txns: 'Transactions & Queues', menu_metrics: 'Metrics & Config',
+        poll_3s: 'Auto 3s', poll_5s: 'Auto 5s', poll_15s: 'Auto 15s', poll_off: 'Paused',
+        btn_refresh: 'Refresh', btn_create_topic: 'Create Topic', btn_back: 'Back to Topics', btn_scale: 'Add Partitions',
+        btn_produce_msg: 'Produce', btn_delete: 'Delete', btn_query: 'Fetch', btn_copy: 'Copy',
+        btn_fmt_json: 'Format JSON', btn_send_now: 'Produce Message', btn_cancel: 'Cancel',
+        btn_confirm_create: 'Create', btn_confirm: 'Scale Up', btn_confirm_del: 'Delete Permanently',
+        view_all: 'View all →',
+        chart_rate_title: 'Live Message & Request Rate', chart_lat_title: 'Request Latency Distribution',
+        ov_top_topics: 'Top 6 Topics', ov_brokers: 'Broker Nodes',
+        col_topic: 'Topic', col_parts: 'Partitions', col_rf: 'RF', col_msgs: 'Messages',
+        col_size: 'Storage', col_isr_health: 'ISR Health', col_action: 'Actions', col_node: 'Node',
+        col_endpoint: 'Kafka Endpoint', col_rack: 'Rack', col_status: 'Status', col_role: 'Role',
+        col_hb: 'Last Heartbeat', col_offsets: 'Offsets (Start / HW / LEO)', col_time: 'Timestamp', col_bytes: 'Size',
+        col_cfg_key: 'Config Key', col_cfg_val: 'Value', col_type: 'Protocol', col_state: 'State',
+        col_members: 'Members', col_lag: 'Total Lag',
+        hide_internal: 'Hide internal topics', ttab_parts: 'Partitions', ttab_msgs: 'Messages',
+        ttab_produce: 'Produce Message', ttab_configs: 'Configs',
+        insp_title: 'Message Inspector', insp_empty: 'Select a message to inspect full payload & headers',
+        lbl_target_part: 'Target Partition', lbl_msg_key: 'Key (optional)', lbl_msg_val: 'Value',
+        lbl_headers: 'Headers (optional)', lbl_cleanup: 'Cleanup Policy (cleanup.policy)',
+        lbl_new_parts: 'New Total Partition Count (must exceed current)',
+        grp_table_title: 'Classic & KIP-848 Consumer Groups', brk_table_title: 'Cluster Nodes (Kafka + Raft Control Plane)',
+        txn_table_title: 'EOS Transactions', share_table_title: 'KIP-932 Share Groups',
+        ops_endpoints: 'Health Probes & Endpoints', cfg_title: 'Effective Runtime Config (Secrets Redacted)',
+        prom_title: 'Live Prometheus /metrics',
+        modal_create_title: 'Create Topic', modal_scale_title: 'Scale Partitions', modal_del_title: 'Confirm Topic Deletion',
+        hint_topic_name: 'Alphanumeric, dot (.), underscore (_), or hyphen (-)',
+        ph_search_topic: 'Filter topics...', ph_offset: 'Start offset...',
+        ph_search_msg: 'Search key or value...', ph_search_group: 'Filter Group ID...',
+        no_topics: 'No topics yet. Click "Create Topic" to get started.', no_groups: 'No consumer groups recorded',
+        no_txns: 'No EOS transactions recorded', no_share: 'No KIP-932 share groups active',
+        no_msgs: 'No messages matched current filter',
+        all_parts: 'All Partitions', auto_part: 'Auto (Key Hash / P0)'
+      }
+    };
+
+    const state = {
+      view: 'overview',
+      lang: localStorage.getItem('rk_lang') || 'zh',
+      theme: localStorage.getItem('rk_theme') || 'light',
+      pollMs: 5000,
+      pollTimer: null,
+      overview: null,
+      topics: [],
+      groups: [],
+      txns: { transactions: [], share_groups: [] },
+      selectedTopic: null,
+      topicTab: 'partitions',
+      messages: [],
+      selectedMsgIdx: -1,
+      expandedGroups: new Set(),
+      deleteTarget: null,
+      rawProm: '',
+      history: [],
+      lastSample: null
+    };
+
+    const t = k => (I18N[state.lang] && I18N[state.lang][k]) || k;
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function fmtNum(n) {
+      return Number(n || 0).toLocaleString();
+    }
+
+    function fmtBytes(b) {
+      b = Number(b || 0);
+      if (b < 1024) return b + ' B';
+      if (b < 1048576) return (b / 1024).toFixed(1) + ' KB';
+      if (b < 1073741824) return (b / 1048576).toFixed(2) + ' MB';
+      return (b / 1073741824).toFixed(2) + ' GB';
+    }
+
+    function fmtTime(ms) {
+      if (!ms || ms <= 0) return '-';
+      const d = new Date(ms);
+      if (isNaN(d.getTime())) return String(ms);
+      return d.toLocaleString(state.lang === 'zh' ? 'zh-CN' : 'en-US', { hour12: false });
+    }
+
+    function toast(msg, kind = 'info') {
+      const el = document.createElement('div');
+      el.className = 'toast ' + kind;
+      el.textContent = msg;
+      document.getElementById('toasts').appendChild(el);
+      setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .25s'; setTimeout(() => el.remove(), 260); }, 3400);
+    }
+
+    function copyText(txt) {
+      if (!txt) return;
+      navigator.clipboard?.writeText(txt).then(() => toast(state.lang === 'zh' ? '已复制到剪贴板' : 'Copied to clipboard', 'ok'));
+    }
+
+    function copyClusterId() {
+      if (state.overview?.cluster_id) copyText(state.overview.cluster_id);
+    }
+
+    function applyTheme() {
+      document.documentElement.setAttribute('data-theme', state.theme);
+      document.getElementById('theme-btn').textContent = state.theme === 'dark' ? '☀️' : '🌙';
+    }
+
+    function toggleTheme() {
+      state.theme = state.theme === 'dark' ? 'light' : 'dark';
+      localStorage.setItem('rk_theme', state.theme);
+      applyTheme();
+      renderSparkline();
+    }
+
+    function applyLang() {
+      document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
+      document.getElementById('lang-btn').textContent = state.lang === 'zh' ? 'EN' : '中文';
+      document.querySelectorAll('[data-i18n]').forEach(el => {
+        el.textContent = t(el.getAttribute('data-i18n'));
+      });
+      document.querySelectorAll('[data-i18n-ph]').forEach(el => {
+        el.placeholder = t(el.getAttribute('data-i18n-ph'));
+      });
+      updateTopbarTitle();
+    }
+
+    function toggleLang() {
+      state.lang = state.lang === 'zh' ? 'en' : 'zh';
+      localStorage.setItem('rk_lang', state.lang);
+      applyLang();
+      renderAll();
+    }
+
+    function updateTopbarTitle() {
+      const map = {
+        overview: t('menu_overview'),
+        brokers: t('menu_brokers'),
+        topics: state.selectedTopic ? `${t('menu_topics')} / ${state.selectedTopic}` : t('menu_topics'),
+        groups: t('menu_groups'),
+        transactions: t('menu_txns'),
+        metrics: t('menu_metrics')
+      };
+      document.getElementById('topbar-title').textContent = map[state.view] || 'RustKafka Console';
+    }
+
+    function switchView(view) {
+      state.view = view;
+      document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === view));
+      document.querySelectorAll('.view').forEach(el => el.classList.toggle('active', el.id === 'view-' + view));
+      if (view === 'topics' && !state.selectedTopic) {
+        document.getElementById('topics-list-panel').style.display = 'block';
+        document.getElementById('topic-detail-wrap').style.display = 'none';
+      }
+      if (view === 'metrics') loadMetricsView();
+      updateTopbarTitle();
+      renderAll();
+    }
+
+    function setPollInterval(ms) {
+      state.pollMs = parseInt(ms, 10) || 0;
+      if (state.pollTimer) clearInterval(state.pollTimer);
+      state.pollTimer = null;
+      if (state.pollMs > 0) state.pollTimer = setInterval(() => refreshAll(false), state.pollMs);
+    }
+
+    async function refreshAll(manual = false) {
+      try {
+        const [ov, topics, groups, txns] = await Promise.all([
+          fetch('/api/v1/overview').then(r => r.json()),
+          fetch('/api/v1/topics').then(r => r.json()),
+          fetch('/api/v1/groups').then(r => r.json()),
+          fetch('/api/v1/transactions').then(r => r.json())
+        ]);
+        state.overview = ov;
+        state.topics = topics;
+        state.groups = groups;
+        state.txns = txns;
+
+        // Compute live msg/s & req/s delta for sparkline
+        const now = Date.now();
+        if (state.lastSample) {
+          const dt = Math.max((now - state.lastSample.ts) / 1000, 0.2);
+          const msgRate = Math.max(0, (ov.metrics.messages_in_total - state.lastSample.msgs) / dt);
+          const reqRate = Math.max(0, (ov.metrics.requests_total - state.lastSample.reqs) / dt);
+          state.history.push({ msgRate, reqRate });
+          if (state.history.length > 30) state.history.shift();
+        } else {
+          state.history.push({ msgRate: 0, reqRate: 0 });
+        }
+        state.lastSample = { ts: now, msgs: ov.metrics.messages_in_total, reqs: ov.metrics.requests_total };
+
+        document.getElementById('sb-dot').className = ov.under_replicated_partitions > 0 ? 'dot warn' : 'dot';
+        document.getElementById('sb-health').textContent = ov.under_replicated_partitions > 0 ? 'DEGRADED (URP)' : 'HEALTHY';
+        document.getElementById('sb-ver').textContent = 'v' + (ov.version || '0.1.2');
+        document.getElementById('sb-meta').textContent = `Node ${ov.node_id} · ${ov.mode} · ${ov.flush_policy}`;
+        document.getElementById('sb-updated').textContent = (state.lang === 'zh' ? '更新于 ' : 'Updated ') + new Date().toLocaleTimeString();
+        document.getElementById('cluster-id-short').textContent = (ov.cluster_id || '-').slice(0, 16);
+
+        document.getElementById('nc-brokers').textContent = ov.brokers.length;
+        document.getElementById('nc-topics').textContent = topics.filter(x => !x.is_internal).length;
+        document.getElementById('nc-groups').textContent = groups.length;
+        document.getElementById('nc-txns').textContent = txns.transactions.length + txns.share_groups.length;
+
+        renderAll();
+        if (state.selectedTopic && state.topicTab === 'messages' && manual) loadTopicMessages();
+        if (state.view === 'metrics' && manual) loadMetricsView();
+      } catch (e) {
+        document.getElementById('sb-dot').className = 'dot err';
+        document.getElementById('sb-health').textContent = 'OFFLINE';
+        if (manual) toast((state.lang === 'zh' ? '连接 Broker 失败: ' : 'Failed to reach broker: ') + e.message, 'err');
+      }
+    }
+
+    function renderAll() {
+      if (!state.overview) return;
+      renderOverview();
+      renderTopicsTable();
+      if (state.selectedTopic) renderTopicDetailHeaderAndTabs();
+      renderGroups();
+      renderBrokers();
+      renderTransactions();
+    }
+
+    function renderOverview() {
+      const ov = state.overview;
       const m = ov.metrics;
-      const cards = [
-        ['Cluster ID', ov.cluster_id.slice(0, 14)],
-        ['Brokers', ov.brokers.length],
-        ['Topics', topics.length],
-        ['Messages In', m.messages_in_total],
-        ['Active Conns', m.active_connections],
-        ['Hot-Tail Hits', m.hot_tail_hits_total],
-        ['Requests', m.requests_total]
+      const hitDenom = (m.hot_tail_hits_total + m.cold_disk_reads_total) || 0;
+      const hitPct = hitDenom > 0 ? ((m.hot_tail_hits_total * 100) / hitDenom).toFixed(1) + '%' : '100%';
+      const memPct = m.memory_budget_bytes > 0 ? Math.min(100, (m.memory_allocated_bytes * 100) / m.memory_budget_bytes) : 0;
+      const urpPill = ov.under_replicated_partitions > 0
+        ? `<span class="pill pill-warn">${ov.under_replicated_partitions} URP</span>`
+        : `<span class="pill pill-ok">0 URP</span>`;
+
+      const kpis = [
+        {
+          label: state.lang === 'zh' ? '在线 Broker 节点' : 'Online Brokers',
+          val: `${ov.brokers.filter(b => !b.fenced).length} / ${ov.brokers.length}`,
+          sub: `Controller: Node #${ov.controller_id} · ${esc(ov.mode)}`
+        },
+        {
+          label: state.lang === 'zh' ? '主题 / 分区' : 'Topics / Partitions',
+          val: `${ov.topic_count} <span style="font-size:15px;color:var(--muted);font-weight:500;">/ ${ov.partition_count}</span>`,
+          sub: urpPill
+        },
+        {
+          label: state.lang === 'zh' ? '存量消息与磁盘' : 'Stored Messages',
+          val: fmtNum(ov.total_messages),
+          sub: `${fmtBytes(ov.total_storage_bytes)} · In ${fmtBytes(m.bytes_in_total)}`
+        },
+        {
+          label: state.lang === 'zh' ? '总请求与连接' : 'Requests & Conns',
+          val: fmtNum(m.requests_total),
+          sub: `${state.lang === 'zh' ? '活跃连接' : 'Active'} ${m.active_connections} · ${state.lang === 'zh' ? '错误' : 'Errors'} ${m.request_errors_total}`
+        },
+        {
+          label: state.lang === 'zh' ? '热尾缓存命中率' : 'Hot-Tail Hit Rate',
+          val: hitPct,
+          sub: `RAM ${fmtNum(m.hot_tail_hits_total)} · Disk ${fmtNum(m.cold_disk_reads_total)}`
+        },
+        {
+          label: state.lang === 'zh' ? '内存背压使用' : 'Memory Backpressure',
+          val: fmtBytes(m.memory_allocated_bytes),
+          sub: `<div style="width:100%"><div style="display:flex;justify-content:space-between;font-size:11.5px;"><span>${memPct.toFixed(1)}%</span><span>${fmtBytes(m.memory_budget_bytes)}</span></div><div class="progress-track"><div class="progress-fill ${memPct > 80 ? 'danger' : memPct > 55 ? 'warn' : 'ok'}" style="width:${memPct}%"></div></div></div>`
+        }
       ];
-      document.getElementById('kpi-cards').innerHTML = cards.map(
-        ([k, v]) => `<div class="card"><div class="label">${k}</div><div class="val">${v}</div></div>`
-      ).join('');
-      document.getElementById('brokers-body').innerHTML = ov.brokers.map(b =>
-        `<tr><td>${b.node_id}</td><td>${b.host}:${b.port}</td><td>${b.cluster_addr}</td><td>${b.rack || '-'}</td><td>${b.fenced ? 'Fenced' : 'Online'}</td></tr>`
-      ).join('');
-      document.getElementById('topics-body').innerHTML = topics.map(t =>
-        `<tr><td>${t.name}</td><td>${t.partitions.length}</td><td>${t.replication_factor}</td><td>${t.total_messages}</td><td><button onclick="inspectTopic('${t.name}')">Preview</button></td></tr>`
-      ).join('') || '<tr><td colspan="5" style="color:var(--muted)">No topics yet</td></tr>';
-      document.getElementById('groups-body').innerHTML = groups.map(g =>
-        `<tr><td>${g.group_id}</td><td>${g.protocol_type}</td><td>${g.state}</td><td>${g.group_type}</td></tr>`
-      ).join('') || '<tr><td colspan="4" style="color:var(--muted)">No consumer groups</td></tr>';
+
+      document.getElementById('ov-kpis').innerHTML = kpis.map(k => `
+        <div class="kpi-card">
+          <div class="kpi-head"><span>${k.label}</span></div>
+          <div class="kpi-val">${k.val}</div>
+          <div class="kpi-sub">${k.sub}</div>
+        </div>
+      `).join('');
+
+      renderSparkline();
+      renderLatencyBars(m);
+
+      // Top 6 topics
+      const top = [...state.topics].filter(x => !x.is_internal).sort((a, b) => b.total_messages - a.total_messages).slice(0, 6);
+      document.getElementById('ov-topics-body').innerHTML = top.map(tp => `
+        <tr class="clickable" onclick="openTopicDetail('${esc(tp.name)}')">
+          <td><strong class="mono" style="color:var(--primary);">${esc(tp.name)}</strong></td>
+          <td class="mono">${tp.partitions.length}</td>
+          <td class="mono">${fmtNum(tp.total_messages)}</td>
+          <td class="mono">${fmtBytes(tp.size_bytes)}</td>
+        </tr>
+      `).join('') || `<tr><td colspan="4" class="empty-state">${t('no_topics')}</td></tr>`;
+
+      // Overview brokers
+      document.getElementById('ov-brokers-body').innerHTML = ov.brokers.map(b => `
+        <tr>
+          <td class="mono"><strong>#${b.node_id}</strong> ${b.node_id === ov.controller_id ? '<span class="pill pill-info">Controller</span>' : ''}</td>
+          <td class="mono">${esc(b.host)}:${b.port}</td>
+          <td class="mono">${esc(b.rack || '-')}</td>
+          <td>${b.fenced ? '<span class="pill pill-danger">Fenced</span>' : '<span class="pill pill-ok">Online</span>'}</td>
+        </tr>
+      `).join('');
     }
-    async function createTopic() {
-      const name = document.getElementById('new-topic-name').value.trim();
-      const num_partitions = parseInt(document.getElementById('new-topic-parts').value, 10) || 1;
+
+    function renderSparkline() {
+      const box = document.getElementById('spark-container');
+      const hist = state.history;
+      if (!hist.length) return;
+      const latest = hist[hist.length - 1];
+      document.getElementById('rate-msg-lbl').textContent = `${latest.msgRate.toFixed(1)} msg/s`;
+      document.getElementById('rate-req-lbl').textContent = `${latest.reqRate.toFixed(1)} req/s`;
+
+      const W = 520, H = 140, pad = 12;
+      const maxVal = Math.max(1, ...hist.map(p => Math.max(p.msgRate, p.reqRate)));
+      const pts = (key) => hist.map((p, i) => {
+        const x = hist.length === 1 ? W - pad : pad + (i / (hist.length - 1)) * (W - pad * 2);
+        const y = H - pad - (p[key] / maxVal) * (H - pad * 2);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(' ');
+      const areaPts = (key) => {
+        const line = pts(key);
+        const x0 = hist.length === 1 ? W - pad : pad;
+        return `${x0},${H - pad} ${line} ${W - pad},${H - pad}`;
+      };
+      const gridColor = state.theme === 'dark' ? '#1f2937' : '#e2e8f0';
+      const txtColor = state.theme === 'dark' ? '#94a3b8' : '#64748b';
+      box.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="none">
+          <line x1="${pad}" y1="${pad}" x2="${W-pad}" y2="${pad}" stroke="${gridColor}" stroke-dasharray="3,3"/>
+          <line x1="${pad}" y1="${H/2}" x2="${W-pad}" y2="${H/2}" stroke="${gridColor}" stroke-dasharray="3,3"/>
+          <line x1="${pad}" y1="${H-pad}" x2="${W-pad}" y2="${H-pad}" stroke="${gridColor}"/>
+          <polygon points="${areaPts('msgRate')}" fill="rgba(37,99,235,0.12)"/>
+          <polyline points="${pts('msgRate')}" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-linejoin="round"/>
+          <polyline points="${pts('reqRate')}" fill="none" stroke="#059669" stroke-width="2" stroke-dasharray="4,2" stroke-linejoin="round"/>
+          <text x="${pad}" y="${pad + 10}" fill="${txtColor}" font-size="10" font-family="monospace">max ${maxVal.toFixed(1)}/s</text>
+        </svg>`;
+    }
+
+    function renderLatencyBars(m) {
+      const buckets = [
+        ['≤ 1 ms', m.latency_le_1ms || 0, '#059669'],
+        ['1–5 ms', m.latency_le_5ms || 0, '#10b981'],
+        ['5–20 ms', m.latency_le_20ms || 0, '#2563eb'],
+        ['20–100 ms', m.latency_le_100ms || 0, '#d97706'],
+        ['> 100 ms', m.latency_gt_100ms || 0, '#dc2626']
+      ];
+      const total = buckets.reduce((a, b) => a + b[1], 0);
+      document.getElementById('lat-total-lbl').textContent = `${fmtNum(total)} samples`;
+      document.getElementById('lat-bars').innerHTML = buckets.map(([lbl, cnt, col]) => {
+        const pct = total > 0 ? (cnt * 100) / total : 0;
+        return `
+          <div class="lat-row">
+            <span class="mono" style="color:var(--text-secondary);">${lbl}</span>
+            <div class="lat-bar-bg"><div class="lat-bar" style="width:${pct.toFixed(1)}%;background:${col};"></div></div>
+            <span class="mono" style="text-align:right;color:var(--muted);">${fmtNum(cnt)} (${pct.toFixed(0)}%)</span>
+          </div>`;
+      }).join('');
+    }
+
+    function renderTopicsTable() {
+      const q = (document.getElementById('topic-search').value || '').trim().toLowerCase();
+      const hideInt = document.getElementById('hide-internal').checked;
+      const list = state.topics.filter(tp => {
+        if (hideInt && (tp.is_internal || tp.name.startsWith('__'))) return false;
+        if (q && !tp.name.toLowerCase().includes(q)) return false;
+        return true;
+      });
+      document.getElementById('topics-body').innerHTML = list.map(tp => {
+        const urp = tp.partitions.filter(p => p.isr.length < p.replicas.length).length;
+        const health = urp === 0
+          ? `<span class="pill pill-ok">${state.lang === 'zh' ? '全部同步' : 'In-Sync'}</span>`
+          : `<span class="pill pill-warn">${urp} URP</span>`;
+        return `
+          <tr>
+            <td>
+              <a href="javascript:void(0)" class="mono" style="font-weight:700;" onclick="openTopicDetail('${esc(tp.name)}')">${esc(tp.name)}</a>
+              ${tp.is_internal ? '<span class="pill pill-neutral" style="margin-left:6px;">internal</span>' : ''}
+            </td>
+            <td class="mono">${tp.partitions.length}</td>
+            <td class="mono">${tp.replication_factor}</td>
+            <td class="mono">${fmtNum(tp.total_messages)}</td>
+            <td class="mono">${fmtBytes(tp.size_bytes)}</td>
+            <td>${health}</td>
+            <td style="text-align:right;white-space:nowrap;">
+              <button class="btn btn-sm" onclick="openTopicDetail('${esc(tp.name)}','messages')">${state.lang === 'zh' ? '消息' : 'Messages'}</button>
+              <button class="btn btn-sm" onclick="openTopicDetail('${esc(tp.name)}','produce')">${state.lang === 'zh' ? '发消息' : 'Produce'}</button>
+              <button class="btn btn-sm btn-danger" onclick="openDeleteModal('${esc(tp.name)}')">${state.lang === 'zh' ? '删除' : 'Delete'}</button>
+            </td>
+          </tr>`;
+      }).join('') || `<tr><td colspan="7" class="empty-state">${t('no_topics')}</td></tr>`;
+    }
+
+    function openTopicDetail(name, tab = 'partitions') {
+      state.selectedTopic = name;
+      state.selectedMsgIdx = -1;
+      if (state.view !== 'topics') switchView('topics');
+      document.getElementById('topics-list-panel').style.display = 'none';
+      document.getElementById('topic-detail-wrap').style.display = 'flex';
+      updateTopbarTitle();
+      renderTopicDetailHeaderAndTabs();
+      switchTopicTab(tab);
+    }
+
+    function closeTopicDetail() {
+      state.selectedTopic = null;
+      document.getElementById('topic-detail-wrap').style.display = 'none';
+      document.getElementById('topics-list-panel').style.display = 'block';
+      updateTopbarTitle();
+    }
+
+    function switchTopicTab(tab) {
+      state.topicTab = tab;
+      document.querySelectorAll('.tab-btn[data-ttab]').forEach(b => b.classList.toggle('active', b.dataset.ttab === tab));
+      ['partitions', 'messages', 'produce', 'configs'].forEach(id => {
+        document.getElementById('ttab-' + id).style.display = id === tab ? 'block' : 'none';
+      });
+      if (tab === 'messages') loadTopicMessages();
+    }
+
+    function renderTopicDetailHeaderAndTabs() {
+      const tp = state.topics.find(x => x.name === state.selectedTopic);
+      if (!tp) { closeTopicDetail(); return; }
+      document.getElementById('td-name').textContent = tp.name;
+      document.getElementById('td-summary').textContent =
+        `${tp.partitions.length}P · RF=${tp.replication_factor} · ${fmtNum(tp.total_messages)} msgs · ${fmtBytes(tp.size_bytes)}`;
+
+      // Partitions table
+      document.getElementById('td-parts-body').innerHTML = tp.partitions.map(p => {
+        const synced = p.isr.length >= p.replicas.length;
+        const count = Math.max(0, p.log_end_offset - p.log_start_offset);
+        return `
+          <tr>
+            <td class="mono"><strong>P${p.partition_id}</strong></td>
+            <td class="mono">Node #${p.leader}</td>
+            <td class="mono">${p.leader_epoch}</td>
+            <td class="mono">[${p.replicas.join(', ')}]</td>
+            <td><span class="pill ${synced ? 'pill-ok' : 'pill-warn'} mono">[${p.isr.join(', ')}]</span></td>
+            <td class="mono">${p.log_start_offset} / ${p.high_watermark} / <strong>${p.log_end_offset}</strong></td>
+            <td class="mono">${fmtNum(count)}</td>
+            <td class="mono">${fmtBytes(p.size_bytes)} · ${p.segment_count} seg</td>
+          </tr>`;
+      }).join('');
+
+      // Sync partition dropdowns preserving selection
+      const mf = document.getElementById('msg-part-filter');
+      const curMf = mf.value;
+      mf.innerHTML = `<option value="">${t('all_parts')}</option>` +
+        tp.partitions.map(p => `<option value="${p.partition_id}">Partition ${p.partition_id} (LEO ${p.log_end_offset})</option>`).join('');
+      if ([...mf.options].some(o => o.value === curMf)) mf.value = curMf;
+
+      const pf = document.getElementById('prod-part');
+      const curPf = pf.value;
+      pf.innerHTML = `<option value="">${t('auto_part')}</option>` +
+        tp.partitions.map(p => `<option value="${p.partition_id}">Partition ${p.partition_id}</option>`).join('');
+      if ([...pf.options].some(o => o.value === curPf)) pf.value = curPf;
+
+      // Configs table
+      const rows = [
+        ['topic.id (UUID)', tp.topic_id],
+        ['internal', String(tp.is_internal)],
+        ['partitions', String(tp.partitions.length)],
+        ['replication.factor', String(tp.replication_factor)],
+        ...Object.entries(tp.configs || {})
+      ];
+      document.getElementById('td-configs-body').innerHTML = rows.map(([k, v]) =>
+        `<tr><td class="mono" style="font-weight:600;">${esc(k)}</td><td class="mono">${esc(v)}</td></tr>`
+      ).join('');
+    }
+
+    async function loadTopicMessages() {
+      if (!state.selectedTopic) return;
+      const p = document.getElementById('msg-part-filter').value;
+      const off = document.getElementById('msg-offset-input').value.trim();
+      const limit = document.getElementById('msg-limit-select').value;
+      const search = document.getElementById('msg-search-input').value.trim();
+      const qs = new URLSearchParams({ limit });
+      if (p !== '') qs.set('partition', p);
+      if (off !== '') qs.set('offset', off);
+      if (search !== '') qs.set('search', search);
+
+      const msgs = await fetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/messages?${qs}`).then(r => r.json());
+      state.messages = msgs;
+      state.selectedMsgIdx = msgs.length ? 0 : -1;
+      renderMessagesList();
+      if (msgs.length) inspectMessage(0);
+      else {
+        document.getElementById('insp-copy-btn').style.display = 'none';
+        document.getElementById('insp-body').innerHTML = `<div class="empty-state">${t('no_msgs')}</div>`;
+      }
+    }
+
+    function renderMessagesList() {
+      document.getElementById('td-msgs-body').innerHTML = state.messages.map((m, i) => {
+        const activeStyle = i === state.selectedMsgIdx ? 'background:var(--primary-soft);' : '';
+        const valPreview = (m.value ?? '<null>').slice(0, 72);
+        return `
+          <tr class="clickable" style="${activeStyle}" onclick="inspectMessage(${i})">
+            <td class="mono"><span class="pill pill-neutral">P${m.partition}</span></td>
+            <td class="mono"><strong>${m.offset}</strong></td>
+            <td class="mono" style="font-size:11.5px;color:var(--muted);white-space:nowrap;">${esc(fmtTime(m.timestamp))}</td>
+            <td class="mono" style="max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(m.key ?? '-')}</td>
+            <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(valPreview)}</td>
+            <td class="mono" style="color:var(--muted);">${fmtBytes(m.size_bytes)}</td>
+          </tr>`;
+      }).join('') || `<tr><td colspan="6" class="empty-state">${t('no_msgs')}</td></tr>`;
+    }
+
+    function inspectMessage(idx) {
+      state.selectedMsgIdx = idx;
+      renderMessagesList();
+      const m = state.messages[idx];
+      if (!m) return;
+      document.getElementById('insp-copy-btn').style.display = 'inline-flex';
+      let formatted = m.value ?? '<null>';
+      let isJson = false;
+      if (m.value) {
+        try { formatted = JSON.stringify(JSON.parse(m.value), null, 2); isJson = true; } catch (_) {}
+      }
+      const hdrHtml = (m.headers && m.headers.length)
+        ? `<div style="margin-bottom:10px;"><div class="form-label" style="margin-bottom:4px;">Headers (${m.headers.length})</div><div class="row">${m.headers.map(h => `<span class="pill pill-neutral mono">${esc(h.key)}: ${esc(h.value ?? '')}</span>`).join('')}</div></div>`
+        : '';
+      document.getElementById('insp-body').innerHTML = `
+        <div class="row" style="margin-bottom:10px;font-size:12px;">
+          <span class="pill pill-info mono">P${m.partition} @ ${m.offset}</span>
+          <span class="pill pill-neutral mono">${fmtBytes(m.size_bytes)}</span>
+          ${isJson ? '<span class="pill pill-ok">JSON</span>' : ''}
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;" class="mono">${esc(fmtTime(m.timestamp))} · Key: <strong style="color:var(--text);">${esc(m.key ?? '<null>')}</strong></div>
+        ${hdrHtml}
+        <div class="form-label" style="margin-bottom:4px;">Payload</div>
+        <pre class="code-box">${esc(formatted)}</pre>`;
+    }
+
+    function copySelectedMsg() {
+      const m = state.messages[state.selectedMsgIdx];
+      if (m) copyText(m.value ?? '');
+    }
+
+    function addHeaderRow() {
+      const wrap = document.getElementById('prod-headers');
+      const div = document.createElement('div');
+      div.className = 'row';
+      div.innerHTML = `
+        <input class="input mono hdr-k" placeholder="header-key" style="flex:1;" />
+        <input class="input mono hdr-v" placeholder="header-value" style="flex:1;" />
+        <button class="btn btn-sm btn-ghost" onclick="this.parentElement.remove()">✕</button>`;
+      wrap.appendChild(div);
+    }
+
+    function prettyProduceJson() {
+      const el = document.getElementById('prod-val');
+      try { el.value = JSON.stringify(JSON.parse(el.value), null, 2); }
+      catch (e) { toast((state.lang === 'zh' ? '非合法 JSON: ' : 'Invalid JSON: ') + e.message, 'err'); }
+    }
+
+    async function sendTestMessage() {
+      if (!state.selectedTopic) return;
+      const pRaw = document.getElementById('prod-part').value;
+      const key = document.getElementById('prod-key').value;
+      const value = document.getElementById('prod-val').value;
+      const headers = [...document.querySelectorAll('#prod-headers .row')].map(r => ({
+        key: r.querySelector('.hdr-k').value.trim(),
+        value: r.querySelector('.hdr-v').value
+      })).filter(h => h.key);
+
+      const payload = {
+        partition: pRaw === '' ? null : parseInt(pRaw, 10),
+        key: key === '' ? null : key,
+        value,
+        headers
+      };
+      const res = await fetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/messages`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (res.ok) {
+        const info = `OK → P${data.partition} @ offset ${data.offset}`;
+        document.getElementById('prod-result').textContent = info;
+        toast(info, 'ok');
+        await refreshAll(false);
+      } else {
+        toast(data.error || data.message || 'Produce failed', 'err');
+      }
+    }
+
+    function renderGroups() {
+      const q = (document.getElementById('group-search').value || '').trim().toLowerCase();
+      const list = state.groups.filter(g => !q || g.group_id.toLowerCase().includes(q));
+      const totalLag = state.groups.reduce((a, g) => a + (g.total_lag || 0), 0);
+      const totalMembers = state.groups.reduce((a, g) => a + (g.member_count || 0), 0);
+
+      document.getElementById('grp-kpis').innerHTML = `
+        <div class="kpi-card"><div class="kpi-head">Classic &amp; KIP-848 Groups</div><div class="kpi-val">${state.groups.length}</div></div>
+        <div class="kpi-card"><div class="kpi-head">${state.lang === 'zh' ? '活跃成员总数' : 'Active Members'}</div><div class="kpi-val">${totalMembers}</div></div>
+        <div class="kpi-card"><div class="kpi-head">${state.lang === 'zh' ? '全集群总 Lag' : 'Cluster Total Lag'}</div><div class="kpi-val" style="color:${totalLag > 0 ? 'var(--warn)' : 'var(--ok)'};">${fmtNum(totalLag)}</div></div>
+        <div class="kpi-card"><div class="kpi-head">KIP-932 Share Groups</div><div class="kpi-val">${state.txns.share_groups.length}</div></div>`;
+
+      const rows = [];
+      for (const g of list) {
+        const exp = state.expandedGroups.has(g.group_id);
+        const stCls = g.state === 'Stable' ? 'pill-ok' : (g.state === 'Empty' ? 'pill-neutral' : 'pill-warn');
+        const lagCls = g.total_lag > 0 ? 'pill-warn' : 'pill-ok';
+        rows.push(`
+          <tr class="clickable" onclick="toggleGroupExpand('${esc(g.group_id)}')">
+            <td class="mono"><strong>${esc(g.group_id)}</strong></td>
+            <td><span class="pill pill-info">${esc(g.group_type)}</span> <span style="color:var(--muted);font-size:12px;">${esc(g.protocol_type)}</span></td>
+            <td><span class="pill ${stCls}">${esc(g.state)}</span></td>
+            <td class="mono">${g.member_count}</td>
+            <td><span class="pill ${lagCls} mono">${fmtNum(g.total_lag)}</span></td>
+            <td style="text-align:right;"><button class="btn btn-sm">${exp ? '▲' : '▼'}</button></td>
+          </tr>`);
+        if (exp) {
+          const mems = g.members.length
+            ? g.members.map(m => `<span class="pill pill-neutral mono">${esc(m.client_id)}@${esc(m.client_host)} (${esc(m.member_id.slice(0, 14))})</span>`).join(' ')
+            : `<span style="color:var(--muted);font-size:12px;">-</span>`;
+          const offs = g.offsets.length
+            ? `<table style="margin-top:8px;"><thead><tr><th>Topic</th><th>Partition</th><th>Committed</th><th>LEO</th><th>Lag</th></tr></thead><tbody>${
+                g.offsets.map(o => `<tr><td class="mono">${esc(o.topic)}</td><td class="mono">P${o.partition}</td><td class="mono">${o.committed_offset}</td><td class="mono">${o.log_end_offset}</td><td class="mono"><span class="pill ${o.lag > 0 ? 'pill-warn' : 'pill-ok'}">${fmtNum(o.lag)}</span></td></tr>`).join('')
+              }</tbody></table>`
+            : `<div style="color:var(--muted);font-size:12px;margin-top:6px;">No committed offsets</div>`;
+          rows.push(`<tr class="expand-row"><td colspan="6"><div><strong>Members:</strong> ${mems}</div>${offs}</td></tr>`);
+        }
+      }
+      document.getElementById('groups-body').innerHTML = rows.join('') || `<tr><td colspan="6" class="empty-state">${t('no_groups')}</td></tr>`;
+    }
+
+    function toggleGroupExpand(gid) {
+      if (state.expandedGroups.has(gid)) state.expandedGroups.delete(gid);
+      else state.expandedGroups.add(gid);
+      renderGroups();
+    }
+
+    function renderBrokers() {
+      const ov = state.overview;
+      document.getElementById('brk-kpis').innerHTML = `
+        <div class="kpi-card"><div class="kpi-head">Cluster ID</div><div class="kpi-val mono" style="font-size:15px;">${esc(ov.cluster_id)}</div></div>
+        <div class="kpi-card"><div class="kpi-head">Active Controller</div><div class="kpi-val mono">Node #${ov.controller_id}</div></div>
+        <div class="kpi-card"><div class="kpi-head">Run Mode / Flush</div><div class="kpi-val" style="font-size:18px;">${esc(ov.mode)}</div><div class="kpi-sub">${esc(ov.flush_policy)}</div></div>
+        <div class="kpi-card"><div class="kpi-head">Listen / Admin HTTP</div><div class="kpi-val mono" style="font-size:15px;">${esc(ov.listen_addr)}</div><div class="kpi-sub mono">HTTP ${esc(ov.http_addr)}</div></div>`;
+
+      document.getElementById('brokers-body').innerHTML = ov.brokers.map(b => `
+        <tr>
+          <td class="mono"><strong>#${b.node_id}</strong></td>
+          <td>${b.node_id === ov.controller_id ? '<span class="pill pill-info">★ Controller + Broker</span>' : '<span class="pill pill-neutral">Broker</span>'}</td>
+          <td class="mono">${esc(b.host)}:${b.port}</td>
+          <td class="mono">${esc(b.cluster_addr)}</td>
+          <td class="mono">${esc(b.rack || '-')}</td>
+          <td class="mono">${b.epoch}</td>
+          <td>${b.fenced ? '<span class="pill pill-danger">Fenced</span>' : '<span class="pill pill-ok">Online</span>'}</td>
+          <td class="mono" style="font-size:12px;color:var(--muted);">${esc(fmtTime(b.last_heartbeat_ms))}</td>
+        </tr>`).join('');
+    }
+
+    function renderTransactions() {
+      document.getElementById('txns-body').innerHTML = state.txns.transactions.map(tx => {
+        const cls = tx.state.includes('Commit') ? 'pill-ok' : tx.state.includes('Abort') ? 'pill-danger' : 'pill-warn';
+        return `
+          <tr>
+            <td class="mono"><strong>${esc(tx.transactional_id)}</strong></td>
+            <td class="mono">${tx.producer_id}</td>
+            <td class="mono">${tx.producer_epoch}</td>
+            <td><span class="pill ${cls}">${esc(tx.state)}</span></td>
+            <td class="mono">${tx.partitions_count}</td>
+            <td class="mono">${tx.txn_timeout_ms} ms</td>
+            <td class="mono" style="font-size:12px;color:var(--muted);">${esc(fmtTime(tx.last_update_ms))}</td>
+          </tr>`;
+      }).join('') || `<tr><td colspan="7" class="empty-state">${t('no_txns')}</td></tr>`;
+
+      document.getElementById('share-body').innerHTML = state.txns.share_groups.map(sg => `
+        <tr>
+          <td class="mono"><strong>${esc(sg.group_id)}</strong></td>
+          <td><span class="pill pill-info">${esc(sg.state)}</span></td>
+          <td class="mono">${sg.member_count}</td>
+          <td class="mono">${sg.group_epoch}</td>
+        </tr>`).join('') || `<tr><td colspan="4" class="empty-state">${t('no_share')}</td></tr>`;
+    }
+
+    async function loadMetricsView() {
+      const [cfg, prom] = await Promise.all([
+        fetch('/api/v1/config').then(r => r.json()),
+        fetch('/metrics').then(r => r.text())
+      ]);
+      document.getElementById('cfg-pre').textContent = JSON.stringify(cfg, null, 2);
+      state.rawProm = prom;
+      renderPromMetrics();
+    }
+
+    function renderPromMetrics() {
+      const q = (document.getElementById('prom-filter').value || '').trim().toLowerCase();
+      const lines = state.rawProm.split('\n').filter(l => !q || l.toLowerCase().includes(q));
+      document.getElementById('prom-pre').textContent = lines.join('\n') || '(no matching metrics)';
+    }
+
+    // Modals
+    function openModal(id) { document.getElementById(id).classList.add('open'); }
+    function closeModal(id) { document.getElementById(id).classList.remove('open'); }
+
+    function openCreateTopicModal() {
+      document.getElementById('ct-name').value = '';
+      document.getElementById('ct-parts').value = '3';
+      document.getElementById('ct-rf').value = String(Math.min(1, state.overview?.brokers?.length || 1));
+      document.getElementById('ct-cleanup').value = '';
+      openModal('modal-create');
+      setTimeout(() => document.getElementById('ct-name').focus(), 40);
+    }
+
+    async function submitCreateTopic() {
+      const name = document.getElementById('ct-name').value.trim();
+      const num_partitions = parseInt(document.getElementById('ct-parts').value, 10) || 1;
+      const replication_factor = parseInt(document.getElementById('ct-rf').value, 10) || 1;
+      const cleanup = document.getElementById('ct-cleanup').value;
+      if (!name) { toast(state.lang === 'zh' ? '请输入主题名称' : 'Topic name required', 'err'); return; }
+      const configs = {};
+      if (cleanup) configs['cleanup.policy'] = cleanup;
+
+      const res = await fetch('/api/v1/topics', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, num_partitions, replication_factor, configs })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        closeModal('modal-create');
+        toast((state.lang === 'zh' ? '主题已创建: ' : 'Created topic: ') + name, 'ok');
+        await refreshAll(false);
+      } else {
+        toast(data.message || data.error || 'Create failed', 'err');
+      }
+    }
+
+    function openScaleModal() {
+      const tp = state.topics.find(x => x.name === state.selectedTopic);
+      if (!tp) return;
+      document.getElementById('scale-info').textContent =
+        state.lang === 'zh'
+          ? `主题 ${tp.name} 当前分区数：${tp.partitions.length}。分区仅支持扩容不支持缩容。`
+          : `Topic ${tp.name} currently has ${tp.partitions.length} partitions.`;
+      const inp = document.getElementById('scale-count');
+      inp.min = tp.partitions.length + 1;
+      inp.value = tp.partitions.length + 2;
+      openModal('modal-scale');
+    }
+
+    async function submitScalePartitions() {
+      if (!state.selectedTopic) return;
+      const new_total_count = parseInt(document.getElementById('scale-count').value, 10);
+      const res = await fetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/partitions`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ new_total_count })
+      });
+      const data = await res.json();
+      if (res.ok) {
+        closeModal('modal-scale');
+        toast(`Scaled ${state.selectedTopic} → ${new_total_count} partitions`, 'ok');
+        await refreshAll(false);
+      } else {
+        toast(data.message || data.error || 'Scale failed', 'err');
+      }
+    }
+
+    function openDeleteModal(name) {
+      state.deleteTarget = name;
+      document.getElementById('del-confirm-text').textContent =
+        state.lang === 'zh'
+          ? `确定要永久删除主题「${name}」及其所有分区数据吗？此操作不可撤销。`
+          : `Permanently delete topic "${name}" and all partition data? This cannot be undone.`;
+      openModal('modal-delete');
+    }
+
+    async function submitDeleteTopic() {
+      const name = state.deleteTarget;
       if (!name) return;
-      await fetch('/api/v1/topics', { method: 'POST', headers: {'content-type':'application/json'}, body: JSON.stringify({ name, num_partitions }) });
-      document.getElementById('new-topic-name').value = '';
-      refreshAll();
+      const res = await fetch(`/api/v1/topics/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (res.ok) {
+        closeModal('modal-delete');
+        toast((state.lang === 'zh' ? '已删除主题: ' : 'Deleted topic: ') + name, 'ok');
+        if (state.selectedTopic === name) closeTopicDetail();
+        await refreshAll(false);
+      } else {
+        toast(data.message || data.error || 'Delete failed', 'err');
+      }
     }
-    async function inspectTopic(name) {
-      const msgs = await fetch(`/api/v1/topics/${encodeURIComponent(name)}/messages`).then(r => r.json());
-      document.getElementById('msg-preview').style.display = 'block';
-      document.getElementById('msg-preview-title').textContent = `Latest messages in "${name}" (${msgs.length})`;
-      document.getElementById('msg-preview-body').textContent = JSON.stringify(msgs, null, 2);
-    }
-    refreshAll();
-    setInterval(refreshAll, 5000);
+
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        ['modal-create', 'modal-scale', 'modal-delete'].forEach(closeModal);
+      }
+    });
+
+    // Boot
+    applyTheme();
+    applyLang();
+    refreshAll(false);
+    setPollInterval(5000);
   </script>
 </body>
 </html>

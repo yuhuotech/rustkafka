@@ -39,6 +39,11 @@ pub struct MetricsSnapshot {
     pub throttled_requests_total: u64,
     pub memory_allocated_bytes: usize,
     pub memory_budget_bytes: usize,
+    pub latency_le_1ms: u64,
+    pub latency_le_5ms: u64,
+    pub latency_le_20ms: u64,
+    pub latency_le_100ms: u64,
+    pub latency_gt_100ms: u64,
 }
 
 impl BrokerMetrics {
@@ -71,6 +76,11 @@ impl BrokerMetrics {
             throttled_requests_total: self.throttled_requests_total.load(Ordering::Relaxed),
             memory_allocated_bytes,
             memory_budget_bytes,
+            latency_le_1ms: self.latency_le_1ms.load(Ordering::Relaxed),
+            latency_le_5ms: self.latency_le_5ms.load(Ordering::Relaxed),
+            latency_le_20ms: self.latency_le_20ms.load(Ordering::Relaxed),
+            latency_le_100ms: self.latency_le_100ms.load(Ordering::Relaxed),
+            latency_gt_100ms: self.latency_gt_100ms.load(Ordering::Relaxed),
         }
     }
 

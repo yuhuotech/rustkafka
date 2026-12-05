@@ -14,7 +14,7 @@
 
 ## 核心特性
 
-- **单一静态二进制，极简运维**：彻底告别 JVM 调优与 ZooKeeper，单机模式零配置一键启动（`< 100ms` 就绪），自带 `--ephemeral` 临时测试模式，内置 `doctor` 环境自检、Web UI（`:8080`）与 Prometheus `/metrics`。
+- **单一静态二进制，极简运维**：彻底告别 JVM 调优与 ZooKeeper，单机模式零配置一键启动（`< 100ms` 就绪），自带 `--ephemeral` 临时测试模式，内置 `doctor` 环境自检、Web UI（`:18080`）与 Prometheus `/metrics`。
 - **Schema 驱动的 Kafka 协议兼容**：基于 Apache Kafka 官方 **186 份协议 JSON Schema** 通过 `rk-protocol-gen` 构建期自动生成强类型编解码器，现已落地 **59 个 Kafka API**，完整覆盖 Produce / Fetch（含 **RecordBatch v0/v1/v2** 双向转换）/ Metadata / Classic & **KIP-848** 消费组 / **KIP-932 Share Groups** / 幂等与 **EOS 事务** / 动态配置 / Quotas / Admin 全链路。
 - **开箱即用的多节点高可用**：采用类 KRaft 双平面架构——控制面基于 `openraft` 实现 Raft Quorum、消费组位点与事务状态全量复制与自动选主；数据面实现 Epoch-Fenced ISR 复制、`acks=all` + `min.insync.replicas` 强一致写入、脑裂隔离防护、磁盘 `ENOSPC` 受控降级、Broker 探活自动切主与分区愈合自动 Unfence 追平恢复。
 - **原生 RecordBatch 存储与 KIP-405 分层存储**：直接以 Kafka RecordBatch v2 帧落盘（自动无损兼容 v0/v1 写入与老版 Fetch 降级），支持全 5 种压缩、稀疏索引与消息级时间戳查找、CRC32C 校验与损坏截断恢复、后台 `cleanup.policy=compact` 日志压缩、多盘 JBOD 与 **KIP-405 分层对象存储**（内置零重依赖原生 AWS SigV4 S3 客户端与本地目录后端）。
@@ -40,7 +40,7 @@ cargo build --release --bin rustkafka
 
 ### 2. 单机模式（零配置一键启动）
 
-默认监听 Kafka 协议 `0.0.0.0:9092`、控制面 Raft `0.0.0.0:9093`、Web UI 与监控 `http://127.0.0.1:8080/`，数据持久化到 `./data`：
+默认监听 Kafka 协议 `0.0.0.0:9092`、控制面 Raft `0.0.0.0:9093`、Web UI 与监控 `http://127.0.0.1:18080/`，数据持久化到 `./data`：
 
 ```bash
 ./target/release/rustkafka start
@@ -117,8 +117,8 @@ rustkafka start --cluster --node-id 3 --advertise 10.0.0.3 --rack az-3 --data-di
 ./target/release/rustkafka perf --topic orders --records 50000 --batch-size 200 --compression lz4
 ```
 
-HTTP 管理端点（默认监听 `:8080`）：
-- Web 控制台：`http://127.0.0.1:8080/`
+HTTP 管理端点（默认监听 `:18080`）：
+- Web 控制台：`http://127.0.0.1:18080/`
 - 存活 / 就绪探针：`GET /healthz`、`GET /readyz`
 - Prometheus 监控指标：`GET /metrics`
 - JSON 集群概览接口：`GET /api/v1/overview`
@@ -133,7 +133,7 @@ node_id = 1
 listen_addr = "0.0.0.0:9092"
 advertise_host = "127.0.0.1"
 cluster_addr = "0.0.0.0:9093"
-http_addr = "0.0.0.0:8080"
+http_addr = "0.0.0.0:18080"
 data_dirs = ["./data"]
 
 [defaults]
@@ -212,7 +212,7 @@ await producer.send({ topic: "orders", messages: [{ key: "k1", value: "hello rus
 
 ## 当前开发进度
 
-> **项目阶段声明**：当前版本为 **`v0.1.1`（完成三轮 100% Safe Rust 读写热路径优化、Linux 6.8 同机基准反超 Apache Kafka 4.2.2/4.4.0 及 60.5 GiB 耐久性与崩溃恢复实测的预览版）**，非常适合开发/测试/预发环境评估与协议兼容性验证；在投入大规模关键生产流量前，请务必查阅下文的[已知边界与未覆盖场景](#已知边界与未覆盖场景)以及完整[`docs/testing-report.md`](docs/testing-report.md)。
+> **项目阶段声明**：当前版本为 **`v0.1.2`（完成三轮 100% Safe Rust 读写热路径优化、Linux 6.8 同机基准反超 Apache Kafka 4.2.2/4.4.0、60.5 GiB 耐久性与崩溃恢复实测，以及全新内置企业级 Web 控制台与默认 `:18080` 管理端口的预览版）**，非常适合开发/测试/预发环境评估与协议兼容性验证；在投入大规模关键生产流量前，请务必查阅下文的[已知边界与未覆盖场景](#已知边界与未覆盖场景)以及完整[`docs/testing-report.md`](docs/testing-report.md)。
 
 | 模块领域 | 当前状态 | 实现详情 |
 | :--- | :---: | :--- |

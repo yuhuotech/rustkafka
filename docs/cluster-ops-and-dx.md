@@ -8,7 +8,7 @@ Apache Kafka 在生产与开发中最常被诟病的痛点不是功能不足，�
 
 | 运行模式 | 适用场景 | 一键启动命令 | 内部机制 |
 | :--- | :--- | :--- | :--- |
-| **Standalone（单机默认）** | 本地开发、边缘计算、中小规模单机生产 | `rustkafka start` | 内置单节点控制面 Raft + 本地数据面直写，数据持久化至 `./data`，启动 < 100ms，自动开放 `:9092`（Kafka）与 `:8080`（Web 控制台/指标） |
+| **Standalone（单机默认）** | 本地开发、边缘计算、中小规模单机生产 | `rustkafka start` | 内置单节点控制面 Raft + 本地数据面直写，数据持久化至 `./data`，启动 < 100ms，自动开放 `:9092`（Kafka）与 `:18080`（Web 控制台/指标） |
 | **Ephemeral（临时/嵌入式）** | 自动化集成测试、CI、快速试用 | `rustkafka start --ephemeral`（或 Rust 库嵌入） | 使用临时目录/内存后端，随机或指定端口，进程退出自动零残留清理 |
 | **Cluster（多节点高可用集群）** | 生产级高可用、多副本容灾、弹性扩缩容 | 首节点 `--cluster` + 其余节点 `--join <seed>` | 控制面 3/5 节点自动组成 Raft Quorum，数据面多副本 Epoch-Fenced ISR 同步，支持单机在线平滑扩容至集群 |
 
@@ -77,7 +77,7 @@ auth = "none"                                 # none | scram | plain | oauth
 * `rustkafka topic list / create / describe / delete`：Topic 管理（底层走标准 Kafka 协议，也 100% 兼容原生 `kafka-topics.sh` 和 `kcat`）。
 * `rustkafka group list / describe / reset-offsets`：消费组 Lag 实时查看与位点重置。
 * `rustkafka perf produce / consume`：内置基准压测工具，一键验证当前机器实测吞吐与 P99 延迟。
-* **内置轻量 Web 控制台（`:8080`）**：通过编译期静态资源嵌入二进制，零额外部署即可通过浏览器查看节点状态、Topic/分区分布、消费组 Lag、实时消息抽样与集群指标（生产环境可通过配置关闭或挂接认证）。
+* **内置轻量 Web 控制台（`:18080`）**：通过编译期静态资源嵌入二进制，零额外部署即可通过浏览器查看节点状态、Topic/分区分布、消费组 Lag、实时消息抽样与集群指标（生产环境可通过配置关闭或挂接认证）。
 
 ---
 
