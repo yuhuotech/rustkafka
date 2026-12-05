@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use rk_common::{ErrorCode, LeaderEpoch, NodeId, PartitionId, RkError, RkResult, TimestampMs, TopicId};
+use rk_common::{
+    ErrorCode, LeaderEpoch, NodeId, Offset, PartitionId, ProducerEpoch, ProducerId, RkError,
+    RkResult, TimestampMs, TopicId, TopicPartition,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -89,6 +92,41 @@ pub struct DelegationTokenRecord {
     pub hmac: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteSegmentMetadata {
+    pub segment_id: String,
+    pub topic: String,
+    pub partition: PartitionId,
+    pub base_offset: Offset,
+    /// Exclusive end offset (`next_offset`) of this offloaded segment.
+    pub end_offset: Offset,
+    pub max_timestamp: TimestampMs,
+    pub size_bytes: u64,
+    pub object_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedOffsetRecord {
+    pub offset: Offset,
+    pub leader_epoch: LeaderEpoch,
+    pub metadata: Option<String>,
+    pub commit_timestamp_ms: TimestampMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedTxnRecord {
+    pub transactional_id: String,
+    pub producer_id: ProducerId,
+    pub producer_epoch: ProducerEpoch,
+    pub txn_timeout_ms: i32,
+    /// Encoded TxnState: 0=Empty, 1=Ongoing, 2=PrepareCommit, 3=PrepareAbort, 4=CompleteCommit, 5=CompleteAbort, 6=Dead
+    pub state_code: u8,
+    pub partitions: Vec<TopicPartition>,
+    pub pending_group_offsets: BTreeMap<String, Vec<(TopicPartition, ReplicatedOffsetRecord)>>,
+    pub txn_start_ms: TimestampMs,
+    pub last_update_ms: TimestampMs,
+}
+
 /// Complete deterministic cluster metadata state replicated via Control Plane Raft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMetadata {
@@ -103,6 +141,12 @@ pub struct ClusterMetadata {
     pub scram_credentials: BTreeMap<String, BTreeMap<String, ScramCredentialRecord>>,
     pub client_quotas: Vec<ClientQuotaEntry>,
     pub delegation_tokens: BTreeMap<String, DelegationTokenRecord>,
+    #[serde(default)]
+    pub remote_segments: BTreeMap<String, BTreeMap<PartitionId, Vec<RemoteSegmentMetadata>>>,
+    #[serde(default)]
+    pub group_offsets: BTreeMap<String, BTreeMap<String, BTreeMap<PartitionId, ReplicatedOffsetRecord>>>,
+    #[serde(default)]
+    pub transactions: BTreeMap<String, ReplicatedTxnRecord>,
     pub next_producer_id: i64,
 }
 
@@ -126,12 +170,22 @@ impl ClusterMetadata {
             scram_credentials: BTreeMap::new(),
             client_quotas: Vec::new(),
             delegation_tokens: BTreeMap::new(),
+            remote_segments: BTreeMap::new(),
+            group_offsets: BTreeMap::new(),
+            transactions: BTreeMap::new(),
             next_producer_id: 1000,
         }
     }
 
     pub fn active_brokers(&self) -> Vec<&BrokerInfo> {
         self.brokers.values().filter(|b| !b.fenced).collect()
+    }
+
+    pub fn remote_segments_for(&self, tp: &TopicPartition) -> Option<&[RemoteSegmentMetadata]> {
+        self.remote_segments
+            .get(&tp.topic)
+            .and_then(|m| m.get(&tp.partition))
+            .map(Vec::as_slice)
     }
 
     pub fn topic_by_id(&self, id: &TopicId) -> Option<&TopicMetadata> {
@@ -224,6 +278,13 @@ impl ClusterMetadata {
             MetadataCommand::FenceBroker { node_id } => {
                 if let Some(b) = self.brokers.get_mut(&node_id) {
                     b.fenced = true;
+                }
+                if self.controller_id == node_id {
+                    self.controller_id = self
+                        .active_brokers()
+                        .first()
+                        .map(|b| b.node_id)
+                        .unwrap_or(-1);
                 }
                 // Trigger automatic leader failover for partitions led by the fenced broker
                 let active_ids: BTreeSet<NodeId> =
@@ -669,6 +730,74 @@ impl ClusterMetadata {
                     block_size: size,
                 }
             }
+            MetadataCommand::AddRemoteSegment(seg) => {
+                let list = self
+                    .remote_segments
+                    .entry(seg.topic.clone())
+                    .or_default()
+                    .entry(seg.partition)
+                    .or_default();
+                if !list.iter().any(|s| s.base_offset == seg.base_offset) {
+                    list.push(seg);
+                    list.sort_by_key(|s| s.base_offset);
+                }
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::DeleteRemoteSegment {
+                topic,
+                partition,
+                segment_id,
+            } => {
+                if let Some(parts) = self.remote_segments.get_mut(&topic) {
+                    if let Some(list) = parts.get_mut(&partition) {
+                        list.retain(|s| s.segment_id != segment_id);
+                        if list.is_empty() {
+                            parts.remove(&partition);
+                        }
+                    }
+                    if parts.is_empty() {
+                        self.remote_segments.remove(&topic);
+                    }
+                }
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::CommitGroupOffsets { group_id, offsets } => {
+                let group_map = self.group_offsets.entry(group_id).or_default();
+                for (tp, rec) in offsets {
+                    group_map
+                        .entry(tp.topic)
+                        .or_default()
+                        .insert(tp.partition, rec);
+                }
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::DeleteGroupOffsets {
+                group_id,
+                partitions,
+            } => {
+                if let Some(group_map) = self.group_offsets.get_mut(&group_id) {
+                    for tp in partitions {
+                        if let Some(pmap) = group_map.get_mut(&tp.topic) {
+                            pmap.remove(&tp.partition);
+                            if pmap.is_empty() {
+                                group_map.remove(&tp.topic);
+                            }
+                        }
+                    }
+                }
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::DeleteReplicatedGroup { group_id } => {
+                self.group_offsets.remove(&group_id);
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::UpsertTransaction(txn) => {
+                if txn.producer_id >= self.next_producer_id {
+                    self.next_producer_id = txn.producer_id + 1;
+                }
+                self.transactions.insert(txn.transactional_id.clone(), txn);
+                MetadataApplyResult::Ok
+            }
         }
     }
 }
@@ -765,6 +894,24 @@ pub enum MetadataCommand {
     AllocateProducerIdBlock {
         block_size: i64,
     },
+    AddRemoteSegment(RemoteSegmentMetadata),
+    DeleteRemoteSegment {
+        topic: String,
+        partition: PartitionId,
+        segment_id: String,
+    },
+    CommitGroupOffsets {
+        group_id: String,
+        offsets: Vec<(TopicPartition, ReplicatedOffsetRecord)>,
+    },
+    DeleteGroupOffsets {
+        group_id: String,
+        partitions: Vec<TopicPartition>,
+    },
+    DeleteReplicatedGroup {
+        group_id: String,
+    },
+    UpsertTransaction(ReplicatedTxnRecord),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1083,8 +1230,65 @@ mod tests {
         let cache = MetadataCache::new(meta.clone());
         let rx = cache.subscribe();
         meta.apply(MetadataCommand::DeleteTopic { name: "t1".into() });
-        cache.publish(meta);
+        cache.publish(meta.clone());
         assert!(rx.has_changed().unwrap());
         assert!(!cache.load().topics.contains_key("t1"));
+
+        // Verify JSON persistence roundtrip for remote segments, group offsets & transactions
+        meta.apply(MetadataCommand::AddRemoteSegment(RemoteSegmentMetadata {
+            segment_id: "seg-1".into(),
+            topic: "orders".into(),
+            partition: 0,
+            base_offset: 0,
+            end_offset: 10,
+            max_timestamp: 5000,
+            size_bytes: 1024,
+            object_key: "segments/orders-0/00000000000000000000-seg-1.log".into(),
+        }));
+        assert_eq!(
+            meta.remote_segments_for(&TopicPartition::new("orders", 0))
+                .unwrap()
+                .len(),
+            1
+        );
+        meta.apply(MetadataCommand::CommitGroupOffsets {
+            group_id: "g-json".into(),
+            offsets: vec![(
+                TopicPartition::new("orders", 0),
+                ReplicatedOffsetRecord {
+                    offset: 42,
+                    leader_epoch: 1,
+                    metadata: Some("m".into()),
+                    commit_timestamp_ms: 6000,
+                },
+            )],
+        });
+        meta.apply(MetadataCommand::UpsertTransaction(ReplicatedTxnRecord {
+            transactional_id: "tx-json".into(),
+            producer_id: 2001,
+            producer_epoch: 0,
+            txn_timeout_ms: 60_000,
+            state_code: 1,
+            partitions: vec![TopicPartition::new("orders", 0)],
+            pending_group_offsets: BTreeMap::new(),
+            txn_start_ms: 6000,
+            last_update_ms: 6000,
+        }));
+        let json = serde_json::to_vec(&meta).expect("ClusterMetadata must serialize cleanly to JSON");
+        let restored: ClusterMetadata = serde_json::from_slice(&json).unwrap();
+        assert_eq!(restored, meta);
+        meta.apply(MetadataCommand::DeleteGroupOffsets {
+            group_id: "g-json".into(),
+            partitions: vec![TopicPartition::new("orders", 0)],
+        });
+        meta.apply(MetadataCommand::DeleteReplicatedGroup {
+            group_id: "g-json".into(),
+        });
+        meta.apply(MetadataCommand::DeleteRemoteSegment {
+            topic: "orders".into(),
+            partition: 0,
+            segment_id: "seg-1".into(),
+        });
+        assert!(meta.remote_segments.is_empty());
     }
 }

@@ -82,7 +82,7 @@ use rk_protocol::messages::sasl_handshake_request::SaslHandshakeRequest;
 use rk_protocol::messages::sasl_handshake_response::SaslHandshakeResponse;
 use rk_security::{
     OP_CREATE, OP_DELETE, RESOURCE_CLUSTER, RESOURCE_TOPIC, SaslMechanism, ScramServerSession,
-    authenticate_oauthbearer, authenticate_plain, build_scram_credential_from_salted,
+    authenticate_plain, build_scram_credential_from_salted,
 };
 use uuid::Uuid;
 
@@ -677,6 +677,7 @@ pub fn handle_sasl_handshake(
         "SCRAM-SHA-256".to_string(),
         "SCRAM-SHA-512".to_string(),
         "OAUTHBEARER".to_string(),
+        "GSSAPI".to_string(),
     ];
     match SaslMechanism::parse(&req.mechanism) {
         Ok(mech) => {
@@ -693,7 +694,7 @@ pub fn handle_sasl_handshake(
     }
 }
 
-pub fn handle_sasl_authenticate(
+pub async fn handle_sasl_authenticate(
     inner: &Arc<BrokerInner>,
     conn: &mut ConnectionContext,
     req: SaslAuthenticateRequest,
@@ -771,13 +772,11 @@ pub fn handle_sasl_authenticate(
             }
         }
         SaslMechanism::OAuthBearer => {
-            let secret = inner
-                .config
-                .security
-                .oauth_shared_secret
-                .as_deref()
-                .unwrap_or("");
-            match authenticate_oauthbearer(&req.auth_bytes, secret, inner.clock.now_ms()) {
+            match inner
+                .jwks_validator
+                .authenticate(&req.auth_bytes, inner.clock.now_ms())
+                .await
+            {
                 Ok(principal) => {
                     conn.principal = principal;
                     conn.authenticated = true;
@@ -793,6 +792,63 @@ pub fn handle_sasl_authenticate(
                     error_message: Some(e.to_string()),
                     ..Default::default()
                 },
+            }
+        }
+        SaslMechanism::Gssapi => {
+            let Some(krb) = &inner.kerberos_auth else {
+                return SaslAuthenticateResponse {
+                    error_code: ErrorCode::SaslAuthenticationFailed.code(),
+                    error_message: Some(
+                        "Kerberos/GSSAPI is not configured (set security.kerberos_keytab_path)"
+                            .into(),
+                    ),
+                    ..Default::default()
+                };
+            };
+            if let Some(mut sess) = conn.gssapi_session.take() {
+                match krb.continue_session(&mut sess, &req.auth_bytes) {
+                    Ok((Some(principal), resp_bytes)) => {
+                        conn.principal = principal;
+                        conn.authenticated = true;
+                        SaslAuthenticateResponse {
+                            error_code: ErrorCode::None.code(),
+                            auth_bytes: Bytes::from(resp_bytes),
+                            session_lifetime_ms: 0,
+                            ..Default::default()
+                        }
+                    }
+                    Ok((None, challenge)) => {
+                        conn.gssapi_session = Some(sess);
+                        SaslAuthenticateResponse {
+                            error_code: ErrorCode::None.code(),
+                            auth_bytes: Bytes::from(challenge),
+                            session_lifetime_ms: 0,
+                            ..Default::default()
+                        }
+                    }
+                    Err(e) => SaslAuthenticateResponse {
+                        error_code: e.to_error_code().code(),
+                        error_message: Some(e.to_string()),
+                        ..Default::default()
+                    },
+                }
+            } else {
+                match krb.start_session(&req.auth_bytes, inner.clock.now_ms()) {
+                    Ok((sess, challenge)) => {
+                        conn.gssapi_session = Some(sess);
+                        SaslAuthenticateResponse {
+                            error_code: ErrorCode::None.code(),
+                            auth_bytes: Bytes::from(challenge),
+                            session_lifetime_ms: 0,
+                            ..Default::default()
+                        }
+                    }
+                    Err(e) => SaslAuthenticateResponse {
+                        error_code: e.to_error_code().code(),
+                        error_message: Some(e.to_string()),
+                        ..Default::default()
+                    },
+                }
             }
         }
     }

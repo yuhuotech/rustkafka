@@ -1,5 +1,6 @@
 pub mod group;
 pub mod idempotent;
+pub mod share;
 pub mod transaction;
 
 pub use group::{
@@ -8,6 +9,11 @@ pub use group::{
     Kip848Member,
 };
 pub use idempotent::{BatchSeqEntry, ProducerEntry, ProducerStateManager, SequenceCheckResult};
+pub use share::{
+    AcquiredRange, DEFAULT_SHARE_MAX_DELIVERY_COUNT, DEFAULT_SHARE_RECORD_LOCK_MS, ShareAckBatch,
+    ShareAckType, ShareGroup, ShareGroupCoordinator, ShareGroupMember, ShareHeartbeatInput,
+    ShareHeartbeatOutput, SharePartitionState, ShareRecordState,
+};
 pub use transaction::{EndTxnPlan, TransactionCoordinator, TxnMetadata, TxnState};
 
 #[cfg(test)]
@@ -386,5 +392,127 @@ mod tests {
             &meta,
         );
         assert_eq!(bad.error_code, ErrorCode::UnsupportedAssignor);
+    }
+
+    #[test]
+    fn kip932_share_group_concurrent_acquire_ack_release_reject_and_lock_expiry() {
+        let mut meta = ClusterMetadata::new("c-share");
+        meta.apply(MetadataCommand::RegisterBroker(BrokerInfo {
+            node_id: 1,
+            host: "127.0.0.1".into(),
+            port: 9092,
+            cluster_addr: "127.0.0.1:9093".into(),
+            rack: None,
+            epoch: 1,
+            fenced: false,
+            last_heartbeat_ms: 1000,
+        }));
+        let tid = Uuid::new_v4();
+        meta.apply(MetadataCommand::CreateTopic {
+            name: "jobs".into(),
+            topic_id: tid,
+            num_partitions: 1,
+            replication_factor: 1,
+            manual_assignments: None,
+            configs: BTreeMap::new(),
+            is_internal: false,
+        });
+
+        let mut sc = ShareGroupCoordinator::new(1_000, 3);
+        let h1 = sc.heartbeat(
+            ShareHeartbeatInput {
+                group_id: "workers".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                rack_id: None,
+                subscribed_topic_names: Some(vec!["jobs".into()]),
+                client_id: "w1".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1000,
+            },
+            &meta,
+        );
+        let m1 = h1.member_id.unwrap();
+        let h2 = sc.heartbeat(
+            ShareHeartbeatInput {
+                group_id: "workers".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                rack_id: None,
+                subscribed_topic_names: Some(vec!["jobs".into()]),
+                client_id: "w2".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1010,
+            },
+            &meta,
+        );
+        let m2 = h2.member_id.unwrap();
+        assert_eq!(h1.assignment.unwrap()[&tid], vec![0]);
+        assert_eq!(h2.assignment.unwrap()[&tid], vec![0]);
+
+        let tp = TopicPartition::new("jobs", 0);
+        // Concurrent acquisition on same single partition: m1 gets 0..=2, m2 gets 3..=5
+        let a1 = sc.acquire_records("workers", &m1, &tp, 0, 6, 3, 1020);
+        let a2 = sc.acquire_records("workers", &m2, &tp, 0, 6, 3, 1025);
+        assert_eq!(a1, vec![AcquiredRange { first_offset: 0, last_offset: 2, delivery_count: 1 }]);
+        assert_eq!(a2, vec![AcquiredRange { first_offset: 3, last_offset: 5, delivery_count: 1 }]);
+
+        // Cross-member ACK rejected with InvalidRecordState
+        assert_eq!(
+            sc.acknowledge(
+                "workers",
+                &m2,
+                &tp,
+                &[ShareAckBatch { first_offset: 0, last_offset: 0, ack_types: vec![1] }],
+                1030
+            ),
+            ErrorCode::InvalidRecordState
+        );
+
+        // m1 accepts 0, releases 1, rejects 2
+        assert_eq!(
+            sc.acknowledge(
+                "workers",
+                &m1,
+                &tp,
+                &[ShareAckBatch { first_offset: 0, last_offset: 2, ack_types: vec![1, 2, 3] }],
+                1030
+            ),
+            ErrorCode::None
+        );
+
+        // m2 immediately re-acquires released offset 1 with delivery_count = 2; rejected 2 is skipped
+        let redelivered = sc.acquire_records("workers", &m2, &tp, 0, 6, 5, 1040);
+        assert_eq!(
+            redelivered,
+            vec![AcquiredRange { first_offset: 1, last_offset: 1, delivery_count: 2 }]
+        );
+
+        // Advance time past lock_duration (1000ms) -> m2's unacked 1,3,4,5 expire and become available to m1!
+        let recovered = sc.acquire_records("workers", &m1, &tp, 0, 6, 10, 2500);
+        assert_eq!(
+            recovered,
+            vec![
+                AcquiredRange { first_offset: 1, last_offset: 1, delivery_count: 3 },
+                AcquiredRange { first_offset: 3, last_offset: 5, delivery_count: 2 },
+            ]
+        );
+
+        // Offset 1 reached max_delivery_count=3; releasing it archives it permanently
+        assert_eq!(
+            sc.acknowledge(
+                "workers",
+                &m1,
+                &tp,
+                &[
+                    ShareAckBatch { first_offset: 1, last_offset: 1, ack_types: vec![2] },
+                    ShareAckBatch { first_offset: 3, last_offset: 5, ack_types: vec![1] },
+                ],
+                2600
+            ),
+            ErrorCode::None
+        );
+        assert!(sc.acquire_records("workers", &m2, &tp, 0, 6, 10, 2700).is_empty());
+        assert_eq!(sc.describe_group("workers").unwrap().partitions[&tp].start_offset, 6);
     }
 }

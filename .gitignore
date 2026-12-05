@@ -1,6 +1,8 @@
 /target
 tests/compat/rust/target
 tests/compat/java/target
+tests/compat/infra/target
+tests/compat/ecosystem/*/target
 tests/compat/python/.venv
 tests/compat/python/__pycache__
 tests/compat/node/node_modules

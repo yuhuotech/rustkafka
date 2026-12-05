@@ -119,6 +119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -1363,7 +1364,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -1387,6 +1388,9 @@ dependencies = [
 name = "rk-broker"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "axum",
+ "base64",
  "bytes",
  "dashmap",
  "parking_lot",
@@ -1465,6 +1469,7 @@ dependencies = [
  "arc-swap",
  "rk-common",
  "serde",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -1475,6 +1480,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "crc32c",
+ "crc32fast",
  "flate2",
  "lz4_flex",
  "proptest",
@@ -1531,6 +1537,8 @@ dependencies = [
 name = "rk-security"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "axum",
  "base64",
  "hmac",
  "parking_lot",
@@ -1547,6 +1555,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "tokio",
  "tokio-rustls",
 ]
 
@@ -1564,15 +1573,22 @@ dependencies = [
 name = "rk-storage"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "bytes",
  "dashmap",
+ "hmac",
  "parking_lot",
  "rk-common",
  "rk-config",
  "rk-protocol",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -1657,7 +1673,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -2225,6 +2241,12 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"

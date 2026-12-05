@@ -8,6 +8,7 @@ pub struct FollowerProgress {
     pub broker_id: NodeId,
     pub log_end_offset: Offset,
     pub last_fetch_ms: TimestampMs,
+    pub last_caught_up_ms: TimestampMs,
 }
 
 /// Leader-side replication state tracking follower LEOs, High Watermark (HW), and ISR shrink/expand.
@@ -39,6 +40,7 @@ impl LeaderReplicaState {
                         broker_id: r,
                         log_end_offset: if part.isr.contains(&r) { leader_leo } else { 0 },
                         last_fetch_ms: now_ms,
+                        last_caught_up_ms: now_ms,
                     },
                 );
             }
@@ -86,6 +88,9 @@ impl LeaderReplicaState {
         if let Some(entry) = self.followers.get_mut(&follower_id) {
             entry.log_end_offset = follower_leo.min(self.leader_leo);
             entry.last_fetch_ms = now_ms;
+            if follower_leo >= self.leader_leo {
+                entry.last_caught_up_ms = now_ms;
+            }
         }
         let mut isr_changed = false;
         if self.replicas.contains(&follower_id)
@@ -117,7 +122,7 @@ impl LeaderReplicaState {
         for (&fid, prog) in &self.followers {
             if self.isr.contains(&fid)
                 && prog.log_end_offset < self.leader_leo
-                && now_ms.saturating_sub(prog.last_fetch_ms) > replica_lag_time_max_ms
+                && now_ms.saturating_sub(prog.last_caught_up_ms) > replica_lag_time_max_ms
             {
                 out_of_sync.push(fid);
             }

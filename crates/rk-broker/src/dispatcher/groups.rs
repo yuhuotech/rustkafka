@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use rk_common::{ErrorCode, TopicPartition};
 use rk_coordinator::{CommittedOffset, JoinBarrierAction, JoinGroupInput, Kip848HeartbeatInput};
+use rk_metadata::{MetadataCommand, ReplicatedOffsetRecord};
 use rk_protocol::messages::consumer_group_describe_request::ConsumerGroupDescribeRequest;
 use rk_protocol::messages::consumer_group_describe_response::{
     Assignment as Kip848DescAssignment, ConsumerGroupDescribeResponse,
@@ -319,28 +320,41 @@ pub fn handle_leave_group(inner: &Arc<BrokerInner>, req: LeaveGroupRequest) -> L
     }
 }
 
-pub fn handle_offset_commit(
+pub async fn handle_offset_commit(
     inner: &Arc<BrokerInner>,
     req: OffsetCommitRequest,
 ) -> OffsetCommitResponse {
+    inner.sync_coordinators_if_needed();
     let now_ms = inner.clock.now_ms();
     let mut commits = Vec::new();
+    let mut repl_commits = Vec::new();
     let mut topic_resps = Vec::with_capacity(req.topics.len());
 
     for t in req.topics {
         let mut part_resps = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
+            let ts = if p.commit_timestamp > 0 {
+                p.commit_timestamp
+            } else {
+                now_ms
+            };
+            let tp = TopicPartition::new(&t.name, p.partition_index);
+            repl_commits.push((
+                tp.clone(),
+                ReplicatedOffsetRecord {
+                    offset: p.committed_offset,
+                    leader_epoch: p.committed_leader_epoch,
+                    metadata: p.committed_metadata.clone(),
+                    commit_timestamp_ms: ts,
+                },
+            ));
             commits.push((
-                TopicPartition::new(&t.name, p.partition_index),
+                tp,
                 CommittedOffset {
                     offset: p.committed_offset,
                     leader_epoch: p.committed_leader_epoch,
                     metadata: p.committed_metadata,
-                    commit_timestamp_ms: if p.commit_timestamp > 0 {
-                        p.commit_timestamp
-                    } else {
-                        now_ms
-                    },
+                    commit_timestamp_ms: ts,
                 },
             ));
             part_resps.push(OffsetCommitResponsePartition {
@@ -360,6 +374,13 @@ pub fn handle_offset_commit(
         .group_coordinator
         .write()
         .commit_offsets(&req.group_id, commits);
+    let _ = inner
+        .raft
+        .propose(MetadataCommand::CommitGroupOffsets {
+            group_id: req.group_id,
+            offsets: repl_commits,
+        })
+        .await;
     inner.persist_offsets();
 
     OffsetCommitResponse {
@@ -374,6 +395,7 @@ pub fn handle_offset_fetch(
     api_version: i16,
     req: OffsetFetchRequest,
 ) -> OffsetFetchResponse {
+    inner.sync_coordinators_if_needed();
     let coord = inner.group_coordinator.read();
     if api_version >= 8 && !req.groups.is_empty() {
         let mut groups = Vec::with_capacity(req.groups.len());
@@ -529,10 +551,11 @@ fn group_offsets_to_batched_topics(
         .collect()
 }
 
-pub fn handle_offset_delete(
+pub async fn handle_offset_delete(
     inner: &Arc<BrokerInner>,
     req: OffsetDeleteRequest,
 ) -> OffsetDeleteResponse {
+    inner.sync_coordinators_if_needed();
     let mut tps = Vec::new();
     for t in &req.topics {
         for p in &t.partitions {
@@ -544,6 +567,13 @@ pub fn handle_offset_delete(
         .write()
         .delete_offsets(&req.group_id, &tps);
     if code == ErrorCode::None {
+        let _ = inner
+            .raft
+            .propose(MetadataCommand::DeleteGroupOffsets {
+                group_id: req.group_id,
+                partitions: tps,
+            })
+            .await;
         inner.persist_offsets();
     }
     let topics = req
@@ -569,6 +599,7 @@ pub fn handle_offset_delete(
 }
 
 pub fn handle_list_groups(inner: &Arc<BrokerInner>, req: ListGroupsRequest) -> ListGroupsResponse {
+    inner.sync_coordinators_if_needed();
     let all = inner.group_coordinator.read().list_groups();
     let groups = all
         .into_iter()
@@ -604,6 +635,7 @@ pub fn handle_describe_groups(
     inner: &Arc<BrokerInner>,
     req: DescribeGroupsRequest,
 ) -> DescribeGroupsResponse {
+    inner.sync_coordinators_if_needed();
     let coord = inner.group_coordinator.read();
     let groups = req
         .groups
@@ -650,23 +682,36 @@ pub fn handle_describe_groups(
     }
 }
 
-pub fn handle_delete_groups(
+pub async fn handle_delete_groups(
     inner: &Arc<BrokerInner>,
     req: DeleteGroupsRequest,
 ) -> DeleteGroupsResponse {
-    let mut coord = inner.group_coordinator.write();
-    let results = req
-        .groups_names
-        .into_iter()
-        .map(|gid| {
-            let code = coord.delete_group(&gid);
-            DeletableGroupResult {
-                group_id: gid,
-                error_code: code.code(),
-                ..Default::default()
-            }
-        })
-        .collect();
+    inner.sync_coordinators_if_needed();
+    let mut deleted_gids = Vec::new();
+    let results = {
+        let mut coord = inner.group_coordinator.write();
+        req.groups_names
+            .into_iter()
+            .map(|gid| {
+                let code = coord.delete_group(&gid);
+                if code == ErrorCode::None {
+                    deleted_gids.push(gid.clone());
+                }
+                DeletableGroupResult {
+                    group_id: gid,
+                    error_code: code.code(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
+    for gid in deleted_gids {
+        let _ = inner
+            .raft
+            .propose(MetadataCommand::DeleteReplicatedGroup { group_id: gid })
+            .await;
+    }
+    inner.persist_offsets();
     DeleteGroupsResponse {
         throttle_time_ms: 0,
         results,

@@ -73,12 +73,11 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
             for part in topic.partitions.values() {
                 if part.leader == my_id {
                     let tp = TopicPartition::new(&topic.name, part.partition_id);
-                    let needs_refresh = inner.leader_states.get(&tp).is_some_and(|st| {
-                        st.leader_epoch != part.leader_epoch
-                            || st.isr.len() != part.isr.len()
-                            || !part.isr.iter().all(|id| st.isr.contains(id))
-                    });
-                    if needs_refresh {
+                    let epoch_changed = inner
+                        .leader_states
+                        .get(&tp)
+                        .is_some_and(|st| st.leader_epoch != part.leader_epoch);
+                    if epoch_changed {
                         let leo = inner
                             .storage
                             .get_partition(&tp)
@@ -88,6 +87,8 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
                             tp,
                             LeaderReplicaState::from_metadata(part, leo, now_init),
                         );
+                    } else if let Some(mut st) = inner.leader_states.get_mut(&tp) {
+                        st.isr = part.isr.iter().copied().collect();
                     }
                 }
             }
@@ -108,6 +109,11 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
         }
 
         for (leader_id, parts) in by_leader {
+            if let Some(c) = &inner.chaos
+                && c.is_blocked(my_id, leader_id)
+            {
+                continue;
+            }
             let Some(leader_broker) = meta.brokers.get(&leader_id) else {
                 continue;
             };
@@ -242,33 +248,62 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
             let _ = inner.raft.propose(cmd).await;
         }
 
-        // 3. Controller peer liveness monitor (~1s interval): fence crashed peers for automatic leader failover
+        // 3. Controller peer liveness monitor (~1s interval):
+        //    - Self-unfence if this live broker is still marked fenced in metadata.
+        //    - Fence unreachable active peers ONLY via local-leader write (never forward stale suspicion).
+        //    - Unfence recovered peers via BrokerHeartbeat after transient network partitions heal.
+        if loop_ticks.is_multiple_of(20)
+            && meta.brokers.get(&my_id).is_some_and(|b| b.fenced)
+        {
+            let _ = inner
+                .raft
+                .propose(MetadataCommand::BrokerHeartbeat {
+                    node_id: my_id,
+                    now_ms: inner.clock.now_ms(),
+                })
+                .await;
+        }
         if loop_ticks.is_multiple_of(20)
             && inner.raft.current_leader_id().await == Some(my_id)
         {
-            let active_peers: Vec<(NodeId, String)> = meta
-                .active_brokers()
-                .into_iter()
+            let all_peers: Vec<(NodeId, String, bool)> = meta
+                .brokers
+                .values()
                 .filter(|b| b.node_id != my_id)
-                .map(|b| (b.node_id, format!("{}:{}", b.host, b.port)))
+                .map(|b| (b.node_id, format!("{}:{}", b.host, b.port), b.fenced))
                 .collect();
-            for (peer_id, addr) in active_peers {
-                let alive = tokio::time::timeout(
-                    Duration::from_millis(400),
-                    TcpStream::connect(&addr),
-                )
-                .await
-                .is_ok_and(|r| r.is_ok());
+            for (peer_id, addr, is_fenced) in all_peers {
+                let blocked_by_chaos = inner
+                    .chaos
+                    .as_ref()
+                    .is_some_and(|c| c.is_blocked(my_id, peer_id));
+                let alive = !blocked_by_chaos
+                    && tokio::time::timeout(
+                        Duration::from_millis(400),
+                        TcpStream::connect(&addr),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
                 if alive {
                     peer_failures.remove(&peer_id);
-                } else {
+                    if is_fenced {
+                        tracing::info!(peer_id, %addr, "previously fenced peer reachable again; unfencing via BrokerHeartbeat");
+                        let _ = inner
+                            .raft
+                            .propose_if_leader(MetadataCommand::BrokerHeartbeat {
+                                node_id: peer_id,
+                                now_ms: inner.clock.now_ms(),
+                            })
+                            .await;
+                    }
+                } else if !is_fenced {
                     let fails = peer_failures.entry(peer_id).or_insert(0);
                     *fails += 1;
                     if *fails >= 3 {
                         tracing::warn!(peer_id, %addr, "peer unreachable for 3 probes; fencing broker for automatic failover");
                         let _ = inner
                             .raft
-                            .propose(MetadataCommand::FenceBroker { node_id: peer_id })
+                            .propose_if_leader(MetadataCommand::FenceBroker { node_id: peer_id })
                             .await;
                         peer_failures.remove(&peer_id);
                     }

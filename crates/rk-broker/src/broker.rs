@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,16 +10,25 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 use rk_common::{Clock, MemoryBudget, RkResult, SystemClock, TopicPartition};
 use rk_config::{AuthMode, Config, FlushPolicy, HardwareProfile, RunMode};
-use rk_coordinator::{GroupCoordinator, ProducerStateManager, TransactionCoordinator};
-use rk_metadata::{BrokerInfo, ClusterMetadata, MetadataCache, MetadataCommand};
+use rk_coordinator::{
+    GroupCoordinator, ProducerStateManager, ShareGroupCoordinator, TransactionCoordinator,
+};
+use rk_metadata::{
+    BrokerInfo, ClusterMetadata, MetadataCache, MetadataCommand, RemoteSegmentMetadata,
+};
 use rk_protocol::{
     FrameDecodeResult, decode_request_frame, encode_response_frame,
     encode_unsupported_api_versions_response,
 };
-use rk_raft::ControllerRaftNode;
+use rk_raft::{ChaosNetworkController, ControllerRaftNode};
 use rk_replication::{LeaderReplicaState, plan_controlled_shutdown_transfers};
-use rk_security::{Authorizer, QuotaEnforcer, build_tls_acceptor};
-use rk_storage::{PartitionLogConfig, StorageManager};
+use rk_security::{
+    Authorizer, JwksValidator, KerberosAuthenticator, QuotaEnforcer, build_tls_acceptor,
+};
+use rk_storage::{
+    PartitionLogConfig, PosixIo, RemoteStorageManager, StorageIo, StorageManager,
+    build_remote_storage,
+};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -41,19 +51,70 @@ pub struct BrokerInner {
     pub storage: Arc<StorageManager>,
     pub metadata_cache: Arc<MetadataCache>,
     pub raft: Arc<ControllerRaftNode>,
+    pub chaos: Option<Arc<ChaosNetworkController>>,
     pub group_coordinator: RwLock<GroupCoordinator>,
+    pub share_coordinator: RwLock<ShareGroupCoordinator>,
     pub txn_coordinator: RwLock<TransactionCoordinator>,
     pub producer_states: DashMap<TopicPartition, ProducerStateManager>,
     pub leader_states: DashMap<TopicPartition, LeaderReplicaState>,
     pub purgatory: Arc<Purgatory>,
     pub authorizer: Authorizer,
+    pub jwks_validator: Arc<JwksValidator>,
+    pub kerberos_auth: Option<Arc<KerberosAuthenticator>>,
     pub quotas: QuotaEnforcer,
     pub metrics: Arc<BrokerMetrics>,
     pub tls_acceptor: Option<TlsAcceptor>,
+    pub remote_storage: Option<Arc<dyn RemoteStorageManager>>,
     pub offsets_path: Option<PathBuf>,
+    pub last_synced_meta_version: AtomicU64,
 }
 
 impl BrokerInner {
+    /// Synchronizes local group offsets & transaction state from the latest Raft `ClusterMetadata`
+    /// whenever `metadata_version` advances. O(1) atomic fast-path when unchanged.
+    pub fn sync_coordinators_if_needed(&self) {
+        let meta = self.metadata_cache.load();
+        let ver = meta.metadata_version;
+        let prev = self.last_synced_meta_version.load(Ordering::Acquire);
+        if prev == ver {
+            return;
+        }
+        if !meta.group_offsets.is_empty() || prev != 0 {
+            self.group_coordinator
+                .write()
+                .sync_replicated_offsets(&meta.group_offsets);
+        }
+        if !meta.transactions.is_empty() {
+            self.txn_coordinator
+                .write()
+                .import_replicated(&meta.transactions);
+        }
+        self.last_synced_meta_version.store(ver, Ordering::Release);
+    }
+
+    /// When this broker becomes the active Raft Controller, finishes any in-flight
+    /// `PrepareCommit`/`PrepareAbort` transactions left behind by a crashed prior Controller.
+    pub async fn recover_pending_transactions(self: &Arc<Self>) -> usize {
+        self.sync_coordinators_if_needed();
+        if self.raft.current_leader_id().await != Some(self.config.node_id) {
+            return 0;
+        }
+        let (plans, coord_epoch) = {
+            let tc = self.txn_coordinator.read();
+            (tc.pending_prepare_plans(), tc.coordinator_epoch())
+        };
+        if plans.is_empty() {
+            return 0;
+        }
+        let now_ms = self.clock.now_ms();
+        let mut recovered = 0usize;
+        for (tid, plan) in plans {
+            crate::dispatcher::txn::execute_end_txn_plan(self, &tid, plan, coord_epoch, now_ms)
+                .await;
+            recovered += 1;
+        }
+        recovered
+    }
     pub fn persist_offsets(&self) {
         let Some(path) = &self.offsets_path else {
             return;
@@ -65,6 +126,135 @@ impl BrokerInner {
                 let _ = std::fs::rename(&tmp, path);
             }
         }
+    }
+
+    /// Executes one KIP-405 Tiered Storage cycle across all leader partitions:
+    /// 1. Uploads newly sealed segments to remote object storage (S3 SigV4 or LocalDir).
+    /// 2. Records `RemoteSegmentMetadata` in Control Plane Raft so all brokers can serve cold reads.
+    /// 3. Evicts already-offloaded local segments exceeding `local.retention.ms` / `local.retention.bytes`.
+    /// 4. Expires remote segments past global `retention.ms`.
+    pub async fn run_tiered_storage_cycle(&self) -> RkResult<usize> {
+        let Some(remote) = &self.remote_storage else {
+            return Ok(0);
+        };
+        let now_ms = self.clock.now_ms();
+        let meta = self.metadata_cache.load();
+        let mut uploaded_count = 0usize;
+
+        for tp in self.storage.list_partitions() {
+            let Some(tmeta) = meta.topics.get(&tp.topic) else {
+                continue;
+            };
+            let Some(pmeta) = tmeta.partitions.get(&tp.partition) else {
+                continue;
+            };
+            if pmeta.leader != self.config.node_id {
+                continue;
+            }
+            let topic_tiered = match tmeta.configs.get("remote.storage.enable").map(String::as_str)
+            {
+                Some("false") => false,
+                Some("true") => true,
+                _ => self.config.tiered_storage.enabled,
+            };
+            if !topic_tiered {
+                continue;
+            }
+
+            let Some(log_arc) = self.storage.get_partition(&tp) else {
+                continue;
+            };
+
+            let mut uploaded_bases: BTreeSet<i64> = meta
+                .remote_segments_for(&tp)
+                .map(|v| v.iter().map(|s| s.base_offset).collect())
+                .unwrap_or_default();
+
+            let snapshots = {
+                let log = log_arc.read();
+                log.sealed_segments_for_offload(&uploaded_bases)?
+            };
+
+            for snap in snapshots {
+                let seg_id = Uuid::new_v4().to_string();
+                let prefix = self.config.tiered_storage.s3_prefix.trim_matches('/');
+                let object_key = format!(
+                    "{prefix}/{}-{}/{:020}-{seg_id}.log",
+                    tp.topic, tp.partition, snap.base_offset
+                );
+                remote.upload_segment(&object_key, snap.raw_log_bytes).await?;
+                let rmeta = RemoteSegmentMetadata {
+                    segment_id: seg_id,
+                    topic: tp.topic.clone(),
+                    partition: tp.partition,
+                    base_offset: snap.base_offset,
+                    end_offset: snap.end_offset,
+                    max_timestamp: snap.max_timestamp,
+                    size_bytes: snap.size_bytes,
+                    object_key,
+                };
+                self.raft
+                    .propose(MetadataCommand::AddRemoteSegment(rmeta))
+                    .await?;
+                uploaded_bases.insert(snap.base_offset);
+                uploaded_count += 1;
+            }
+
+            // Local eviction for segments already safely stored remotely
+            let local_ret_ms = tmeta
+                .configs
+                .get("local.retention.ms")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(-1);
+            let local_ret_bytes = tmeta
+                .configs
+                .get("local.retention.bytes")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(-1);
+            if local_ret_ms >= 0 || local_ret_bytes >= 0 {
+                let _ = log_arc.write().evict_offloaded_local_segments(
+                    &uploaded_bases,
+                    local_ret_ms,
+                    local_ret_bytes,
+                    now_ms,
+                );
+            }
+
+            // Global retention cleanup for expired remote segments
+            let global_ret_ms = tmeta
+                .configs
+                .get("retention.ms")
+                .and_then(|v| v.parse::<i64>().ok())
+                .or_else(|| self.config.retention_ms().ok())
+                .unwrap_or(-1);
+            if global_ret_ms >= 0 {
+                let latest_meta = self.metadata_cache.load();
+                if let Some(rsegs) = latest_meta.remote_segments_for(&tp) {
+                    let mut new_global_start: Option<i64> = None;
+                    for rs in rsegs {
+                        if rs.max_timestamp >= 0
+                            && now_ms.saturating_sub(rs.max_timestamp) > global_ret_ms
+                        {
+                            let _ = remote.delete_segment(&rs.object_key).await;
+                            let _ = self
+                                .raft
+                                .propose(MetadataCommand::DeleteRemoteSegment {
+                                    topic: tp.topic.clone(),
+                                    partition: tp.partition,
+                                    segment_id: rs.segment_id.clone(),
+                                })
+                                .await;
+                            new_global_start = Some(rs.end_offset);
+                        }
+                    }
+                    if let Some(ns) = new_global_start {
+                        log_arc.write().set_log_start_offset(ns);
+                    }
+                }
+            }
+        }
+
+        Ok(uploaded_count)
     }
 }
 
@@ -85,6 +275,15 @@ impl Broker {
 
     /// Starts the Broker using the supplied configuration.
     pub async fn start(config: Config) -> RkResult<Self> {
+        Self::start_with_faults(config, Arc::new(PosixIo), None).await
+    }
+
+    /// Starts the Broker with injectable storage I/O and network chaos hooks for fault testing.
+    pub async fn start_with_faults(
+        config: Config,
+        io: Arc<dyn StorageIo>,
+        chaos: Option<Arc<ChaosNetworkController>>,
+    ) -> RkResult<Self> {
         config.validate()?;
         let hw = HardwareProfile::detect();
         let mem_budget_bytes = config.effective_memory_budget_bytes(&hw)?;
@@ -105,7 +304,7 @@ impl Broker {
             flush_policy: config.advanced.flush_policy,
             log_append_time: false,
         };
-        let storage = Arc::new(StorageManager::open(data_dirs.clone(), log_cfg)?);
+        let storage = Arc::new(StorageManager::open_with_io(data_dirs.clone(), log_cfg, io)?);
 
         // Bind Kafka listener first so port=0 ephemeral binds resolve before broker registration
         let kafka_listener = TcpListener::bind(&config.listen_addr).await?;
@@ -136,11 +335,12 @@ impl Broker {
             Some(data_dirs[0].join(format!("{}-0", rk_common::INTERNAL_CLUSTER_METADATA_TOPIC)))
         };
 
-        let raft = ControllerRaftNode::start(
+        let raft = ControllerRaftNode::start_with_chaos(
             config.node_id,
             &config.cluster_addr,
             raft_dir.as_deref(),
             Arc::clone(&metadata_cache),
+            chaos.clone(),
         )
         .await?;
         let cluster_addr = raft.local_rpc_addr();
@@ -178,11 +378,15 @@ impl Broker {
                 }
             }
             if !joined {
+                let effective_cid = metadata_cache.load().cluster_id.clone();
                 raft.bootstrap_single_node(advertise_cluster_addr).await?;
+                let _ = raft.propose(MetadataCommand::SetClusterId(effective_cid)).await?;
                 let _ = raft.propose(MetadataCommand::RegisterBroker(broker_info)).await?;
             }
         } else {
+            let effective_cid = metadata_cache.load().cluster_id.clone();
             raft.bootstrap_single_node(advertise_cluster_addr).await?;
+            let _ = raft.propose(MetadataCommand::SetClusterId(effective_cid)).await?;
             let _ = raft.propose(MetadataCommand::RegisterBroker(broker_info)).await?;
         }
 
@@ -190,6 +394,20 @@ impl Broker {
             config.security.acl_enabled,
             config.security.super_users.clone(),
         );
+        let jwks_validator = Arc::new(JwksValidator::from_security_config(&config.security));
+        let kerberos_auth = if let Some(kt_path) = &config.security.kerberos_keytab_path {
+            Some(Arc::new(KerberosAuthenticator::from_keytab_file(
+                kt_path,
+                config.security.kerberos_service_name.clone(),
+                config.security.kerberos_allowed_clock_skew_secs,
+            )?))
+        } else {
+            None
+        };
+        let remote_storage = build_remote_storage(
+            &config.tiered_storage,
+            config.security.ca_cert_path.as_deref(),
+        )?;
 
         let offsets_path = if config.mode == RunMode::Ephemeral {
             None
@@ -209,11 +427,14 @@ impl Broker {
 
         let inner = Arc::new(BrokerInner {
             group_coordinator: RwLock::new(group_coord),
+            share_coordinator: RwLock::new(ShareGroupCoordinator::default()),
             txn_coordinator: RwLock::new(TransactionCoordinator::new(10_000)),
             producer_states: DashMap::new(),
             leader_states: DashMap::new(),
             purgatory: Arc::new(Purgatory::new()),
             authorizer,
+            jwks_validator,
+            kerberos_auth,
             quotas: QuotaEnforcer::new(),
             metrics: Arc::new(BrokerMetrics::default()),
             memory_budget: MemoryBudget::new(mem_budget_bytes),
@@ -223,10 +444,14 @@ impl Broker {
             storage,
             metadata_cache,
             raft,
+            chaos,
             tls_acceptor,
+            remote_storage,
             offsets_path,
+            last_synced_meta_version: AtomicU64::new(0),
             config,
         });
+        inner.sync_coordinators_if_needed();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -289,8 +514,9 @@ impl Broker {
                                 }
                             }
                         }
-                        // Every ~1 second compact sealed segments for cleanup.policy=compact topics
+                        // Every ~1 second compact sealed segments and recover any Prepare* txns on new Controller
                         if ticks.is_multiple_of(10) {
+                            let _ = maint_inner.recover_pending_transactions().await;
                             let now_ms = maint_inner.clock.now_ms();
                             let meta = maint_inner.metadata_cache.load();
                             for tp in maint_inner.storage.list_partitions() {
@@ -311,16 +537,35 @@ impl Broker {
                                 }
                             }
                         }
+                        // Tiered storage offload cycle according to configured offload_interval_ms
+                        let offload_ticks =
+                            (maint_inner.config.tiered_storage.offload_interval_ms / 100).max(1);
+                        if maint_inner.remote_storage.is_some()
+                            && ticks.is_multiple_of(offload_ticks)
+                            && let Err(err) = maint_inner.run_tiered_storage_cycle().await
+                        {
+                            tracing::warn!("tiered storage cycle failed: {err}");
+                        }
                         // Every ~5 seconds check expired classic group members & retention
                         if ticks.is_multiple_of(50) {
                             let now_ms = maint_inner.clock.now_ms();
                             maint_inner.group_coordinator.write().expire_timed_out_members(now_ms);
+                            let meta = maint_inner.metadata_cache.load();
                             if let (Ok(ret_ms), Ok(ret_bytes)) = (
                                 maint_inner.config.retention_ms(),
                                 maint_inner.config.retention_bytes(),
                             ) {
                                 for tp in maint_inner.storage.list_partitions() {
-                                    if let Some(l) = maint_inner.storage.get_partition(&tp) {
+                                    let is_tiered = maint_inner.remote_storage.is_some()
+                                        && meta
+                                            .topics
+                                            .get(&tp.topic)
+                                            .and_then(|t| t.configs.get("remote.storage.enable"))
+                                            .map(String::as_str)
+                                            != Some("false");
+                                    if !is_tiered
+                                        && let Some(l) = maint_inner.storage.get_partition(&tp)
+                                    {
                                         let _ = l.write().enforce_retention(ret_ms, ret_bytes, now_ms);
                                     }
                                 }
@@ -388,6 +633,12 @@ impl Broker {
         self.inner.storage.flush_all_and_mark_clean_shutdown()?;
         let _ = tokio::time::timeout(Duration::from_secs(2), self.inner.raft.shutdown()).await;
         Ok(())
+    }
+
+    /// Simulates an abrupt `SIGKILL` crash without controlled leadership transfer or fencing.
+    pub async fn crash_ungracefully(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.inner.raft.shutdown()).await;
     }
 }
 

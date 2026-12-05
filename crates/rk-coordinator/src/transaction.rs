@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rk_common::{
     ErrorCode, ProducerEpoch, ProducerId, RkError, RkResult, TimestampMs, TopicPartition,
 };
+use rk_metadata::{ReplicatedOffsetRecord, ReplicatedTxnRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::group::CommittedOffset;
@@ -28,6 +29,30 @@ impl TxnState {
             Self::CompleteCommit => "CompleteCommit",
             Self::CompleteAbort => "CompleteAbort",
             Self::Dead => "Dead",
+        }
+    }
+
+    pub fn to_code(self) -> u8 {
+        match self {
+            Self::Empty => 0,
+            Self::Ongoing => 1,
+            Self::PrepareCommit => 2,
+            Self::PrepareAbort => 3,
+            Self::CompleteCommit => 4,
+            Self::CompleteAbort => 5,
+            Self::Dead => 6,
+        }
+    }
+
+    pub fn from_code(c: u8) -> Self {
+        match c {
+            0 => Self::Empty,
+            1 => Self::Ongoing,
+            2 => Self::PrepareCommit,
+            3 => Self::PrepareAbort,
+            4 => Self::CompleteCommit,
+            5 => Self::CompleteAbort,
+            _ => Self::Dead,
         }
     }
 }
@@ -295,8 +320,10 @@ impl TransactionCoordinator {
         meta.last_update_ms = now_ms;
 
         let partitions = meta.partitions.iter().cloned().collect();
+        // Keep pending_group_offsets intact during PrepareCommit so a newly elected Controller
+        // recovering from a crash during marker propagation can still commit them atomically.
         let group_offsets_to_commit = if is_commit {
-            std::mem::take(&mut meta.pending_group_offsets)
+            meta.pending_group_offsets.clone()
         } else {
             meta.pending_group_offsets.clear();
             BTreeMap::new()
@@ -371,5 +398,114 @@ impl TransactionCoordinator {
 
     pub fn list(&self) -> Vec<&TxnMetadata> {
         self.txns.values().collect()
+    }
+
+    /// Exports a single transaction record for Control Plane Raft replication.
+    pub fn export_replicated(&self, transactional_id: &str) -> Option<ReplicatedTxnRecord> {
+        let m = self.txns.get(transactional_id)?;
+        let pending_group_offsets = m
+            .pending_group_offsets
+            .iter()
+            .map(|(gid, list)| {
+                let recs = list
+                    .iter()
+                    .map(|(tp, co)| {
+                        (
+                            tp.clone(),
+                            ReplicatedOffsetRecord {
+                                offset: co.offset,
+                                leader_epoch: co.leader_epoch,
+                                metadata: co.metadata.clone(),
+                                commit_timestamp_ms: co.commit_timestamp_ms,
+                            },
+                        )
+                    })
+                    .collect();
+                (gid.clone(), recs)
+            })
+            .collect();
+        Some(ReplicatedTxnRecord {
+            transactional_id: m.transactional_id.clone(),
+            producer_id: m.producer_id,
+            producer_epoch: m.producer_epoch,
+            txn_timeout_ms: m.txn_timeout_ms,
+            state_code: m.state.to_code(),
+            partitions: m.partitions.iter().cloned().collect(),
+            pending_group_offsets,
+            txn_start_ms: m.txn_start_ms,
+            last_update_ms: m.last_update_ms,
+        })
+    }
+
+    /// Imports Raft-replicated transaction records so a standby broker seamlessly inherits
+    /// live transaction state upon Controller failover.
+    pub fn import_replicated(&mut self, records: &BTreeMap<String, ReplicatedTxnRecord>) {
+        for (tid, r) in records {
+            if r.producer_id >= self.next_ephemeral_pid {
+                self.next_ephemeral_pid = r.producer_id + 1;
+            }
+            let pending_group_offsets = r
+                .pending_group_offsets
+                .iter()
+                .map(|(gid, list)| {
+                    let converted = list
+                        .iter()
+                        .map(|(tp, co)| {
+                            (
+                                tp.clone(),
+                                CommittedOffset {
+                                    offset: co.offset,
+                                    leader_epoch: co.leader_epoch,
+                                    metadata: co.metadata.clone(),
+                                    commit_timestamp_ms: co.commit_timestamp_ms,
+                                },
+                            )
+                        })
+                        .collect();
+                    (gid.clone(), converted)
+                })
+                .collect();
+            let imported = TxnMetadata {
+                transactional_id: r.transactional_id.clone(),
+                producer_id: r.producer_id,
+                producer_epoch: r.producer_epoch,
+                txn_timeout_ms: r.txn_timeout_ms,
+                state: TxnState::from_code(r.state_code),
+                partitions: r.partitions.iter().cloned().collect(),
+                pending_group_offsets,
+                txn_start_ms: r.txn_start_ms,
+                last_update_ms: r.last_update_ms,
+            };
+            self.txns.insert(tid.clone(), imported);
+        }
+    }
+
+    /// Returns any in-flight `PrepareCommit` / `PrepareAbort` transactions that need
+    /// `WriteTxnMarkers` completion after a Controller crash & failover.
+    pub fn pending_prepare_plans(&self) -> Vec<(String, EndTxnPlan)> {
+        let mut out = Vec::new();
+        for (tid, m) in &self.txns {
+            match m.state {
+                TxnState::PrepareCommit | TxnState::PrepareAbort => {
+                    let is_commit = m.state == TxnState::PrepareCommit;
+                    out.push((
+                        tid.clone(),
+                        EndTxnPlan {
+                            producer_id: m.producer_id,
+                            producer_epoch: m.producer_epoch,
+                            is_commit,
+                            partitions: m.partitions.iter().cloned().collect(),
+                            group_offsets_to_commit: if is_commit {
+                                m.pending_group_offsets.clone()
+                            } else {
+                                BTreeMap::new()
+                            },
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+        out
     }
 }

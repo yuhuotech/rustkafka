@@ -128,6 +128,9 @@ pub enum ErrorCode {
     TelemetryTooLarge = 118,
     InvalidRegistration = 119,
     TransactionAbortable = 120,
+    InvalidRecordState = 121,
+    ShareSessionNotFound = 122,
+    InvalidShareSessionEpoch = 123,
 }
 
 impl ErrorCode {
@@ -258,6 +261,9 @@ impl ErrorCode {
             118 => Self::TelemetryTooLarge,
             119 => Self::InvalidRegistration,
             120 => Self::TransactionAbortable,
+            121 => Self::InvalidRecordState,
+            122 => Self::ShareSessionNotFound,
+            123 => Self::InvalidShareSessionEpoch,
             _ => Self::UnknownServerError,
         }
     }
@@ -313,7 +319,7 @@ mod tests {
         assert_eq!(ErrorCode::from_code(-1), ErrorCode::UnknownServerError);
         assert_eq!(ErrorCode::from_code(-999), ErrorCode::UnknownServerError);
         assert_eq!(ErrorCode::from_code(999), ErrorCode::UnknownServerError);
-        for code in 0..=120 {
+        for code in 0..=123 {
             let err = ErrorCode::from_code(code);
             assert_eq!(err.code(), code);
             assert!(!err.to_string().is_empty());

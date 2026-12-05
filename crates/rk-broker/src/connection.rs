@@ -1,4 +1,4 @@
-use rk_security::{SaslMechanism, ScramServerSession};
+use rk_security::{GssapiServerSession, SaslMechanism, ScramServerSession};
 
 /// Per-TCP-connection authentication and identity state.
 #[derive(Debug)]
@@ -8,6 +8,7 @@ pub struct ConnectionContext {
     pub authenticated: bool,
     pub negotiated_mechanism: Option<SaslMechanism>,
     pub scram_session: Option<ScramServerSession>,
+    pub gssapi_session: Option<GssapiServerSession>,
 }
 
 impl ConnectionContext {
@@ -18,6 +19,7 @@ impl ConnectionContext {
             authenticated: !require_auth,
             negotiated_mechanism: None,
             scram_session: None,
+            gssapi_session: None,
         }
     }
 }

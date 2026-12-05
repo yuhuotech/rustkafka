@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use rk_common::{RkError, RkResult};
 
@@ -109,7 +109,7 @@ impl StorageIo for PosixIo {
     }
 }
 
-/// Fault-injecting wrapper over `PosixIo` for deterministic crash & bad-disk testing.
+/// Fault-injecting wrapper over `PosixIo` for deterministic crash, ENOSPC & bad-disk testing.
 #[derive(Debug, Default)]
 pub struct FaultInjectingIo {
     inner: PosixIo,
@@ -117,6 +117,9 @@ pub struct FaultInjectingIo {
     fail_sync: AtomicBool,
     /// When > 0, simulates a torn write by writing only this many bytes before returning EIO.
     torn_write_bytes: AtomicUsize,
+    /// When > 0, simulates physical disk full (`ENOSPC` / `ErrorKind::StorageFull`) once exceeded.
+    disk_quota_bytes: AtomicU64,
+    bytes_written: AtomicU64,
 }
 
 impl FaultInjectingIo {
@@ -134,6 +137,33 @@ impl FaultInjectingIo {
 
     pub fn set_torn_write_bytes(&self, bytes: usize) {
         self.torn_write_bytes.store(bytes, Ordering::SeqCst);
+    }
+
+    /// Sets a byte write quota (0 = unlimited). Writes exceeding it fail with `ErrorKind::StorageFull`.
+    pub fn set_disk_quota_bytes(&self, quota: u64) {
+        self.disk_quota_bytes.store(quota, Ordering::SeqCst);
+    }
+
+    pub fn reset_bytes_written(&self) {
+        self.bytes_written.store(0, Ordering::SeqCst);
+    }
+
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Ordering::SeqCst)
+    }
+
+    fn check_quota(&self, incoming: u64) -> RkResult<()> {
+        let quota = self.disk_quota_bytes.load(Ordering::SeqCst);
+        if quota > 0 {
+            let cur = self.bytes_written.load(Ordering::SeqCst);
+            if cur.saturating_add(incoming) > quota {
+                return Err(RkError::Io(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    format!("ENOSPC: simulated disk full (used={cur}, incoming={incoming}, quota={quota})"),
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -156,14 +186,22 @@ impl StorageIo for FaultInjectingIo {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(RkError::Io(std::io::Error::other("injected write EIO")));
         }
-        self.inner.append_vectored(path, chunks)
+        let incoming: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        self.check_quota(incoming)?;
+        let pos = self.inner.append_vectored(path, chunks)?;
+        self.bytes_written.fetch_add(incoming, Ordering::SeqCst);
+        Ok(pos)
     }
 
     fn write_all_overwrite(&self, path: &Path, data: &[u8]) -> RkResult<()> {
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err(RkError::Io(std::io::Error::other("injected write EIO")));
         }
-        self.inner.write_all_overwrite(path, data)
+        self.check_quota(data.len() as u64)?;
+        self.inner.write_all_overwrite(path, data)?;
+        self.bytes_written
+            .fetch_add(data.len() as u64, Ordering::SeqCst);
+        Ok(())
     }
 
     fn read_at(&self, path: &Path, offset: u64, len: usize) -> RkResult<Vec<u8>> {

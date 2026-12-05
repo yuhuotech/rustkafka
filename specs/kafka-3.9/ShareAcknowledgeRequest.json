@@ -18,7 +18,7 @@
   "type": "request",
   "listeners": ["broker"],
   "name": "ShareAcknowledgeRequest",
-  "validVersions": "0",
+  "validVersions": "0-1",
   "flexibleVersions": "0+",
   // The ShareAcknowledgeRequest API is added as part of KIP-932 and is still under
   // development. Hence, the API is not exposed by default by brokers unless

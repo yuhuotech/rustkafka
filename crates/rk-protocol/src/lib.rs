@@ -22,9 +22,12 @@ pub use frame::{
 };
 pub use generated::{ApiKey, RequestBody, ResponseBody, messages};
 pub use record_batch::{
-    RECORD_BATCH_HEADER_LEN, RECORD_BATCH_MAGIC_V2, Record, RecordBatchBuilder, RecordBatchHeader,
-    RecordHeader, build_txn_control_batch, decode_batch_records, parse_batch_header,
-    parse_control_batch_is_commit, split_raw_batches, validate_and_patch_batch,
+    LegacyMessage, RECORD_BATCH_HEADER_LEN, RECORD_BATCH_MAGIC_V0, RECORD_BATCH_MAGIC_V1,
+    RECORD_BATCH_MAGIC_V2, Record, RecordBatchBuilder, RecordBatchHeader, RecordHeader,
+    build_legacy_message_set, build_txn_control_batch, decode_batch_records,
+    decode_legacy_message_set, downconvert_v2_to_legacy, inspect_records_magic,
+    normalize_produce_records, parse_batch_header, parse_control_batch_is_commit,
+    split_raw_batches, validate_and_patch_batch,
 };
 pub use wire::VersionedCodec;
 

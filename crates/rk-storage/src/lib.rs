@@ -5,14 +5,21 @@ pub mod io;
 pub mod log;
 pub mod manager;
 pub mod segment;
+pub mod tiered;
 
 pub use compaction::CompactionStats;
 pub use hot_tail::HotTailRing;
 pub use index::{AbortedTxn, EpochEntry, LeaderEpochIndex, OffsetIndex, TimeIndex, TxnIndex};
 pub use io::{FaultInjectingIo, FileSlice, PosixIo, StorageIo};
-pub use log::{AppendResult, FetchLogResult, PartitionLog, PartitionLogConfig};
+pub use log::{
+    AppendResult, FetchLogResult, PartitionLog, PartitionLogConfig, SealedSegmentSnapshot,
+};
 pub use manager::StorageManager;
 pub use segment::{Segment, SegmentReadResult};
+pub use tiered::{
+    LocalDirRemoteStorage, RemoteStorageManager, S3RemoteStorage, build_remote_storage,
+    compute_sigv4_authorization,
+};
 
 #[cfg(test)]
 mod tests {
@@ -257,5 +264,55 @@ mod tests {
         assert!(fio.sync_file(&fp).is_err());
         fio.set_fail_sync(false);
         fio.sync_file(&fp).unwrap();
+
+        // ENOSPC quota simulation & recovery
+        fio.reset_bytes_written();
+        fio.set_disk_quota_bytes(5);
+        fio.append_vectored(&fp, &[b"1234"]).unwrap();
+        assert_eq!(fio.bytes_written(), 4);
+        let enospc = fio.append_vectored(&fp, &[b"56"]).unwrap_err();
+        assert!(matches!(
+            enospc,
+            rk_common::RkError::Io(ref e) if e.kind() == std::io::ErrorKind::StorageFull
+        ));
+        fio.set_disk_quota_bytes(0);
+        fio.append_vectored(&fp, &[b"56"]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_dir_remote_storage_and_sigv4_signing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = rk_config::TieredStorageConfig {
+            enabled: true,
+            backend: rk_config::TieredBackendKind::LocalDir,
+            local_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mgr = build_remote_storage(&cfg, None).unwrap().unwrap();
+        assert_eq!(mgr.backend_name(), "local-dir");
+        mgr.upload_segment("t-0/0000.log", Bytes::from_static(b"cold-segment-bytes"))
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.fetch_segment("t-0/0000.log").await.unwrap(),
+            Bytes::from_static(b"cold-segment-bytes")
+        );
+        mgr.delete_segment("t-0/0000.log").await.unwrap();
+        assert!(mgr.fetch_segment("t-0/0000.log").await.is_err());
+
+        let auth = compute_sigv4_authorization(
+            "PUT",
+            "/bucket/key",
+            "127.0.0.1:9000",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "20261205T000000Z",
+            "20261205",
+            "us-east-1",
+            "AKIAEXAMPLE",
+            "SECRETEXAMPLE",
+        );
+        assert!(auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261205/us-east-1/s3/aws4_request"
+        ));
     }
 }

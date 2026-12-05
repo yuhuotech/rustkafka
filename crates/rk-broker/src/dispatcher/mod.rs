@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod data;
 pub mod groups;
+pub mod share;
 pub mod txn;
 
 use std::collections::BTreeMap;
@@ -93,6 +94,10 @@ pub const SUPPORTED_APIS: &[ApiKey] = &[
     ApiKey::ConsumerGroupHeartbeat,
     ApiKey::ConsumerGroupDescribe,
     ApiKey::DescribeTopicPartitions,
+    ApiKey::ShareGroupHeartbeat,
+    ApiKey::ShareGroupDescribe,
+    ApiKey::ShareFetch,
+    ApiKey::ShareAcknowledge,
 ];
 
 pub fn build_api_versions_response() -> ApiVersionsResponse {
@@ -166,7 +171,7 @@ pub async fn dispatch_request(
         }
         RequestBody::Fetch(f) => {
             Ok(Some(ResponseBody::Fetch(
-                data::handle_fetch(inner, conn, client_id.as_deref(), f).await,
+                data::handle_fetch(inner, conn, client_id.as_deref(), api_version, f).await,
             )))
         }
         RequestBody::ListOffsets(l) => Ok(Some(ResponseBody::ListOffsets(
@@ -196,13 +201,13 @@ pub async fn dispatch_request(
             groups::handle_leave_group(inner, r),
         ))),
         RequestBody::OffsetCommit(r) => Ok(Some(ResponseBody::OffsetCommit(
-            groups::handle_offset_commit(inner, r),
+            groups::handle_offset_commit(inner, r).await,
         ))),
         RequestBody::OffsetFetch(r) => Ok(Some(ResponseBody::OffsetFetch(
             groups::handle_offset_fetch(inner, api_version, r),
         ))),
         RequestBody::OffsetDelete(r) => Ok(Some(ResponseBody::OffsetDelete(
-            groups::handle_offset_delete(inner, r),
+            groups::handle_offset_delete(inner, r).await,
         ))),
         RequestBody::ListGroups(r) => Ok(Some(ResponseBody::ListGroups(
             groups::handle_list_groups(inner, r),
@@ -211,7 +216,7 @@ pub async fn dispatch_request(
             groups::handle_describe_groups(inner, r),
         ))),
         RequestBody::DeleteGroups(r) => Ok(Some(ResponseBody::DeleteGroups(
-            groups::handle_delete_groups(inner, r),
+            groups::handle_delete_groups(inner, r).await,
         ))),
         RequestBody::ConsumerGroupHeartbeat(r) => Ok(Some(ResponseBody::ConsumerGroupHeartbeat(
             groups::handle_kip848_heartbeat(inner, conn, client_id.as_deref(), r),
@@ -219,19 +224,31 @@ pub async fn dispatch_request(
         RequestBody::ConsumerGroupDescribe(r) => Ok(Some(ResponseBody::ConsumerGroupDescribe(
             groups::handle_kip848_describe(inner, r),
         ))),
+        RequestBody::ShareGroupHeartbeat(r) => Ok(Some(ResponseBody::ShareGroupHeartbeat(
+            share::handle_share_group_heartbeat(inner, conn, client_id.as_deref(), r),
+        ))),
+        RequestBody::ShareGroupDescribe(r) => Ok(Some(ResponseBody::ShareGroupDescribe(
+            share::handle_share_group_describe(inner, r),
+        ))),
+        RequestBody::ShareFetch(r) => Ok(Some(ResponseBody::ShareFetch(
+            share::handle_share_fetch(inner, conn, api_version, r).await,
+        ))),
+        RequestBody::ShareAcknowledge(r) => Ok(Some(ResponseBody::ShareAcknowledge(
+            share::handle_share_acknowledge(inner, r),
+        ))),
 
         // Transactions & Idempotency (EOS)
         RequestBody::InitProducerId(r) => Ok(Some(ResponseBody::InitProducerId(
             txn::handle_init_producer_id(inner, r).await,
         ))),
         RequestBody::AddPartitionsToTxn(r) => Ok(Some(ResponseBody::AddPartitionsToTxn(
-            txn::handle_add_partitions_to_txn(inner, api_version, r),
+            txn::handle_add_partitions_to_txn(inner, api_version, r).await,
         ))),
         RequestBody::AddOffsetsToTxn(r) => Ok(Some(ResponseBody::AddOffsetsToTxn(
-            txn::handle_add_offsets_to_txn(inner, api_version, r),
+            txn::handle_add_offsets_to_txn(inner, api_version, r).await,
         ))),
         RequestBody::TxnOffsetCommit(r) => Ok(Some(ResponseBody::TxnOffsetCommit(
-            txn::handle_txn_offset_commit(inner, r),
+            txn::handle_txn_offset_commit(inner, r).await,
         ))),
         RequestBody::EndTxn(r) => Ok(Some(ResponseBody::EndTxn(
             txn::handle_end_txn(inner, api_version, r).await,
@@ -287,7 +304,7 @@ pub async fn dispatch_request(
             admin::handle_sasl_handshake(inner, conn, r),
         ))),
         RequestBody::SaslAuthenticate(r) => Ok(Some(ResponseBody::SaslAuthenticate(
-            admin::handle_sasl_authenticate(inner, conn, r),
+            admin::handle_sasl_authenticate(inner, conn, r).await,
         ))),
         RequestBody::DescribeAcls(r) => Ok(Some(ResponseBody::DescribeAcls(
             admin::handle_describe_acls(inner, r),
@@ -379,7 +396,8 @@ async fn handle_metadata(
         .raft
         .current_leader_id()
         .await
-        .unwrap_or(meta.controller_id);
+        .filter(|id| meta.brokers.get(id).is_some_and(|b| !b.fenced))
+        .unwrap_or(-1);
 
     let brokers: Vec<MetadataResponseBroker> = meta
         .active_brokers()
@@ -493,7 +511,8 @@ async fn handle_describe_cluster(inner: &Arc<BrokerInner>) -> DescribeClusterRes
         .raft
         .current_leader_id()
         .await
-        .unwrap_or(meta.controller_id);
+        .filter(|id| meta.brokers.get(id).is_some_and(|b| !b.fenced))
+        .unwrap_or(-1);
     let brokers = meta
         .active_brokers()
         .into_iter()

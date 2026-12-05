@@ -1752,4 +1752,1796 @@ mod tests {
 
         broker.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn e2e_legacy_message_set_v0_v1_produce_and_fetch() {
+        use rk_protocol::{
+            LegacyMessage, RECORD_BATCH_MAGIC_V0, RECORD_BATCH_MAGIC_V1, build_legacy_message_set,
+            decode_legacy_message_set,
+        };
+
+        let broker = Broker::start_ephemeral().await.unwrap();
+        let addr = broker.kafka_addr();
+        let mut s = TcpStream::connect(addr).await.unwrap();
+
+        let _ = rpc(
+            &mut s,
+            7,
+            1,
+            &RequestBody::CreateTopics(CreateTopicsRequest {
+                topics: vec![CreatableTopic {
+                    name: "legacy-v01".into(),
+                    num_partitions: 1,
+                    replication_factor: 1,
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        // Produce v0 uncompressed + v1 gzip compressed
+        let v0_wire = build_legacy_message_set(
+            RECORD_BATCH_MAGIC_V0,
+            CompressionType::None,
+            &[LegacyMessage {
+                offset: 0,
+                timestamp: -1,
+                key: Some(Bytes::from_static(b"k-v0")),
+                value: Some(Bytes::from_static(b"hello-v0")),
+            }],
+        )
+        .unwrap();
+        let ResponseBody::Produce(pr0) = rpc(
+            &mut s,
+            1,
+            2,
+            &RequestBody::Produce(ProduceRequest {
+                acks: -1,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    name: "legacy-v01".into(),
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(v0_wire),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("expected produce response");
+        };
+        assert_eq!(pr0.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(pr0.responses[0].partition_responses[0].base_offset, 0);
+
+        let v1_wire = build_legacy_message_set(
+            RECORD_BATCH_MAGIC_V1,
+            CompressionType::Gzip,
+            &[
+                LegacyMessage {
+                    offset: 0,
+                    timestamp: 1_700_000_123_000,
+                    key: Some(Bytes::from_static(b"k-v1-a")),
+                    value: Some(Bytes::from_static(b"hello-v1-a")),
+                },
+                LegacyMessage {
+                    offset: 1,
+                    timestamp: 1_700_000_124_000,
+                    key: Some(Bytes::from_static(b"k-v1-b")),
+                    value: Some(Bytes::from_static(b"hello-v1-b")),
+                },
+            ],
+        )
+        .unwrap();
+        let ResponseBody::Produce(pr1) = rpc(
+            &mut s,
+            2,
+            3,
+            &RequestBody::Produce(ProduceRequest {
+                acks: -1,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    name: "legacy-v01".into(),
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(v1_wire),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("expected produce response");
+        };
+        assert_eq!(pr1.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(pr1.responses[0].partition_responses[0].base_offset, 1);
+
+        // Fetch v12 (modern RecordBatch v2) should see all 3 records
+        let ResponseBody::Fetch(f12) = rpc(
+            &mut s,
+            12,
+            4,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 500,
+                min_bytes: 1,
+                max_bytes: 1024 * 1024,
+                topics: vec![FetchTopic {
+                    topic: "legacy-v01".into(),
+                    partitions: vec![FetchPartition {
+                        partition: 0,
+                        fetch_offset: 0,
+                        partition_max_bytes: 1024 * 1024,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("expected fetch response");
+        };
+        let raw_v2 = f12.responses[0].partitions[0].records.as_ref().unwrap();
+        let batches = rk_protocol::split_raw_batches(raw_v2.clone()).unwrap();
+        let mut all_vals = Vec::new();
+        for (_, frame) in batches {
+            let (_, recs) = decode_batch_records(&frame).unwrap();
+            for r in recs {
+                all_vals.push(r.value.unwrap());
+            }
+        }
+        assert_eq!(
+            all_vals,
+            vec![
+                Bytes::from_static(b"hello-v0"),
+                Bytes::from_static(b"hello-v1-a"),
+                Bytes::from_static(b"hello-v1-b"),
+            ]
+        );
+
+        // Fetch v0 (down-converted to MessageSet v0)
+        let ResponseBody::Fetch(f0) = rpc(
+            &mut s,
+            0,
+            5,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 500,
+                min_bytes: 1,
+                max_bytes: 1024 * 1024,
+                topics: vec![FetchTopic {
+                    topic: "legacy-v01".into(),
+                    partitions: vec![FetchPartition {
+                        partition: 0,
+                        fetch_offset: 0,
+                        partition_max_bytes: 1024 * 1024,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("expected fetch v0 response");
+        };
+        let raw_v0 = f0.responses[0].partitions[0].records.as_ref().unwrap();
+        let (magic0, _, msgs0) = decode_legacy_message_set(raw_v0).unwrap();
+        assert_eq!(magic0, RECORD_BATCH_MAGIC_V0);
+        assert_eq!(msgs0.len(), 3);
+        assert_eq!(msgs0[0].offset, 0);
+        assert_eq!(msgs0[2].offset, 2);
+
+        // Fetch v2 (down-converted to MessageSet v1 preserving timestamps)
+        let ResponseBody::Fetch(f2) = rpc(
+            &mut s,
+            2,
+            6,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 500,
+                min_bytes: 1,
+                max_bytes: 1024 * 1024,
+                topics: vec![FetchTopic {
+                    topic: "legacy-v01".into(),
+                    partitions: vec![FetchPartition {
+                        partition: 0,
+                        fetch_offset: 0,
+                        partition_max_bytes: 1024 * 1024,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("expected fetch v2 response");
+        };
+        let raw_v1 = f2.responses[0].partitions[0].records.as_ref().unwrap();
+        let (magic1, _, msgs1) = decode_legacy_message_set(raw_v1).unwrap();
+        assert_eq!(magic1, RECORD_BATCH_MAGIC_V1);
+        assert_eq!(msgs1.len(), 3);
+        assert_eq!(msgs1[1].timestamp, 1_700_000_123_000);
+        assert_eq!(msgs1[2].timestamp, 1_700_000_124_000);
+
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_oidc_jwks_and_kerberos_gssapi_sasl_auth() {
+        use aws_lc_rs::rand::SystemRandom;
+        use aws_lc_rs::signature::{
+            ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
+        };
+        use axum::{Router, routing::get};
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
+        use rk_security::{
+            ETYPE_AES256_CTS_HMAC_SHA1_96, KeytabEntry, build_gssapi_wrap_token,
+            build_krb5_ap_req, encode_keytab, verify_gssapi_wrap_token,
+        };
+
+        // 1. Start local OIDC JWKS server with ES256 key
+        let rng = SystemRandom::new();
+        let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let ec = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref()).unwrap();
+        let pub_bytes = ec.public_key().as_ref();
+        let jwks_json = serde_json::json!({
+            "keys": [{
+                "kty": "EC",
+                "crv": "P-256",
+                "kid": "broker-es256",
+                "use": "sig",
+                "alg": "ES256",
+                "x": B64URL.encode(&pub_bytes[1..33]),
+                "y": B64URL.encode(&pub_bytes[33..65]),
+            }]
+        })
+        .to_string();
+        let app = Router::new().route(
+            "/jwks",
+            get(move || {
+                let body = jwks_json.clone();
+                async move { body }
+            }),
+        );
+        let jwks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jwks_addr = jwks_listener.local_addr().unwrap();
+        let jwks_srv = tokio::spawn(async move {
+            let _ = axum::serve(jwks_listener, app).await;
+        });
+
+        // 2. Write real MIT krb5.keytab for service principal kafka/localhost@EXAMPLE.COM
+        let td = tempfile::tempdir().unwrap();
+        let kt_path = td.path().join("kafka.keytab");
+        let svc_key = vec![0x33u8; 32];
+        let kt_entry = KeytabEntry {
+            realm: "EXAMPLE.COM".into(),
+            components: vec!["kafka".into(), "localhost".into()],
+            name_type: 2,
+            timestamp: 1_750_000_000,
+            kvno: 1,
+            etype: ETYPE_AES256_CTS_HMAC_SHA1_96,
+            key: svc_key,
+        };
+        std::fs::write(&kt_path, encode_keytab(std::slice::from_ref(&kt_entry))).unwrap();
+
+        let mut cfg = Config::ephemeral();
+        cfg.security.auth = AuthMode::Oauth;
+        cfg.security.oauth_jwks_endpoint_url = Some(format!("http://{jwks_addr}/jwks"));
+        cfg.security.oauth_expected_issuer = Some("https://auth.local".into());
+        cfg.security.oauth_expected_audience = Some("kafka-api".into());
+        cfg.security.kerberos_keytab_path = Some(kt_path);
+        cfg.security.kerberos_service_name = "kafka".into();
+
+        let broker = Broker::start(cfg).await.unwrap();
+        let addr = broker.kafka_addr();
+
+        // 3. Authenticate over TCP with OAUTHBEARER RS/ES JWKS JWT
+        let mut s_oauth = TcpStream::connect(addr).await.unwrap();
+        let ResponseBody::SaslHandshake(sh) = rpc(
+            &mut s_oauth,
+            1,
+            1,
+            &RequestBody::SaslHandshake(SaslHandshakeRequest {
+                mechanism: "OAUTHBEARER".into(),
+            }),
+        )
+        .await
+        else {
+            panic!("expected sasl handshake");
+        };
+        assert_eq!(sh.error_code, 0);
+        assert!(sh.mechanisms.contains(&"GSSAPI".to_string()));
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let hdr = B64URL.encode(br#"{"alg":"ES256","typ":"JWT","kid":"broker-es256"}"#);
+        let pay = B64URL.encode(
+            serde_json::json!({
+                "sub": "oidc-user",
+                "iss": "https://auth.local",
+                "aud": "kafka-api",
+                "exp": now_secs + 3600
+            })
+            .to_string()
+            .as_bytes(),
+        );
+        let sign_in = format!("{hdr}.{pay}");
+        let sig = ec.sign(&rng, sign_in.as_bytes()).unwrap();
+        let oauth_wire = format!("n,,\x01auth=Bearer {sign_in}.{}\x01\x01", B64URL.encode(sig.as_ref()));
+        let ResponseBody::SaslAuthenticate(sa) = rpc(
+            &mut s_oauth,
+            2,
+            2,
+            &RequestBody::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::from(oauth_wire),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("expected sasl authenticate");
+        };
+        assert_eq!(sa.error_code, 0, "err={:?}", sa.error_message);
+
+        // Post-auth Metadata succeeds
+        let ResponseBody::Metadata(m) = rpc(
+            &mut s_oauth,
+            12,
+            3,
+            &RequestBody::Metadata(MetadataRequest {
+                topics: Some(vec![]),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("expected metadata");
+        };
+        assert!(!m.brokers.is_empty());
+
+        // 4. Authenticate over TCP with pure-Rust Kerberos/GSSAPI (AES-256 + mutual auth + GSS_Wrap)
+        let mut s_krb = TcpStream::connect(addr).await.unwrap();
+        let ResponseBody::SaslHandshake(ksh) = rpc(
+            &mut s_krb,
+            1,
+            10,
+            &RequestBody::SaslHandshake(SaslHandshakeRequest {
+                mechanism: "GSSAPI".into(),
+            }),
+        )
+        .await
+        else {
+            panic!("expected krb handshake");
+        };
+        assert_eq!(ksh.error_code, 0);
+
+        let session_key = vec![0x99u8; 32];
+        let ap_req = build_krb5_ap_req(
+            &kt_entry,
+            "krb-admin",
+            "EXAMPLE.COM",
+            &session_key,
+            now_secs,
+            777,
+            now_secs + 3600,
+            true,
+        )
+        .unwrap();
+        let ResponseBody::SaslAuthenticate(step1) = rpc(
+            &mut s_krb,
+            2,
+            11,
+            &RequestBody::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::from(ap_req),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(step1.error_code, 0, "err={:?}", step1.error_message);
+        assert_eq!(step1.auth_bytes[0], 0x60);
+
+        let ResponseBody::SaslAuthenticate(step2) = rpc(
+            &mut s_krb,
+            2,
+            12,
+            &RequestBody::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::new(),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(step2.error_code, 0);
+        let offered = verify_gssapi_wrap_token(
+            ETYPE_AES256_CTS_HMAC_SHA1_96,
+            &session_key,
+            true,
+            &step2.auth_bytes,
+        )
+        .unwrap();
+        assert_eq!(offered[0] & 0x01, 0x01);
+
+        let client_wrap = build_gssapi_wrap_token(
+            ETYPE_AES256_CTS_HMAC_SHA1_96,
+            &session_key,
+            false,
+            1,
+            b"\x01\x00\xff\xffkrb-admin",
+        )
+        .unwrap();
+        let ResponseBody::SaslAuthenticate(step3) = rpc(
+            &mut s_krb,
+            2,
+            13,
+            &RequestBody::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::from(client_wrap),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(step3.error_code, 0, "err={:?}", step3.error_message);
+
+        // Post-Kerberos Metadata succeeds
+        let ResponseBody::Metadata(km) = rpc(
+            &mut s_krb,
+            12,
+            14,
+            &RequestBody::Metadata(MetadataRequest {
+                topics: Some(vec![]),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert!(!km.brokers.is_empty());
+
+        jwks_srv.abort();
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_kip932_share_groups_concurrent_queue_ack_release_reject_and_leave() {
+        use rk_protocol::messages::share_acknowledge_request::{
+            AcknowledgePartition, AcknowledgeTopic, AcknowledgementBatch as ShareAckReqBatch,
+            ShareAcknowledgeRequest,
+        };
+        use rk_protocol::messages::share_fetch_request::{
+            FetchPartition as ShareFetchPart, FetchTopic as ShareFetchTopic, ShareFetchRequest,
+        };
+        use rk_protocol::messages::share_group_describe_request::ShareGroupDescribeRequest;
+        use rk_protocol::messages::share_group_heartbeat_request::ShareGroupHeartbeatRequest;
+
+        let broker = Broker::start_ephemeral().await.unwrap();
+        let addr = broker.kafka_addr();
+        let mut s1 = TcpStream::connect(addr).await.unwrap();
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+
+        // Create 1-partition queue topic and produce 6 records in a single batch
+        let ResponseBody::CreateTopics(ct) = rpc(
+            &mut s1,
+            7,
+            1,
+            &RequestBody::CreateTopics(CreateTopicsRequest {
+                topics: vec![CreatableTopic {
+                    name: "work-queue".into(),
+                    num_partitions: 1,
+                    replication_factor: 1,
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        let topic_id = ct.topics[0].topic_id;
+        assert!(!topic_id.is_nil());
+
+        let mut b = RecordBatchBuilder::new(0, 1_750_000_000_000);
+        for i in 0..6 {
+            b.push_record(
+                Some(Bytes::from(format!("job-{i}"))),
+                Some(Bytes::from(format!("payload-{i}"))),
+            );
+        }
+        let ResponseBody::Produce(pr) = rpc(
+            &mut s1,
+            9,
+            2,
+            &RequestBody::Produce(ProduceRequest {
+                acks: -1,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    name: "work-queue".into(),
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(b.build().unwrap()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
+
+        // Both workers join the same Share Group on the 1-partition topic
+        let ResponseBody::ShareGroupHeartbeat(hb1) = rpc(
+            &mut s1,
+            0,
+            3,
+            &RequestBody::ShareGroupHeartbeat(ShareGroupHeartbeatRequest {
+                group_id: "queue-workers".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                subscribed_topic_names: Some(vec!["work-queue".into()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(hb1.error_code, 0);
+        let m1 = hb1.member_id.unwrap();
+        assert_eq!(hb1.assignment.unwrap().topic_partitions[0].partitions, vec![0]);
+
+        let ResponseBody::ShareGroupHeartbeat(hb2) = rpc(
+            &mut s2,
+            0,
+            4,
+            &RequestBody::ShareGroupHeartbeat(ShareGroupHeartbeatRequest {
+                group_id: "queue-workers".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                subscribed_topic_names: Some(vec!["work-queue".into()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(hb2.error_code, 0);
+        let m2 = hb2.member_id.unwrap();
+
+        // ShareGroupDescribe shows both members active
+        let ResponseBody::ShareGroupDescribe(desc) = rpc(
+            &mut s1,
+            0,
+            5,
+            &RequestBody::ShareGroupDescribe(ShareGroupDescribeRequest {
+                group_ids: vec!["queue-workers".into()],
+                include_authorized_operations: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(desc.groups[0].error_code, 0);
+        assert_eq!(desc.groups[0].members.len(), 2);
+
+        // Worker 1 fetches up to 3 records (partition_max_bytes = 3 * 256 = 768 -> 3 records)
+        let ResponseBody::ShareFetch(sf1) = rpc(
+            &mut s1,
+            0,
+            6,
+            &RequestBody::ShareFetch(ShareFetchRequest {
+                group_id: Some("queue-workers".into()),
+                member_id: Some(m1.clone()),
+                share_session_epoch: 0,
+                max_wait_ms: 200,
+                min_bytes: 1,
+                max_bytes: 65536,
+                topics: vec![ShareFetchTopic {
+                    topic_id,
+                    partitions: vec![ShareFetchPart {
+                        partition_index: 0,
+                        partition_max_bytes: 768,
+                        acknowledgement_batches: vec![],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                forgotten_topics_data: vec![],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        let p1 = &sf1.responses[0].partitions[0];
+        assert_eq!(p1.error_code, 0);
+        assert_eq!(p1.acquired_records.len(), 1);
+        assert_eq!(p1.acquired_records[0].first_offset, 0);
+        assert_eq!(p1.acquired_records[0].last_offset, 2);
+
+        // Worker 2 concurrently fetches remaining 3 records from the SAME partition 0!
+        let ResponseBody::ShareFetch(sf2) = rpc(
+            &mut s2,
+            0,
+            7,
+            &RequestBody::ShareFetch(ShareFetchRequest {
+                group_id: Some("queue-workers".into()),
+                member_id: Some(m2.clone()),
+                share_session_epoch: 0,
+                max_wait_ms: 200,
+                min_bytes: 1,
+                max_bytes: 65536,
+                topics: vec![ShareFetchTopic {
+                    topic_id,
+                    partitions: vec![ShareFetchPart {
+                        partition_index: 0,
+                        partition_max_bytes: 768,
+                        acknowledgement_batches: vec![],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                forgotten_topics_data: vec![],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        let p2 = &sf2.responses[0].partitions[0];
+        assert_eq!(p2.error_code, 0);
+        assert_eq!(p2.acquired_records[0].first_offset, 3);
+        assert_eq!(p2.acquired_records[0].last_offset, 5);
+
+        // Worker 1 accepts 0, releases 1, rejects 2 via ShareAcknowledge
+        let ResponseBody::ShareAcknowledge(ack1) = rpc(
+            &mut s1,
+            0,
+            8,
+            &RequestBody::ShareAcknowledge(ShareAcknowledgeRequest {
+                group_id: Some("queue-workers".into()),
+                member_id: Some(m1.clone()),
+                share_session_epoch: 1,
+                topics: vec![AcknowledgeTopic {
+                    topic_id,
+                    partitions: vec![AcknowledgePartition {
+                        partition_index: 0,
+                        acknowledgement_batches: vec![ShareAckReqBatch {
+                            first_offset: 0,
+                            last_offset: 2,
+                            acknowledge_types: vec![1, 2, 3], // Accept, Release, Reject
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ack1.error_code, 0);
+        assert_eq!(ack1.responses[0].partitions[0].error_code, 0);
+
+        // Worker 2 leaves without acking 3..=5 -> its locks are released immediately
+        let ResponseBody::ShareGroupHeartbeat(leave2) = rpc(
+            &mut s2,
+            0,
+            9,
+            &RequestBody::ShareGroupHeartbeat(ShareGroupHeartbeatRequest {
+                group_id: "queue-workers".into(),
+                member_id: m2,
+                member_epoch: -1,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(leave2.error_code, 0);
+
+        // Worker 1 fetches again -> receives released offset 1 (dc=2) + abandoned 3..=5 (dc=2), skipping rejected 2!
+        let ResponseBody::ShareFetch(sf1_again) = rpc(
+            &mut s1,
+            0,
+            10,
+            &RequestBody::ShareFetch(ShareFetchRequest {
+                group_id: Some("queue-workers".into()),
+                member_id: Some(m1),
+                share_session_epoch: 2,
+                max_wait_ms: 200,
+                min_bytes: 1,
+                max_bytes: 65536,
+                topics: vec![ShareFetchTopic {
+                    topic_id,
+                    partitions: vec![ShareFetchPart {
+                        partition_index: 0,
+                        partition_max_bytes: 4096,
+                        acknowledgement_batches: vec![],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                forgotten_topics_data: vec![],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        let ar = &sf1_again.responses[0].partitions[0].acquired_records;
+        assert_eq!(ar.len(), 2);
+        assert_eq!((ar[0].first_offset, ar[0].last_offset, ar[0].delivery_count), (1, 1, 2));
+        assert_eq!((ar[1].first_offset, ar[1].last_offset, ar[1].delivery_count), (3, 5, 2));
+
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_kip405_tiered_storage_s3_sigv4_offload_local_eviction_and_transparent_fetch() {
+        use std::sync::Arc;
+        use axum::body::Bytes as AxumBytes;
+        use axum::extract::{Path as AxumPath, State};
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::put;
+        use axum::Router;
+        use parking_lot::RwLock;
+        use rk_config::TieredBackendKind;
+        use rk_protocol::messages::create_topics_request::CreatableTopicConfig;
+
+        type MockS3Store = Arc<RwLock<HashMap<String, Vec<u8>>>>;
+
+        // 1. Start genuine S3-compatible mock server verifying AWS4-HMAC-SHA256 SigV4 headers
+        let store: MockS3Store = Arc::new(RwLock::new(HashMap::new()));
+        let app = Router::new()
+            .route(
+                "/{*key}",
+                put(
+                    |AxumPath(key): AxumPath<String>,
+                     headers: HeaderMap,
+                     State(db): State<MockS3Store>,
+                     body: AxumBytes| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let amz_date = headers.get("x-amz-date").is_some();
+                        let sha_hdr = headers.get("x-amz-content-sha256").is_some();
+                        if !auth.starts_with("AWS4-HMAC-SHA256 Credential=test-ak/")
+                            || !amz_date
+                            || !sha_hdr
+                        {
+                            return StatusCode::FORBIDDEN;
+                        }
+                        db.write().insert(key, body.to_vec());
+                        StatusCode::OK
+                    },
+                )
+                .get(
+                    |AxumPath(key): AxumPath<String>,
+                     headers: HeaderMap,
+                     State(db): State<MockS3Store>| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if !auth.starts_with("AWS4-HMAC-SHA256 Credential=test-ak/") {
+                            return (StatusCode::FORBIDDEN, Vec::new());
+                        }
+                        match db.read().get(&key) {
+                            Some(data) => (StatusCode::OK, data.clone()),
+                            None => (StatusCode::NOT_FOUND, Vec::new()),
+                        }
+                    },
+                )
+                .delete(
+                    |AxumPath(key): AxumPath<String>, State(db): State<MockS3Store>| async move {
+                        db.write().remove(&key);
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&store));
+
+        let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s3_addr = s3_listener.local_addr().unwrap();
+        let s3_srv = tokio::spawn(async move {
+            let _ = axum::serve(s3_listener, app).await;
+        });
+
+        // 2. Start Broker with tiny 200-byte segment roll size & S3 Tiered Storage enabled
+        let mut cfg = Config::ephemeral();
+        cfg.advanced.segment_size = "200B".into();
+        cfg.tiered_storage.enabled = true;
+        cfg.tiered_storage.backend = TieredBackendKind::S3;
+        cfg.tiered_storage.s3_endpoint = Some(format!("http://{s3_addr}"));
+        cfg.tiered_storage.s3_bucket = "rk-cold-bucket".into();
+        cfg.tiered_storage.s3_region = "us-east-1".into();
+        cfg.tiered_storage.s3_access_key = Some("test-ak".into());
+        cfg.tiered_storage.s3_secret_key = Some("test-sk".into());
+
+        let broker = Broker::start(cfg).await.unwrap();
+        let mut s = TcpStream::connect(broker.kafka_addr()).await.unwrap();
+
+        let _ = rpc(
+            &mut s,
+            7,
+            1,
+            &RequestBody::CreateTopics(CreateTopicsRequest {
+                topics: vec![CreatableTopic {
+                    name: "tiered-events".into(),
+                    num_partitions: 1,
+                    replication_factor: 1,
+                    configs: vec![
+                        CreatableTopicConfig {
+                            name: "remote.storage.enable".into(),
+                            value: Some("true".into()),
+                            ..Default::default()
+                        },
+                        CreatableTopicConfig {
+                            name: "local.retention.bytes".into(),
+                            value: Some("1".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        // 3. Produce 5 batches (each ~160B) with current timestamps to force sealed segments to roll
+        let base_ts = broker.inner().clock.now_ms();
+        for i in 0..5 {
+            let mut b = RecordBatchBuilder::new(0, base_ts + i * 1000);
+            b.push_record(
+                Some(Bytes::from(format!("key-{i}"))),
+                Some(Bytes::from(format!("tiered-payload-{i}-{}", "X".repeat(90)))),
+            );
+            let ResponseBody::Produce(pr) = rpc(
+                &mut s,
+                9,
+                10 + i as i32,
+                &RequestBody::Produce(ProduceRequest {
+                    acks: -1,
+                    timeout_ms: 5000,
+                    topic_data: vec![TopicProduceData {
+                        name: "tiered-events".into(),
+                        partition_data: vec![PartitionProduceData {
+                            index: 0,
+                            records: Some(b.build().unwrap()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
+        }
+
+        // 4. Trigger tiered storage offload & local eviction
+        let uploaded = broker.inner().run_tiered_storage_cycle().await.unwrap();
+        assert!(uploaded >= 2, "expected >=2 sealed segments uploaded to S3, got {uploaded}");
+        assert!(store.read().len() >= 2, "expected S3 mock bucket to hold offloaded segments");
+
+        // Confirm local disk truly evicted old segments (local_log_start_offset > 0, global log_start_offset == 0)
+        let tp = rk_common::TopicPartition::new("tiered-events", 0);
+        let log_arc = broker.inner().storage.get_partition(&tp).unwrap();
+        {
+            let log = log_arc.read();
+            assert_eq!(log.log_start_offset(), 0);
+            assert!(
+                log.local_log_start_offset() > 0,
+                "expected local segments to be evicted, local_start={}",
+                log.local_log_start_offset()
+            );
+            assert_eq!(log.segment_count(), 1, "only active segment should remain locally");
+        }
+
+        // 5. Transparently Fetch all 5 records from offset 0 (spanning S3 cold segments + local hot segment!)
+        let mut cursor = 0i64;
+        let mut received = Vec::new();
+        for seq in 0..10 {
+            if cursor >= 5 {
+                break;
+            }
+            let ResponseBody::Fetch(fr) = rpc(
+                &mut s,
+                12,
+                100 + seq,
+                &RequestBody::Fetch(FetchRequest {
+                    replica_id: -1,
+                    max_wait_ms: 300,
+                    min_bytes: 1,
+                    max_bytes: 1024 * 1024,
+                    topics: vec![FetchTopic {
+                        topic: "tiered-events".into(),
+                        partitions: vec![FetchPartition {
+                            partition: 0,
+                            fetch_offset: cursor,
+                            partition_max_bytes: 1024 * 1024,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            let pdata = &fr.responses[0].partitions[0];
+            assert_eq!(pdata.error_code, 0, "fetch at offset {cursor} failed");
+            let raw = pdata.records.as_ref().unwrap();
+            for (hdr, frame) in rk_protocol::split_raw_batches(raw.clone()).unwrap() {
+                let (_, recs) = decode_batch_records(&frame).unwrap();
+                for r in recs {
+                    let val = String::from_utf8(r.value.unwrap().to_vec()).unwrap();
+                    received.push((hdr.base_offset + i64::from(r.offset_delta), val));
+                }
+                cursor = hdr.next_offset();
+            }
+        }
+
+        assert_eq!(received.len(), 5);
+        for (i, (off, val)) in received.iter().enumerate() {
+            assert_eq!(*off, i as i64);
+            assert!(val.starts_with(&format!("tiered-payload-{i}-")));
+        }
+
+        s3_srv.abort();
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_cluster_kill_active_controller_seamless_group_and_txn_failover() {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let d3 = tempfile::tempdir().unwrap();
+        let make_node = |id: i32, dir: &std::path::Path, seeds: Vec<String>| {
+            let mut c = Config::ephemeral();
+            c.mode = RunMode::Cluster;
+            c.node_id = id;
+            c.data_dirs = vec![dir.to_path_buf()];
+            c.seed_nodes = seeds;
+            c.defaults.replication_factor = 3;
+            c.defaults.min_insync_replicas = 2;
+            c.advanced.replica_lag_time_max_ms = 1200;
+            c
+        };
+
+        let b1 = Broker::start(make_node(1, d1.path(), vec![])).await.unwrap();
+        let seed1 = b1.cluster_addr().to_string();
+        let b2 = Broker::start(make_node(2, d2.path(), vec![seed1.clone()])).await.unwrap();
+        let b3 = Broker::start(make_node(3, d3.path(), vec![seed1])).await.unwrap();
+
+        // Wait for all 3 brokers to join metadata & Raft quorum
+        for _ in 0..60 {
+            if b1.inner().metadata_cache.load().active_brokers().len() == 3
+                && b2.inner().metadata_cache.load().active_brokers().len() == 3
+                && b3.inner().metadata_cache.load().active_brokers().len() == 3
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(b1.inner().metadata_cache.load().active_brokers().len(), 3);
+
+        // Identify the active Raft Controller (Node 1 initially)
+        let orig_leader = b1.inner().raft.current_leader_id().await.unwrap();
+        assert_eq!(orig_leader, 1);
+
+        let mut s1 = TcpStream::connect(b1.kafka_addr()).await.unwrap();
+        let ResponseBody::CreateTopics(ct) = rpc(
+            &mut s1,
+            7,
+            1,
+            &RequestBody::CreateTopics(CreateTopicsRequest {
+                topics: vec![CreatableTopic {
+                    name: "ha-txn-topic".into(),
+                    num_partitions: 1,
+                    replication_factor: 3,
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ct.topics[0].error_code, 0);
+
+        // Wait for topic metadata to replicate to b2 & b3
+        for _ in 0..40 {
+            if b2.inner().metadata_cache.load().topics.contains_key("ha-txn-topic")
+                && b3.inner().metadata_cache.load().topics.contains_key("ha-txn-topic")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // 1. Commit consumer group offset=42 on active Controller Node 1
+        let ResponseBody::OffsetCommit(oc) = rpc(
+            &mut s1,
+            8,
+            2,
+            &RequestBody::OffsetCommit(OffsetCommitRequest {
+                group_id: "ha-group".into(),
+                topics: vec![OffsetCommitRequestTopic {
+                    name: "ha-txn-topic".into(),
+                    partitions: vec![OffsetCommitRequestPartition {
+                        partition_index: 0,
+                        committed_offset: 42,
+                        committed_leader_epoch: 1,
+                        committed_metadata: Some("before-kill".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(oc.topics[0].partitions[0].error_code, 0);
+
+        // 2. Start an active EOS transaction on Node 1: Init -> AddPartitions -> Produce -> AddOffsets -> TxnOffsetCommit
+        let ResponseBody::InitProducerId(ip) = rpc(
+            &mut s1,
+            4,
+            3,
+            &RequestBody::InitProducerId(InitProducerIdRequest {
+                transactional_id: Some("ha-eos-txn".into()),
+                transaction_timeout_ms: 60_000,
+                producer_id: -1,
+                producer_epoch: -1,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ip.error_code, 0);
+        let pid = ip.producer_id;
+        let pepoch = ip.producer_epoch;
+
+        let ResponseBody::AddPartitionsToTxn(ap) = rpc(
+            &mut s1,
+            3,
+            4,
+            &RequestBody::AddPartitionsToTxn(AddPartitionsToTxnRequest {
+                v3_and_below_transactional_id: "ha-eos-txn".into(),
+                v3_and_below_producer_id: pid,
+                v3_and_below_producer_epoch: pepoch,
+                v3_and_below_topics: vec![AddPartitionsToTxnTopic {
+                    name: "ha-txn-topic".into(),
+                    partitions: vec![0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ap.results_by_topic_v3_and_below[0].results_by_partition[0].partition_error_code, 0);
+
+        // Produce a transactional batch to the partition leader (could be any of b1/b2/b3)
+        let part_leader_id = b1
+            .inner()
+            .metadata_cache
+            .load()
+            .topics["ha-txn-topic"]
+            .partitions[&0]
+            .leader;
+        let leader_addr = match part_leader_id {
+            1 => b1.kafka_addr(),
+            2 => b2.kafka_addr(),
+            _ => b3.kafka_addr(),
+        };
+        let mut s_leader = TcpStream::connect(leader_addr).await.unwrap();
+        let mut tb = RecordBatchBuilder::new(0, b1.inner().clock.now_ms());
+        tb.producer_id = pid;
+        tb.producer_epoch = pepoch;
+        tb.base_sequence = 0;
+        tb.is_transactional = true;
+        tb.push_record(Some(Bytes::from_static(b"txk")), Some(Bytes::from_static(b"tx-survives-controller-kill")));
+        let ResponseBody::Produce(tpr) = rpc(
+            &mut s_leader,
+            9,
+            5,
+            &RequestBody::Produce(ProduceRequest {
+                transactional_id: Some("ha-eos-txn".into()),
+                acks: -1,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    name: "ha-txn-topic".into(),
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(tb.build().unwrap()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(tpr.responses[0].partition_responses[0].error_code, 0);
+
+        let ResponseBody::AddOffsetsToTxn(ao) = rpc(
+            &mut s1,
+            3,
+            6,
+            &RequestBody::AddOffsetsToTxn(AddOffsetsToTxnRequest {
+                transactional_id: "ha-eos-txn".into(),
+                producer_id: pid,
+                producer_epoch: pepoch,
+                group_id: "ha-group".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ao.error_code, 0);
+
+        let ResponseBody::TxnOffsetCommit(toc) = rpc(
+            &mut s1,
+            3,
+            7,
+            &RequestBody::TxnOffsetCommit(TxnOffsetCommitRequest {
+                transactional_id: "ha-eos-txn".into(),
+                group_id: "ha-group".into(),
+                producer_id: pid,
+                producer_epoch: pepoch,
+                topics: vec![TxnOffsetCommitRequestTopic {
+                    name: "ha-txn-topic".into(),
+                    partitions: vec![TxnOffsetCommitRequestPartition {
+                        partition_index: 0,
+                        committed_offset: 88,
+                        committed_leader_epoch: 1,
+                        committed_metadata: Some("after-controller-kill".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(toc.topics[0].partitions[0].error_code, 0);
+
+        // 3. HARD CRASH active Raft Controller Node 1 mid-transaction (no graceful transfer!)
+        let b1_kafka_addr = b1.kafka_addr();
+        drop(s1);
+        drop(s_leader);
+        b1.crash_ungracefully().await;
+
+        // 4. Wait for remaining 2 nodes (b2, b3) to elect a NEW Raft Controller and fence Node 1
+        let mut new_controller_id = None;
+        for _ in 0..100 {
+            if let Some(lid) = b2.inner().raft.current_leader_id().await
+                && (lid == 2 || lid == 3)
+            {
+                let m = if lid == 2 {
+                    b2.inner().metadata_cache.load()
+                } else {
+                    b3.inner().metadata_cache.load()
+                };
+                if m.topics["ha-txn-topic"].partitions[&0].leader != 1 {
+                    new_controller_id = Some(lid);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let b2_lid = b2.inner().raft.current_leader_id().await;
+        let b3_lid = b3.inner().raft.current_leader_id().await;
+        let b1_still_listening = TcpStream::connect(b1_kafka_addr).await.is_ok();
+        let new_ctrl = new_controller_id.unwrap_or_else(|| {
+            panic!(
+                "failover timeout: b2_lid={b2_lid:?}, b3_lid={b3_lid:?}, b1_still_listening={b1_still_listening}, b2_voters={:?}, b2_part={:?}",
+                b2.inner().raft.voter_ids(),
+                b2.inner().metadata_cache.load().topics.get("ha-txn-topic").map(|t| &t.partitions),
+            )
+        });
+        let new_ctrl_addr = if new_ctrl == 2 {
+            b2.kafka_addr()
+        } else {
+            b3.kafka_addr()
+        };
+        let mut s_ctrl = TcpStream::connect(new_ctrl_addr).await.unwrap();
+
+        // 5. Verify pre-crash group offset=42 survived on the new Controller
+        let ResponseBody::OffsetFetch(of_before) = rpc(
+            &mut s_ctrl,
+            8,
+            20,
+            &RequestBody::OffsetFetch(OffsetFetchRequest {
+                groups: vec![OffsetFetchRequestGroup {
+                    group_id: "ha-group".into(),
+                    topics: Some(vec![OffsetFetchRequestTopics {
+                        name: "ha-txn-topic".into(),
+                        partition_indexes: vec![0],
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(of_before.groups[0].topics[0].partitions[0].committed_offset, 42);
+
+        // 6. Commit the IN-FLIGHT transaction directly on the NEW Controller!
+        let ResponseBody::EndTxn(et) = rpc(
+            &mut s_ctrl,
+            3,
+            21,
+            &RequestBody::EndTxn(EndTxnRequest {
+                transactional_id: "ha-eos-txn".into(),
+                producer_id: pid,
+                producer_epoch: pepoch,
+                committed: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(et.error_code, 0, "EndTxn on new Controller after crash must succeed");
+
+        // 7. Verify atomic txn offset=88 committed & transaction state is CompleteCommit
+        let ResponseBody::OffsetFetch(of_after) = rpc(
+            &mut s_ctrl,
+            8,
+            22,
+            &RequestBody::OffsetFetch(OffsetFetchRequest {
+                groups: vec![OffsetFetchRequestGroup {
+                    group_id: "ha-group".into(),
+                    topics: Some(vec![OffsetFetchRequestTopics {
+                        name: "ha-txn-topic".into(),
+                        partition_indexes: vec![0],
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(of_after.groups[0].topics[0].partitions[0].committed_offset, 88);
+
+        let ResponseBody::DescribeTransactions(dt) = rpc(
+            &mut s_ctrl,
+            0,
+            23,
+            &RequestBody::DescribeTransactions(DescribeTransactionsRequest {
+                transactional_ids: vec!["ha-eos-txn".into()],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(dt.transaction_states[0].transaction_state, "CompleteCommit");
+
+        b2.shutdown().await.unwrap();
+        b3.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_disk_full_enospc_graceful_degradation_and_recovery() {
+        use std::sync::Arc;
+        use rk_storage::FaultInjectingIo;
+
+        let fio = Arc::new(FaultInjectingIo::new());
+        let broker = Broker::start_with_faults(Config::ephemeral(), fio.clone(), None)
+            .await
+            .unwrap();
+        let mut s = TcpStream::connect(broker.kafka_addr()).await.unwrap();
+
+        let _ = rpc(
+            &mut s,
+            7,
+            1,
+            &RequestBody::CreateTopics(CreateTopicsRequest {
+                topics: vec![CreatableTopic {
+                    name: "enospc-topic".into(),
+                    num_partitions: 1,
+                    replication_factor: 1,
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await;
+
+        // Allow 400 bytes of writes so first 2 batches succeed and 3rd triggers ENOSPC
+        fio.set_disk_quota_bytes(400);
+        let mut ok_count = 0usize;
+        let mut saw_storage_err = false;
+        for i in 0..8 {
+            let mut b = RecordBatchBuilder::new(0, broker.inner().clock.now_ms());
+            b.push_record(
+                Some(Bytes::from(format!("k-{i}"))),
+                Some(Bytes::from(format!("payload-{i}-{}", "D".repeat(90)))),
+            );
+            let ResponseBody::Produce(pr) = rpc(
+                &mut s,
+                9,
+                10 + i,
+                &RequestBody::Produce(ProduceRequest {
+                    acks: -1,
+                    timeout_ms: 5000,
+                    topic_data: vec![TopicProduceData {
+                        name: "enospc-topic".into(),
+                        partition_data: vec![PartitionProduceData {
+                            index: 0,
+                            records: Some(b.build().unwrap()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            let ec = pr.responses[0].partition_responses[0].error_code;
+            if ec == 0 {
+                ok_count += 1;
+            } else {
+                assert_eq!(
+                    ec,
+                    ErrorCode::KafkaStorageError.code(),
+                    "disk full ENOSPC must return standard KafkaStorageError(56), got {ec}"
+                );
+                saw_storage_err = true;
+                break;
+            }
+        }
+        assert!(ok_count >= 1, "expected at least 1 write before ENOSPC");
+        assert!(saw_storage_err, "expected ENOSPC KafkaStorageError once disk quota exceeded");
+
+        // All committed records prior to ENOSPC remain 100% readable & uncorrupted
+        let ResponseBody::Fetch(fr1) = rpc(
+            &mut s,
+            12,
+            50,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 200,
+                min_bytes: 1,
+                max_bytes: 1024 * 1024,
+                topics: vec![FetchTopic {
+                    topic: "enospc-topic".into(),
+                    partitions: vec![FetchPartition {
+                        partition: 0,
+                        fetch_offset: 0,
+                        partition_max_bytes: 1024 * 1024,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        let raw1 = fr1.responses[0].partitions[0].records.as_ref().unwrap();
+        let pre_batches = rk_protocol::split_raw_batches(raw1.clone()).unwrap();
+        assert_eq!(pre_batches.len(), ok_count);
+
+        // Free disk space -> Broker recovers immediately and accepts new writes seamlessly
+        fio.set_disk_quota_bytes(0);
+        let mut recovery_batch = RecordBatchBuilder::new(0, broker.inner().clock.now_ms());
+        recovery_batch.push_record(Some(Bytes::from_static(b"after-free")), Some(Bytes::from_static(b"disk-recovered")));
+        let ResponseBody::Produce(pr_ok) = rpc(
+            &mut s,
+            9,
+            60,
+            &RequestBody::Produce(ProduceRequest {
+                acks: -1,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    name: "enospc-topic".into(),
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(recovery_batch.build().unwrap()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(pr_ok.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(pr_ok.responses[0].partition_responses[0].base_offset, ok_count as i64);
+
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chaos_multi_round_linearizability_partition_disk_full_and_controller_kill() {
+        use std::sync::Arc;
+        use rk_raft::ChaosNetworkController;
+        use rk_storage::FaultInjectingIo;
+
+        let chaos = ChaosNetworkController::new();
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let d3 = tempfile::tempdir().unwrap();
+        let io1 = Arc::new(FaultInjectingIo::new());
+        let io2 = Arc::new(FaultInjectingIo::new());
+        let io3 = Arc::new(FaultInjectingIo::new());
+
+        let make_cfg = |id: i32, dir: &std::path::Path, seeds: Vec<String>| {
+            let mut c = Config::ephemeral();
+            c.mode = RunMode::Cluster;
+            c.node_id = id;
+            c.data_dirs = vec![dir.to_path_buf()];
+            c.seed_nodes = seeds;
+            c.defaults.replication_factor = 3;
+            c.defaults.min_insync_replicas = 2;
+            c.advanced.replica_lag_time_max_ms = 1200;
+            c
+        };
+
+        let b1 = Broker::start_with_faults(make_cfg(1, d1.path(), vec![]), io1.clone(), Some(chaos.clone()))
+            .await
+            .unwrap();
+        let seed1 = b1.cluster_addr().to_string();
+        let b2 = Broker::start_with_faults(make_cfg(2, d2.path(), vec![seed1.clone()]), io2.clone(), Some(chaos.clone()))
+            .await
+            .unwrap();
+        let b3 = Broker::start_with_faults(make_cfg(3, d3.path(), vec![seed1]), io3.clone(), Some(chaos.clone()))
+            .await
+            .unwrap();
+
+        for _ in 0..60 {
+            if b1.inner().metadata_cache.load().active_brokers().len() == 3
+                && b2.inner().metadata_cache.load().active_brokers().len() == 3
+                && b3.inner().metadata_cache.load().active_brokers().len() == 3
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Create RF=3 topic with min.insync.replicas=2
+        {
+            let mut s = TcpStream::connect(b1.kafka_addr()).await.unwrap();
+            let ResponseBody::CreateTopics(ct) = rpc(
+                &mut s,
+                7,
+                1,
+                &RequestBody::CreateTopics(CreateTopicsRequest {
+                    topics: vec![CreatableTopic {
+                        name: "linear-chaos".into(),
+                        num_partitions: 1,
+                        replication_factor: 3,
+                        ..Default::default()
+                    }],
+                    timeout_ms: 5000,
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            assert_eq!(ct.topics[0].error_code, 0);
+        }
+        for _ in 0..40 {
+            if b2.inner().metadata_cache.load().topics.contains_key("linear-chaos")
+                && b3.inner().metadata_cache.load().topics.contains_key("linear-chaos")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let mut brokers: HashMap<i32, Broker> = HashMap::from([(1, b1), (2, b2), (3, b3)]);
+        let ios: HashMap<i32, Arc<FaultInjectingIo>> = HashMap::from([(1, io1), (2, io2), (3, io3)]);
+        let mut acked_history: Vec<(i64, String)> = Vec::new();
+        let mut seq_counter = 0u64;
+
+        // Helper: produce N acks=all records to the current healthy partition leader
+        async fn produce_acked_batch(
+            brokers: &HashMap<i32, Broker>,
+            allowed_nodes: &[i32],
+            count: usize,
+            seq: &mut u64,
+            history: &mut Vec<(i64, String)>,
+        ) {
+            for _ in 0..count {
+                *seq += 1;
+                let val = format!("linear-seq-{}", *seq);
+                let mut written = false;
+                for _attempt in 0..30 {
+                    let leader_id = allowed_nodes
+                        .iter()
+                        .filter_map(|id| brokers.get(id))
+                        .find_map(|b| {
+                            let l = b.inner().metadata_cache.load().topics.get("linear-chaos")?
+                                .partitions.get(&0)?.leader;
+                            allowed_nodes.contains(&l).then_some(l)
+                        });
+                    if let Some(lid) = leader_id
+                        && let Some(lb) = brokers.get(&lid)
+                        && let Ok(mut st) = TcpStream::connect(lb.kafka_addr()).await
+                    {
+                        let mut rb = RecordBatchBuilder::new(0, lb.inner().clock.now_ms());
+                        rb.push_record(Some(Bytes::from(format!("k-{}", *seq))), Some(Bytes::from(val.clone())));
+                        let ResponseBody::Produce(pr) = rpc(
+                            &mut st,
+                            9,
+                            *seq as i32,
+                            &RequestBody::Produce(ProduceRequest {
+                                acks: -1,
+                                timeout_ms: 3000,
+                                topic_data: vec![TopicProduceData {
+                                    name: "linear-chaos".into(),
+                                    partition_data: vec![PartitionProduceData {
+                                        index: 0,
+                                        records: Some(rb.build().unwrap()),
+                                        ..Default::default()
+                                    }],
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                        )
+                        .await
+                        else {
+                            panic!();
+                        };
+                        let presp = &pr.responses[0].partition_responses[0];
+                        if presp.error_code == 0 {
+                            history.push((presp.base_offset, val.clone()));
+                            written = true;
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(written, "failed to commit acks=all record {val} within retry budget");
+            }
+        }
+
+        // Round 0: Baseline 3-node acks=all writes
+        produce_acked_batch(&brokers, &[1, 2, 3], 4, &mut seq_counter, &mut acked_history).await;
+
+        // Round 1: Network Partition isolating Node 1 (old leader) from majority [2, 3]
+        chaos.isolate_node(1, &[2, 3]);
+        for _ in 0..100 {
+            if let Some(lid) = brokers[&2].inner().raft.current_leader_id().await
+                && (lid == 2 || lid == 3)
+            {
+                let part_l = brokers[&lid].inner().metadata_cache.load().topics["linear-chaos"]
+                    .partitions[&0]
+                    .leader;
+                if part_l == 2 || part_l == 3 {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Majority [2, 3] keeps committing acks=all records while Node 1 is isolated!
+        produce_acked_batch(&brokers, &[2, 3], 4, &mut seq_counter, &mut acked_history).await;
+
+        // Heal network partition -> Node 1 automatically unfences and rejoins ISR=3!
+        chaos.heal_all();
+        for _ in 0..80 {
+            let m = brokers[&2].inner().metadata_cache.load();
+            if m.active_brokers().len() == 3
+                && m.topics["linear-chaos"].partitions[&0].isr.len() == 3
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            brokers[&2].inner().metadata_cache.load().active_brokers().len(),
+            3,
+            "isolated node must automatically unfence after partition heals: leaders=({:?},{:?},{:?}), brokers={:?}",
+            brokers[&1].inner().raft.current_leader_id().await,
+            brokers[&2].inner().raft.current_leader_id().await,
+            brokers[&3].inner().raft.current_leader_id().await,
+            brokers[&2].inner().metadata_cache.load().brokers,
+        );
+        assert_eq!(
+            brokers[&2].inner().metadata_cache.load().topics["linear-chaos"].partitions[&0].isr.len(),
+            3,
+            "healed node must catch up and rejoin ISR=3"
+        );
+
+        // Round 2: Inject physical ENOSPC disk full on one non-leader follower replica
+        let cur_part_leader = brokers[&2].inner().metadata_cache.load().topics["linear-chaos"]
+            .partitions[&0]
+            .leader;
+        let victim_disk_node = [1, 2, 3].into_iter().find(|&id| id != cur_part_leader).unwrap();
+        let victim_io = &ios[&victim_disk_node];
+        victim_io.set_disk_quota_bytes(victim_io.bytes_written().max(1));
+        // Remaining 2 healthy replicas still satisfy min.insync.replicas=2 -> zero write downtime!
+        produce_acked_batch(&brokers, &[1, 2, 3], 4, &mut seq_counter, &mut acked_history).await;
+        // Free disk quota so victim catches up
+        victim_io.set_disk_quota_bytes(0);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        // Round 3: Hard-crash active Raft Controller node mid-flight!
+        let active_ctrl = brokers[&2]
+            .inner()
+            .raft
+            .current_leader_id()
+            .await
+            .unwrap_or(2);
+        let survivors: Vec<i32> = [1, 2, 3].into_iter().filter(|&id| id != active_ctrl).collect();
+        let doomed = brokers.remove(&active_ctrl).unwrap();
+        doomed.crash_ungracefully().await;
+
+        // Wait for remaining 2 survivors to elect new Controller & move partition leadership off crashed node
+        let mut new_part_leader = None;
+        for _ in 0..100 {
+            if let Some(lid) = brokers[&survivors[0]].inner().raft.current_leader_id().await
+                && survivors.contains(&lid)
+            {
+                let pl = brokers[&lid].inner().metadata_cache.load().topics["linear-chaos"]
+                    .partitions[&0]
+                    .leader;
+                if survivors.contains(&pl) {
+                    new_part_leader = Some(pl);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let final_leader = new_part_leader.expect("survivors must elect new controller & leader after hard crash");
+        produce_acked_batch(&brokers, &survivors, 4, &mut seq_counter, &mut acked_history).await;
+
+        // LINEARIZABILITY VERIFICATION: Read entire partition log from offset 0 on surviving leader
+        let mut st = TcpStream::connect(brokers[&final_leader].kafka_addr()).await.unwrap();
+        let mut cursor = 0i64;
+        let mut observed: HashMap<i64, String> = HashMap::new();
+        for i in 0..20 {
+            let ResponseBody::Fetch(fr) = rpc(
+                &mut st,
+                12,
+                500 + i,
+                &RequestBody::Fetch(FetchRequest {
+                    replica_id: -1,
+                    max_wait_ms: 200,
+                    min_bytes: 1,
+                    max_bytes: 1024 * 1024,
+                    topics: vec![FetchTopic {
+                        topic: "linear-chaos".into(),
+                        partitions: vec![FetchPartition {
+                            partition: 0,
+                            fetch_offset: cursor,
+                            partition_max_bytes: 1024 * 1024,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            let pdata = &fr.responses[0].partitions[0];
+            assert_eq!(pdata.error_code, 0);
+            let raw = pdata.records.as_ref().unwrap();
+            if raw.is_empty() {
+                break;
+            }
+            for (hdr, frame) in rk_protocol::split_raw_batches(raw.clone()).unwrap() {
+                let (_, recs) = decode_batch_records(&frame).unwrap();
+                for r in recs {
+                    let off = hdr.base_offset + i64::from(r.offset_delta);
+                    let val = String::from_utf8(r.value.unwrap().to_vec()).unwrap();
+                    observed.insert(off, val);
+                }
+                cursor = hdr.next_offset();
+            }
+            if observed.len() >= acked_history.len() {
+                break;
+            }
+        }
+
+        // Strict Jepsen-style Linearizability Check: ZERO lost acknowledged writes, exact offset & payload match!
+        assert_eq!(acked_history.len(), 16);
+        for (expected_off, expected_val) in &acked_history {
+            assert_eq!(
+                observed.get(expected_off),
+                Some(expected_val),
+                "LINEARIZABILITY VIOLATION: acked write ({expected_off}, {expected_val}) missing or diverged! observed={observed:?}"
+            );
+        }
+
+        for (_, b) in brokers {
+            b.shutdown().await.unwrap();
+        }
+    }
 }

@@ -145,8 +145,27 @@ impl Segment {
         if batches.is_empty() {
             return Ok(());
         }
+        let pre_size = self.size_bytes;
         let slices: Vec<&[u8]> = batches.iter().map(|(_, b)| b.as_ref()).collect();
-        let start_pos = io.append_vectored(&self.log_path, &slices)?;
+        let start_pos = match io.append_vectored(&self.log_path, &slices) {
+            Ok(pos) => pos,
+            Err(e) => {
+                // Roll back any partial bytes on ENOSPC (StorageFull) to protect existing committed data
+                if let RkError::Io(ref ioe) = e
+                    && ioe.kind() == std::io::ErrorKind::StorageFull
+                {
+                    let _ = io.truncate(&self.log_path, pre_size);
+                }
+                return Err(e);
+            }
+        };
+
+        if sync
+            && let Err(e) = io.sync_file(&self.log_path)
+        {
+            let _ = io.truncate(&self.log_path, pre_size);
+            return Err(e);
+        }
 
         let mut pos = start_pos;
         let mut idx_bytes = Vec::new();
@@ -170,13 +189,10 @@ impl Segment {
         self.size_bytes = pos;
 
         if !idx_bytes.is_empty() {
-            io.append_vectored(&self.index_path, &[&idx_bytes])?;
+            let _ = io.append_vectored(&self.index_path, &[&idx_bytes]);
         }
         if !tidx_bytes.is_empty() {
-            io.append_vectored(&self.timeindex_path, &[&tidx_bytes])?;
-        }
-        if sync {
-            io.sync_file(&self.log_path)?;
+            let _ = io.append_vectored(&self.timeindex_path, &[&tidx_bytes]);
         }
         Ok(())
     }

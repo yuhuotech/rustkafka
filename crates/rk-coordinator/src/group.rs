@@ -5,7 +5,7 @@ use rk_common::{
     ErrorCode, LeaderEpoch, Offset, PartitionId, RkError, RkResult, TimestampMs, TopicId,
     TopicPartition,
 };
-use rk_metadata::ClusterMetadata;
+use rk_metadata::{ClusterMetadata, ReplicatedOffsetRecord};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -781,6 +781,49 @@ impl GroupCoordinator {
                 .map(|(t, p, co)| (TopicPartition::new(t, p), co))
                 .collect();
             self.commit_offsets(&gid, commits);
+        }
+    }
+
+    /// Synchronizes locally cached group offsets from Raft-replicated `ClusterMetadata`
+    /// so any broker promoted to Controller immediately serves up-to-date offsets.
+    pub fn sync_replicated_offsets(
+        &mut self,
+        replicated: &BTreeMap<String, BTreeMap<String, BTreeMap<PartitionId, ReplicatedOffsetRecord>>>,
+    ) {
+        for (gid, topic_map) in replicated {
+            let mut converted: BTreeMap<TopicPartition, CommittedOffset> = BTreeMap::new();
+            for (topic, part_map) in topic_map {
+                for (&partition, r) in part_map {
+                    converted.insert(
+                        TopicPartition::new(topic, partition),
+                        CommittedOffset {
+                            offset: r.offset,
+                            leader_epoch: r.leader_epoch,
+                            metadata: r.metadata.clone(),
+                            commit_timestamp_ms: r.commit_timestamp_ms,
+                        },
+                    );
+                }
+            }
+            if let Some(g) = self.kip848_groups.get_mut(gid) {
+                g.offsets = converted;
+            } else {
+                let g = self
+                    .classic_groups
+                    .entry(gid.clone())
+                    .or_insert_with(|| ClassicGroup::new(gid.clone(), "consumer".into()));
+                g.offsets = converted;
+            }
+        }
+        for (gid, g) in &mut self.classic_groups {
+            if !replicated.contains_key(gid) {
+                g.offsets.clear();
+            }
+        }
+        for (gid, g) in &mut self.kip848_groups {
+            if !replicated.contains_key(gid) {
+                g.offsets.clear();
+            }
         }
     }
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,6 +30,15 @@ impl Default for PartitionLogConfig {
             log_append_time: false,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SealedSegmentSnapshot {
+    pub base_offset: Offset,
+    pub end_offset: Offset,
+    pub max_timestamp: TimestampMs,
+    pub size_bytes: u64,
+    pub raw_log_bytes: Bytes,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +132,22 @@ impl PartitionLog {
 
     pub fn log_start_offset(&self) -> Offset {
         self.log_start_offset
+    }
+
+    /// Earliest offset still residing on local disk (may be > `log_start_offset` when KIP-405
+    /// tiered storage has evicted older segments after offloading them to remote object storage).
+    pub fn local_log_start_offset(&self) -> Offset {
+        self.segments
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(self.log_start_offset)
+            .max(self.log_start_offset)
+    }
+
+    pub fn set_log_start_offset(&mut self, offset: Offset) {
+        let clamped = offset.clamp(0, self.log_end_offset());
+        self.log_start_offset = clamped;
     }
 
     pub fn log_end_offset(&self) -> Offset {
@@ -351,12 +376,12 @@ impl PartitionLog {
         }
 
         // Cold path: locate segment via BTreeMap range and read (returning FileSlice for sendfile)
-        let seg = self
-            .segments
-            .range(..=fetch_offset)
-            .next_back()
-            .map(|(_, s)| s)
-            .ok_or_else(|| RkError::kafka(ErrorCode::OffsetOutOfRange, "segment not found"))?;
+        let Some((_, seg)) = self.segments.range(..=fetch_offset).next_back() else {
+            return Err(RkError::kafka(
+                ErrorCode::OffsetMovedToTieredStorage,
+                format!("offset {fetch_offset} evicted locally; fetch from tiered remote storage"),
+            ));
+        };
         let res = seg.read_range(fetch_offset, upper_offset, max_bytes, self.io.as_ref())?;
         Ok(FetchLogResult {
             batches: res.batches,
@@ -547,5 +572,92 @@ impl PartitionLog {
             active.sync(self.io.as_ref())?;
         }
         Ok(())
+    }
+
+    /// Reads all sealed (non-active) segments not yet present in `already_uploaded_bases`
+    /// so KIP-405 Tiered Storage can upload them to remote object storage.
+    pub fn sealed_segments_for_offload(
+        &self,
+        already_uploaded_bases: &BTreeSet<Offset>,
+    ) -> RkResult<Vec<SealedSegmentSnapshot>> {
+        if self.segments.len() <= 1 {
+            return Ok(Vec::new());
+        }
+        let active_base = *self.segments.keys().next_back().unwrap();
+        let mut out = Vec::new();
+        for (&base, seg) in &self.segments {
+            if base >= active_base || seg.size_bytes == 0 || already_uploaded_bases.contains(&base) {
+                continue;
+            }
+            let raw = self.io.read_all(&seg.log_path)?;
+            out.push(SealedSegmentSnapshot {
+                base_offset: seg.base_offset,
+                end_offset: seg.next_offset,
+                max_timestamp: seg.max_timestamp,
+                size_bytes: raw.len() as u64,
+                raw_log_bytes: Bytes::from(raw),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Evicts local segment files that have ALREADY been uploaded to remote object storage
+    /// once they exceed `local_retention_ms` or `local_retention_bytes`, WITHOUT advancing
+    /// global `log_start_offset` (so clients transparently read cold data from remote storage).
+    pub fn evict_offloaded_local_segments(
+        &mut self,
+        uploaded_bases: &BTreeSet<Offset>,
+        local_retention_ms: i64,
+        local_retention_bytes: i64,
+        now_ms: TimestampMs,
+    ) -> RkResult<usize> {
+        if self.segments.len() <= 1 || uploaded_bases.is_empty() {
+            return Ok(0);
+        }
+        let mut evicted = 0usize;
+        let active_base = *self.segments.keys().next_back().unwrap();
+
+        if local_retention_ms >= 0 {
+            let expired: Vec<Offset> = self
+                .segments
+                .iter()
+                .filter(|(base, seg)| {
+                    **base < active_base
+                        && uploaded_bases.contains(*base)
+                        && seg.max_timestamp >= 0
+                        && now_ms.saturating_sub(seg.max_timestamp) >= local_retention_ms
+                })
+                .map(|(base, _)| *base)
+                .collect();
+            for base in expired {
+                if let Some(seg) = self.segments.remove(&base) {
+                    seg.delete_files(self.io.as_ref())?;
+                    evicted += 1;
+                }
+            }
+        }
+
+        if local_retention_bytes >= 0 {
+            let limit = local_retention_bytes as u64;
+            while self.total_size_bytes() > limit && self.segments.len() > 1 {
+                let candidate = self
+                    .segments
+                    .keys()
+                    .copied()
+                    .find(|&b| b < active_base && uploaded_bases.contains(&b));
+                let Some(base) = candidate else {
+                    break;
+                };
+                if let Some(seg) = self.segments.remove(&base) {
+                    seg.delete_files(self.io.as_ref())?;
+                    evicted += 1;
+                }
+            }
+        }
+
+        if evicted > 0 {
+            self.hot_tail.clear();
+        }
+        Ok(evicted)
     }
 }

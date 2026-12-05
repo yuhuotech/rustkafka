@@ -27,7 +27,10 @@ use rk_protocol::messages::produce_request::ProduceRequest;
 use rk_protocol::messages::produce_response::{
     LeaderIdAndEpoch, PartitionProduceResponse, ProduceResponse, TopicProduceResponse,
 };
-use rk_protocol::split_raw_batches;
+use rk_protocol::{
+    RECORD_BATCH_MAGIC_V0, RECORD_BATCH_MAGIC_V1, downconvert_v2_to_legacy,
+    normalize_produce_records, split_raw_batches,
+};
 use rk_replication::LeaderReplicaState;
 use rk_security::{OP_READ, OP_WRITE, RESOURCE_TOPIC};
 
@@ -175,6 +178,23 @@ pub async fn handle_produce(
                 });
                 continue;
             }
+
+            // Normalize legacy MessageSet v0/v1 to RecordBatch v2 (zero-copy pass-through for v2)
+            let records = match normalize_produce_records(records, now_ms) {
+                Ok(r) => r,
+                Err(e) => {
+                    part_resps.push(PartitionProduceResponse {
+                        index: pid,
+                        error_code: e.to_error_code().code(),
+                        base_offset: -1,
+                        log_append_time_ms: -1,
+                        log_start_offset: -1,
+                        error_message: Some(e.to_string()),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            };
 
             // Parse headers for idempotent / transactional sequence validation
             let parsed_batches = match split_raw_batches(records.clone()) {
@@ -430,6 +450,7 @@ pub async fn handle_fetch(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     client_id: Option<&str>,
+    api_version: i16,
     req: FetchRequest,
 ) -> FetchResponse {
     inner
@@ -454,8 +475,17 @@ pub async fn handle_fetch(
 
     // First attempt + optional long-poll Purgatory wait if consumer requested min_bytes > 0
     loop {
-        let (responses, total_bytes, first_wait_tp, isr_expand_cmds) =
-            execute_fetch_pass(inner, conn, &req, replica_id, is_follower, read_committed, max_bytes);
+        let (responses, total_bytes, first_wait_tp, isr_expand_cmds) = execute_fetch_pass(
+            inner,
+            conn,
+            &req,
+            api_version,
+            replica_id,
+            is_follower,
+            read_committed,
+            max_bytes,
+        )
+        .await;
 
         for cmd in isr_expand_cmds {
             let _ = inner.raft.propose(cmd).await;
@@ -512,10 +542,12 @@ pub async fn handle_fetch(
     }
 }
 
-fn execute_fetch_pass(
+#[allow(clippy::too_many_arguments)]
+async fn execute_fetch_pass(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     req: &FetchRequest,
+    api_version: i16,
     replica_id: i32,
     is_follower: bool,
     read_committed: bool,
@@ -651,8 +683,21 @@ fn execute_fetch_pass(
                             .fetch_add(1, Ordering::Relaxed);
                     }
                     let mut buf = BytesMut::new();
+                    let legacy_target_magic = if !is_follower && api_version <= 1 {
+                        Some(RECORD_BATCH_MAGIC_V0)
+                    } else if !is_follower && api_version <= 3 {
+                        Some(RECORD_BATCH_MAGIC_V1)
+                    } else {
+                        None
+                    };
                     for (_, frame) in &fr.batches {
-                        buf.extend_from_slice(frame);
+                        if let Some(target_magic) = legacy_target_magic {
+                            if let Ok(converted) = downconvert_v2_to_legacy(frame, target_magic) {
+                                buf.extend_from_slice(&converted);
+                            }
+                        } else {
+                            buf.extend_from_slice(frame);
+                        }
                     }
                     total_bytes += buf.len();
                     let aborted = fr
@@ -665,16 +710,58 @@ fn execute_fetch_pass(
                         })
                         .collect();
                     let lso = log_arc.read().last_stable_offset();
+                    let eff_log_start =
+                        effective_log_start_offset(&meta, &tp, fr.log_start_offset);
                     part_resps.push(PartitionData {
                         partition_index: pid,
                         error_code: ErrorCode::None.code(),
                         high_watermark: fr.high_watermark,
                         last_stable_offset: lso,
-                        log_start_offset: fr.log_start_offset,
+                        log_start_offset: eff_log_start,
                         aborted_transactions: Some(aborted),
                         records: Some(buf.freeze()),
                         ..Default::default()
                     });
+                }
+                Err(e)
+                    if e.to_error_code() == ErrorCode::OffsetMovedToTieredStorage
+                        || (e.to_error_code() == ErrorCode::OffsetOutOfRange
+                            && has_remote_offset(&meta, &tp, part_req.fetch_offset)) =>
+                {
+                    // KIP-405 transparent cold read from remote object storage
+                    let remote_res = fetch_from_remote_storage(
+                        inner,
+                        &meta,
+                        &tp,
+                        part_req.fetch_offset,
+                        part_budget,
+                        api_version,
+                        is_follower,
+                        &log_arc,
+                    )
+                    .await;
+                    match remote_res {
+                        Ok((buf, hw, lso, log_start)) => {
+                            total_bytes += buf.len();
+                            part_resps.push(PartitionData {
+                                partition_index: pid,
+                                error_code: ErrorCode::None.code(),
+                                high_watermark: hw,
+                                last_stable_offset: lso,
+                                log_start_offset: log_start,
+                                aborted_transactions: Some(Vec::new()),
+                                records: Some(buf),
+                                ..Default::default()
+                            });
+                        }
+                        Err(err) => {
+                            part_resps.push(PartitionData {
+                                partition_index: pid,
+                                error_code: err.to_error_code().code(),
+                                ..Default::default()
+                            });
+                        }
+                    }
                 }
                 Err(e) => {
                     part_resps.push(PartitionData {
@@ -695,6 +782,98 @@ fn execute_fetch_pass(
     }
 
     (topic_responses, total_bytes, first_wait_tp, isr_cmds)
+}
+
+fn effective_log_start_offset(
+    meta: &rk_metadata::ClusterMetadata,
+    tp: &TopicPartition,
+    local_start: Offset,
+) -> Offset {
+    meta.remote_segments_for(tp)
+        .and_then(|segs| segs.first().map(|s| s.base_offset))
+        .map(|remote_start| remote_start.min(local_start))
+        .unwrap_or(local_start)
+}
+
+fn has_remote_offset(
+    meta: &rk_metadata::ClusterMetadata,
+    tp: &TopicPartition,
+    fetch_offset: Offset,
+) -> bool {
+    meta.remote_segments_for(tp)
+        .is_some_and(|segs| {
+            segs.iter()
+                .any(|s| fetch_offset >= s.base_offset && fetch_offset < s.end_offset)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_from_remote_storage(
+    inner: &Arc<BrokerInner>,
+    meta: &rk_metadata::ClusterMetadata,
+    tp: &TopicPartition,
+    fetch_offset: Offset,
+    budget_bytes: usize,
+    api_version: i16,
+    is_follower: bool,
+    log_arc: &Arc<parking_lot::RwLock<rk_storage::PartitionLog>>,
+) -> RkResult<(bytes::Bytes, Offset, Offset, Offset)> {
+    let remote = inner.remote_storage.as_ref().ok_or_else(|| {
+        rk_common::RkError::kafka(
+            ErrorCode::OffsetMovedToTieredStorage,
+            "tiered storage backend not configured",
+        )
+    })?;
+    let rsegs = meta.remote_segments_for(tp).ok_or_else(|| {
+        rk_common::RkError::kafka(ErrorCode::OffsetOutOfRange, "no remote segment metadata")
+    })?;
+    let target = rsegs
+        .iter()
+        .find(|s| fetch_offset >= s.base_offset && fetch_offset < s.end_offset)
+        .ok_or_else(|| {
+            rk_common::RkError::kafka(
+                ErrorCode::OffsetOutOfRange,
+                format!("offset {fetch_offset} not found in remote segments"),
+            )
+        })?;
+
+    let raw_seg = remote.fetch_segment(&target.object_key).await?;
+    let batches = split_raw_batches(raw_seg)?;
+    let (hw, lso, log_start) = {
+        let log = log_arc.read();
+        (
+            log.high_watermark(),
+            log.last_stable_offset(),
+            effective_log_start_offset(meta, tp, log.log_start_offset()),
+        )
+    };
+    let legacy_target_magic = if !is_follower && api_version <= 1 {
+        Some(RECORD_BATCH_MAGIC_V0)
+    } else if !is_follower && api_version <= 3 {
+        Some(RECORD_BATCH_MAGIC_V1)
+    } else {
+        None
+    };
+
+    let mut out = BytesMut::new();
+    for (hdr, frame) in batches {
+        if hdr.last_offset() < fetch_offset {
+            continue;
+        }
+        if hdr.base_offset >= hw {
+            break;
+        }
+        let chunk = if let Some(magic) = legacy_target_magic {
+            downconvert_v2_to_legacy(&frame, magic)?
+        } else {
+            frame
+        };
+        if !out.is_empty() && out.len() + chunk.len() > budget_bytes {
+            break;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok((out.freeze(), hw, lso, log_start))
 }
 
 pub fn handle_list_offsets(
@@ -733,8 +912,9 @@ pub fn handle_list_offsets(
                 continue;
             };
             let log = log_arc.read();
+            let eff_start = effective_log_start_offset(&meta, &tp, log.log_start_offset());
             let (ts, offset) = match p.timestamp {
-                -2 => (-1, log.log_start_offset()),
+                -2 => (-1, eff_start),
                 -1 => (
                     -1,
                     if read_committed {
@@ -743,7 +923,7 @@ pub fn handle_list_offsets(
                         log.high_watermark()
                     },
                 ),
-                -3 => (-1, log.high_watermark().saturating_sub(1).max(log.log_start_offset())),
+                -3 => (-1, log.high_watermark().saturating_sub(1).max(eff_start)),
                 target_ts => match log.find_offset_by_timestamp(target_ts) {
                     Ok(Some((found_ts, off))) => (found_ts, off),
                     _ => (-1, -1),

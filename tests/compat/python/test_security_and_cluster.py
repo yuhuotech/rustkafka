@@ -358,4 +358,62 @@ def test_cluster_3node_full_and_chaos_failover():
             time.sleep(0.25)
         assert recovered, "Restarted Node 3 did not rejoin cluster and catch up ISR=3"
 
-    adm.delete_topics([t, tx_t])
+        # Phase 2 Real Chaos: hard SIGKILL the active Raft Controller (Node 1)!
+        # Verify Nodes 2 & 3 elect a new Controller, preserve committed KIP-848 offsets, keep accepting acks=all, and recover Node 1!
+        bs_surv = "127.0.0.1:39093,127.0.0.1:39094"
+        subprocess.run([cluster_script, "kill-node", "1"], check=True)
+        try:
+            adm2 = AdminClient({
+                "bootstrap.servers": bs_surv,
+                "topic.metadata.refresh.interval.ms": 1000,
+            })
+            ctrl_failed_over = False
+            for _ in range(40):
+                try:
+                    adm2.list_topics(timeout=2.0)
+                    dt = adm2.describe_topics(TopicCollection([t]), request_timeout=2.0)[t].result(timeout=3.0)
+                    if all(p.leader.id in (2, 3) and len(p.isr) == 2 for p in dt.partitions):
+                        ctrl_failed_over = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.25)
+            assert ctrl_failed_over, "Cluster did not elect new Controller and fail over from killed Node 1"
+
+            # Verify consumer group offsets committed before Node 1 crash survived on new Controller!
+            c_check = Consumer({"bootstrap.servers": bs_surv, "group.id": f"c3-k848-{t}", "enable.auto.commit": False})
+            try:
+                committed = c_check.committed([TopicPartition(t, part) for part in range(6)], timeout=10.0)
+                total_committed = sum(tp.offset for tp in committed if tp.offset > 0)
+                assert total_committed == 30, f"expected 30 committed offsets preserved after Controller SIGKILL, got {total_committed}"
+            finally:
+                c_check.close()
+
+            # Continue writing 12 more acks=all records while original Controller Node 1 is dead
+            p3 = Producer({"bootstrap.servers": bs_surv, "acks": "all", "enable.idempotence": True})
+            for i in range(12):
+                p3.produce(t, partition=i % 6, key=f"ctrl-kill-{i}".encode(), value=f"ctrl-kill-v-{i}".encode())
+            assert p3.flush(15) == 0
+        finally:
+            subprocess.run([cluster_script, "start-node", "1"], check=True)
+
+        recovered_ctrl = False
+        adm_rec = AdminClient({
+            "bootstrap.servers": bs_surv,
+            "topic.metadata.refresh.interval.ms": 1000,
+        })
+        for _ in range(40):
+            try:
+                adm_rec.list_topics(timeout=2.0)
+                dcl = adm_rec.describe_cluster(request_timeout=2.0).result(timeout=3.0)
+                dt = adm_rec.describe_topics(TopicCollection([t]), request_timeout=2.0)[t].result(timeout=3.0)
+                if len(dcl.nodes) == 3 and all(len(p.isr) == 3 for p in dt.partitions):
+                    recovered_ctrl = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        assert recovered_ctrl, "Restarted Controller Node 1 did not rejoin cluster and catch up ISR=3"
+
+    adm_clean = AdminClient({"bootstrap.servers": "127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094"})
+    adm_clean.delete_topics([t, tx_t])

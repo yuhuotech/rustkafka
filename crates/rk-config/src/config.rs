@@ -39,6 +39,7 @@ pub enum AuthMode {
     Plain,
     Scram,
     Oauth,
+    Gssapi,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,10 +112,36 @@ pub struct SecurityConfig {
     pub static_users: HashMap<String, String>,
     #[serde(default)]
     pub oauth_shared_secret: Option<String>,
+    #[serde(default)]
+    pub oauth_jwks_endpoint_url: Option<String>,
+    #[serde(default)]
+    pub oauth_expected_issuer: Option<String>,
+    #[serde(default)]
+    pub oauth_expected_audience: Option<String>,
+    #[serde(default = "default_oauth_jwks_refresh_secs")]
+    pub oauth_jwks_refresh_secs: u64,
+    #[serde(default)]
+    pub kerberos_keytab_path: Option<PathBuf>,
+    #[serde(default = "default_kerberos_service_name")]
+    pub kerberos_service_name: String,
+    #[serde(default = "default_kerberos_clock_skew_secs")]
+    pub kerberos_allowed_clock_skew_secs: i64,
 }
 
 fn default_auth_mode() -> AuthMode {
     AuthMode::None
+}
+
+fn default_oauth_jwks_refresh_secs() -> u64 {
+    300
+}
+
+fn default_kerberos_service_name() -> String {
+    "kafka".to_string()
+}
+
+fn default_kerberos_clock_skew_secs() -> i64 {
+    300
 }
 
 impl Default for SecurityConfig {
@@ -130,6 +157,13 @@ impl Default for SecurityConfig {
             super_users: vec!["User:admin".to_string()],
             static_users: HashMap::new(),
             oauth_shared_secret: None,
+            oauth_jwks_endpoint_url: None,
+            oauth_expected_issuer: None,
+            oauth_expected_audience: None,
+            oauth_jwks_refresh_secs: default_oauth_jwks_refresh_secs(),
+            kerberos_keytab_path: None,
+            kerberos_service_name: default_kerberos_service_name(),
+            kerberos_allowed_clock_skew_secs: default_kerberos_clock_skew_secs(),
         }
     }
 }
@@ -230,6 +264,70 @@ impl Default for AdvancedConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TieredBackendKind {
+    LocalDir,
+    S3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TieredStorageConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_tiered_backend")]
+    pub backend: TieredBackendKind,
+    #[serde(default)]
+    pub local_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    #[serde(default = "default_s3_bucket")]
+    pub s3_bucket: String,
+    #[serde(default = "default_s3_region")]
+    pub s3_region: String,
+    #[serde(default = "default_s3_prefix")]
+    pub s3_prefix: String,
+    #[serde(default)]
+    pub s3_access_key: Option<String>,
+    #[serde(default)]
+    pub s3_secret_key: Option<String>,
+    #[serde(default = "default_tiered_offload_interval_ms")]
+    pub offload_interval_ms: u64,
+}
+
+fn default_tiered_backend() -> TieredBackendKind {
+    TieredBackendKind::LocalDir
+}
+fn default_s3_bucket() -> String {
+    "rustkafka-tiered".to_string()
+}
+fn default_s3_region() -> String {
+    "us-east-1".to_string()
+}
+fn default_s3_prefix() -> String {
+    "segments".to_string()
+}
+fn default_tiered_offload_interval_ms() -> u64 {
+    5_000
+}
+
+impl Default for TieredStorageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            backend: default_tiered_backend(),
+            local_dir: None,
+            s3_endpoint: None,
+            s3_bucket: default_s3_bucket(),
+            s3_region: default_s3_region(),
+            s3_prefix: default_s3_prefix(),
+            s3_access_key: None,
+            s3_secret_key: None,
+            offload_interval_ms: default_tiered_offload_interval_ms(),
+        }
+    }
+}
+
 /// Foolproof top-level RustKafka configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
@@ -257,6 +355,8 @@ pub struct Config {
     pub defaults: DefaultsConfig,
     #[serde(default)]
     pub security: SecurityConfig,
+    #[serde(default)]
+    pub tiered_storage: TieredStorageConfig,
     #[serde(default)]
     pub advanced: AdvancedConfig,
 }
@@ -322,6 +422,7 @@ impl Config {
             seed_nodes: Vec::new(),
             defaults: DefaultsConfig::default(),
             security: SecurityConfig::default(),
+            tiered_storage: TieredStorageConfig::default(),
             advanced: AdvancedConfig::default(),
         }
     }

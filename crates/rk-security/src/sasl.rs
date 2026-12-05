@@ -19,6 +19,7 @@ pub enum SaslMechanism {
     ScramSha256,
     ScramSha512,
     OAuthBearer,
+    Gssapi,
 }
 
 impl SaslMechanism {
@@ -28,6 +29,7 @@ impl SaslMechanism {
             "SCRAM-SHA-256" => Ok(Self::ScramSha256),
             "SCRAM-SHA-512" => Ok(Self::ScramSha512),
             "OAUTHBEARER" => Ok(Self::OAuthBearer),
+            "GSSAPI" => Ok(Self::Gssapi),
             other => Err(RkError::kafka(
                 ErrorCode::UnsupportedSaslMechanism,
                 format!("unsupported SASL mechanism '{other}'"),
@@ -41,6 +43,7 @@ impl SaslMechanism {
             Self::ScramSha256 => "SCRAM-SHA-256",
             Self::ScramSha512 => "SCRAM-SHA-512",
             Self::OAuthBearer => "OAUTHBEARER",
+            Self::Gssapi => "GSSAPI",
         }
     }
 }

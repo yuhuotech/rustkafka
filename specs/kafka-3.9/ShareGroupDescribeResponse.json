@@ -17,7 +17,7 @@
   "apiKey": 77,
   "type": "response",
   "name": "ShareGroupDescribeResponse",
-  "validVersions": "0",
+  "validVersions": "0-1",
   "flexibleVersions": "0+",
   // Supported errors:
   // - GROUP_AUTHORIZATION_FAILED (version 0+)
