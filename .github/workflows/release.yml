@@ -64,12 +64,12 @@ jobs:
             archive: tar.gz
             musl_alpine: true
             smoke_test: true
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
             musl_alpine: false
             smoke_test: true
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
             musl_alpine: false
