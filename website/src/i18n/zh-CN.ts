@@ -18,7 +18,7 @@ export const zhCN: Dictionary = {
     themeLight: '切换到浅色模式',
   },
   hero: {
-    badge: 'v0.1.5 已发布 · 100% Safe Rust · Apache-2.0 开源',
+    badge: 'v0.1.6 已发布 · 100% Safe Rust · Apache-2.0 开源',
     headlineLine1: '无缝兼容 Kafka 协议。',
     headlineAccent: '零 JVM，3 ms 极速启动。',
     subtitle:
@@ -148,10 +148,10 @@ export const zhCN: Dictionary = {
       cli:
         '10 毫秒启动原生 CLI，内置环境体检、主题与消费组运维、Quorum 巡检及内置压测工具，彻底告别慢速 Shell 脚本。',
     },
-    binariesTitle: '开箱即用的跨平台发布产物（v0.1.5）',
+    binariesTitle: '开箱即用的跨平台发布产物（v0.1.6）',
     binariesSub:
       'GitHub Releases 自动构建并附带 SHA256SUMS，覆盖 Linux glibc、零依赖静态 Linux musl（适合 Alpine/scratch 容器）、macOS 与 Windows。',
-    downloadBtn: '前往下载 v0.1.5',
+    downloadBtn: '前往下载 v0.1.6',
   },
   console: {
     eyebrow: '内置企业级管理面板',
@@ -259,7 +259,7 @@ export const zhCN: Dictionary = {
       '14 个高内聚 Rust Crate 构建双平面 Raft + ISR 架构，集原子崩溃恢复、KIP-405 分层冷存与零信任集群加密于一体。',
     diagram: {
       clients: '标准 Kafka 客户端（Java · Go · Python · Rust · Node · Flink · Spark · kcat）',
-      brokerPlane: 'rk-broker · 60 个 Kafka API · 全量 ACL 与配额限流 · Purgatory 长轮询',
+      brokerPlane: 'rk-broker · 62 个 Kafka API · 全量 ACL 与配额限流 · Purgatory 长轮询',
       controlPlane: '控制面 · OpenRaft Quorum · CRC32C Fsync WAL · KIP-455 三阶段安全重分配',
       dataPlane: '数据面 · Epoch 隔离 ISR / ELR · acks=all + min.insync.replicas · 跨节点 EOS RPC',
       storagePlane: 'rk-storage · 原生 RecordBatch v2 · 5 种压缩 · 非破坏性压缩 · KIP-405 S3 SigV4',
@@ -268,13 +268,13 @@ export const zhCN: Dictionary = {
     cards: {
       safeRustTitle: '100% Safe Rust 与原子崩溃恢复',
       safeRustDesc:
-        '全工作区启用 #![forbid(unsafe_code)]。原子持久化 log-start-offset 检查点、重启全量重建 ProducerState 与 LSO、封存段中部损坏隔离而不静默截断。',
+        '全工作区启用 #![forbid(unsafe_code)]。TopicId 磁盘代际隔离、原子持久化 log-start-offset 与 HW 检查点、重启全量重建 ProducerState 与 LSO、封存段损坏隔离而不静默截断。',
       protocolTitle: 'Schema 驱动的 Kafka 协议引擎',
       protocolDesc:
-        '由 rk-protocol-gen 解析 186 份官方 JSON Schema 生成强类型编解码。支持 60 个 API、RecordBatch v0/v1/v2 双向转换、KIP-848 与 KIP-932 共享队列。',
+        '由 rk-protocol-gen 解析 186 份官方 JSON Schema 生成强类型编解码。支持 62 个 API（含 Kafka 4.4 ListConfigResources v0–v1、UpdateFeatures 与 UnregisterBroker）、RecordBatch v0/v1/v2 双向转换、Classic + KIP-848 与 Raft 持久化 KIP-932 共享队列。',
       eosTitle: 'EOS 事务与强一致共识',
       eosDesc:
-        '完整幂等去重、可恢复 Prepare* 事务状态机、Raft 优先的代次/成员校验 OffsetCommit、KIP-455 三阶段安全副本迁移以及冷热跨段 read_committed 隔离。',
+        '幂等去重、事务接管隔离与未决事务超时自动中止、多副本控制标记等待 min.insync.replicas 推进 HW、严守 LSO 的日志压缩与冷读隔离、逐 Topic ACL 的 Raft 优先 OffsetCommit 及 KIP-455 三阶段安全副本迁移。',
       tieredTitle: 'KIP-405 分层存储（原生 S3）',
       tieredDesc:
         '内置零重依赖原生 AWS SigV4 S3 与本地冷存后端。自动卸载封存段至对象存储，透明支持跨 S3 冷段与本地热段的 offset 0 回读。',
@@ -310,18 +310,18 @@ export const zhCN: Dictionary = {
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + 远程 JWKS 热验签与 aud 校验', status: 'PASS' },
       { name: 'Kafka 4.1.1 KafkaShareConsumer', detail: 'KIP-932 v1 并发抢占、ACCEPT / RELEASE / REJECT', status: 'PASS' },
     ],
-    maturityTitle: '透明公开的工程成熟度（v0.1.5）',
-    maturityDesc: '我们坚持“不虚标、不隐藏缺口”，在仓库中完整公开测试报告与生产替换审核记录。',
+    maturityTitle: '透明公开的工程成熟度（v0.1.6）',
+    maturityDesc: '我们坚持“不虚标、不隐藏缺口”，在仓库中完整公开测试报告、生产替换审核与复审整改记录。',
     maturityDone:
-      'v0.1.5 已关闭：全部 9 项审核 P0（重启日志起点与未决事务隔离、跨节点 EndTxn、Raft 优先 OffsetCommit、3 阶段安全重分配、fsync Raft WAL、冷读隔离、HTTP/ACL 边界加固、节点间 mTLS+SASL），工作区 79 项测试全绿。',
+      'v0.1.6 已关闭：首轮审核与复审全部本地可验证 P0/P1（三节点 DeleteRecords 切主保留、TopicId 隔离、事务接管/超时与多副本 marker 等待 HW、LSO 边界压缩与冷存、KIP-101 截断、Raft WAL 原子迁移、OffsetCommit 逐 Topic ACL、管理 HTTP 路由真 Leader 写入、API 74 v0–v1 等 62 个 API、Share 组 Raft 持久化与 CI 多语言兼容门禁），工作区 94 项测试与 7 栈客户端矩阵全通过。',
     maturityNext:
-      '持续推进中：Kafka 4.0–4.4 剩余新 API 与 v1 ListConfigResources、Share Group 协调器状态持久化、以及多物理机 72 小时超长周期 Soak 与存量迁移演练手册。',
+      '全面生产替换持续推进中：Kafka 4.0–4.4 剩余 15 个缺失 API 与既有 API 高版本扩展、多物理机三故障域 RF=3 72 小时 Soak 与断电等价验证，以及存量 Kafka 迁移与回退演练手册。',
     readReview: '查看生产替换审核报告',
   },
   footer: {
     ctaTitle: '3 毫秒，开启零 JVM 事件流之旅。',
     ctaSub: '直接下载 Linux / macOS / Windows 单一静态二进制，或通过 Cargo 从源码编译体验。',
-    ctaDownload: '下载 v0.1.5 发行版',
+    ctaDownload: '下载 v0.1.6 发行版',
     ctaStar: '访问 GitHub 仓库',
     tagline: '100% Safe Rust 打造的 Kafka 协议兼容分布式事件流平台。零 JVM、单二进制、内置 Web 控制台。',
     docsHeading: '技术文档',
@@ -330,7 +330,7 @@ export const zhCN: Dictionary = {
     linkOps: '部署与高可用指南',
     linkTesting: '测试与性能验证报告',
     linkReview: '生产替换审核报告',
-    linkReleases: 'GitHub Releases (v0.1.5)',
+    linkReleases: 'GitHub Releases (v0.1.6)',
     linkIssues: 'Issues 与讨论',
     linkLicense: 'Apache-2.0 开源协议',
     copyright: 'RustKafka · 基于 Apache License 2.0 开源',

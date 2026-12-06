@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{Method, StatusCode, header};
@@ -437,7 +436,7 @@ async fn prometheus_metrics(State(broker): State<Arc<BrokerInner>>) -> impl Into
         }
     }
     let body = broker.metrics.render_prometheus(
-        broker.memory_budget.allocated_bytes(),
+        broker.reported_memory_allocated_bytes(),
         broker.memory_budget.limit_bytes(),
         topic_count,
         part_count,
@@ -484,6 +483,19 @@ async fn api_overview(State(broker): State<Arc<BrokerInner>>) -> Json<OverviewRe
     let active_txns_count = broker.txn_coordinator.read().list().len();
     let share_groups_count = broker.share_coordinator.read().list_group_ids().len();
 
+    let now_ms = broker.clock.now_ms();
+    let brokers = meta
+        .brokers
+        .values()
+        .cloned()
+        .map(|mut b| {
+            if b.node_id == broker.config.node_id && !b.fenced {
+                b.last_heartbeat_ms = now_ms;
+            }
+            b
+        })
+        .collect();
+
     Json(OverviewResponse {
         version: env!("CARGO_PKG_VERSION").to_string(),
         mode: format!("{:?}", broker.config.mode),
@@ -501,9 +513,9 @@ async fn api_overview(State(broker): State<Arc<BrokerInner>>) -> Json<OverviewRe
         total_storage_bytes,
         active_txns_count,
         share_groups_count,
-        brokers: meta.brokers.values().cloned().collect(),
+        brokers,
         metrics: broker.metrics.snapshot(
-            broker.memory_budget.allocated_bytes(),
+            broker.reported_memory_allocated_bytes(),
             broker.memory_budget.limit_bytes(),
         ),
     })
@@ -668,6 +680,7 @@ async fn api_scale_partitions(
         .propose(MetadataCommand::CreatePartitions {
             topic: topic.clone(),
             new_total_count: body.new_total_count,
+            assignments: None,
         })
         .await
     {
@@ -833,18 +846,6 @@ async fn api_produce_message(
         }
     };
 
-    let pmeta = &tmeta.partitions[&pid];
-    let tp = TopicPartition::new(&topic, pid);
-    let log = match broker.storage.get_or_create_partition(&tp) {
-        Ok(l) => l,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
-    };
-
     let now_ms = broker.clock.now_ms();
     let mut rb = RecordBatchBuilder::new(0, now_ms);
     let rec = Record {
@@ -872,37 +873,42 @@ async fn api_produce_message(
             );
         }
     };
-    let raw_len = raw.len() as u64;
-    let advance_hw = pmeta.replicas.len() <= 1;
-    let append_res = log
-        .write()
-        .append_raw(raw, pmeta.leader_epoch, now_ms, advance_hw);
-    match append_res {
-        Ok(res) => {
-            broker.metrics.messages_in_total.fetch_add(1, Ordering::Relaxed);
-            broker
-                .metrics
-                .bytes_in_total
-                .fetch_add(raw_len, Ordering::Relaxed);
-            broker
-                .metrics
-                .produce_requests_total
-                .fetch_add(1, Ordering::Relaxed);
-            broker.purgatory.notify_new_data(&tp);
+
+    // Route through the full Broker produce contract (local leader replication & minISR check,
+    // or Kafka RPC forward to the true partition leader) so HTTP 201 is NEVER returned unless
+    // the message is durably committed on the partition's real leader.
+    match broker.produce_single_record(&topic, pid, raw).await {
+        Ok(base_offset) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "topic": topic,
+                "partition": pid,
+                "offset": base_offset,
+                "timestamp": now_ms
+            })),
+        ),
+        Err(e) => {
+            let status = match e.to_error_code() {
+                rk_common::ErrorCode::UnknownTopicOrPartition => StatusCode::NOT_FOUND,
+                rk_common::ErrorCode::NotLeaderOrFollower
+                | rk_common::ErrorCode::LeaderNotAvailable
+                | rk_common::ErrorCode::NotEnoughReplicas
+                | rk_common::ErrorCode::NotEnoughReplicasAfterAppend => {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+                rk_common::ErrorCode::MessageTooLarge | rk_common::ErrorCode::InvalidRequest => {
+                    StatusCode::BAD_REQUEST
+                }
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
             (
-                StatusCode::CREATED,
+                status,
                 Json(serde_json::json!({
-                    "topic": topic,
-                    "partition": pid,
-                    "offset": res.base_offset,
-                    "timestamp": now_ms
+                    "error": e.to_string(),
+                    "error_code": e.to_error_code().code(),
                 })),
             )
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        ),
     }
 }
 
@@ -1266,5 +1272,144 @@ mod tests {
 
         h2.shutdown();
         b2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_http_produce_on_non_leader_forwards_to_true_leader() {
+        let base = std::env::temp_dir().join(format!("rk-admin-http-test-{}", Uuid::new_v4()));
+        let d1 = base.join("n1");
+        let d2 = base.join("n2");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let mut cfg1 = rk_config::Config::standalone();
+        cfg1.mode = rk_config::RunMode::Cluster;
+        cfg1.node_id = 1;
+        cfg1.listen_addr = "127.0.0.1:0".into();
+        cfg1.cluster_addr = "127.0.0.1:0".into();
+        cfg1.http_addr = "127.0.0.1:0".into();
+        cfg1.advertise_host = "127.0.0.1".into();
+        cfg1.data_dirs = vec![d1];
+        let b1 = Broker::start(cfg1).await.unwrap();
+        let seed = b1.cluster_addr().to_string();
+
+        let mut cfg2 = rk_config::Config::standalone();
+        cfg2.mode = rk_config::RunMode::Cluster;
+        cfg2.node_id = 2;
+        cfg2.listen_addr = "127.0.0.1:0".into();
+        cfg2.cluster_addr = "127.0.0.1:0".into();
+        cfg2.http_addr = "127.0.0.1:0".into();
+        cfg2.advertise_host = "127.0.0.1".into();
+        cfg2.data_dirs = vec![d2];
+        cfg2.seed_nodes = vec![seed];
+        let b2 = Broker::start(cfg2).await.unwrap();
+
+        // Create RF=1 topic pinned strictly to node 1 as leader/only replica
+        let mut manual = BTreeMap::new();
+        manual.insert(0, vec![1]);
+        b1.inner()
+            .raft
+            .propose(MetadataCommand::CreateTopic {
+                name: "http-routed".into(),
+                topic_id: Uuid::new_v4(),
+                num_partitions: 1,
+                replication_factor: 1,
+                manual_assignments: Some(manual),
+                configs: BTreeMap::new(),
+                is_internal: false,
+            })
+            .await
+            .unwrap();
+
+        // Wait until node 2 observes the topic metadata
+        for _ in 0..40 {
+            if b2
+                .inner()
+                .metadata_cache
+                .load()
+                .topics
+                .contains_key("http-routed")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // Start Admin HTTP on non-leader / non-replica node 2 and POST a message to partition 0
+        let h2 = AdminHttpServer::start("127.0.0.1:0", Arc::clone(b2.inner()))
+            .await
+            .unwrap();
+        let resp = http_request_with_auth(
+            h2.addr(),
+            "POST",
+            "/api/v1/topics/http-routed/messages",
+            None,
+            Some(r#"{"partition":0,"key":"k1","value":"via-node2-http"}"#),
+        )
+        .await;
+        assert!(resp.contains("201 Created"), "got: {resp}");
+        assert!(resp.contains("\"offset\":0"), "got: {resp}");
+
+        let tp = TopicPartition::new("http-routed", 0);
+        // Node 2 must NOT have written a phantom local partition log
+        assert!(b2.inner().storage.get_partition(&tp).is_none());
+        // Node 1 (the true leader) MUST hold the committed record at offset 0
+        let leader_log = b1.inner().storage.get_partition(&tp).expect("leader log must exist");
+        assert_eq!(leader_log.read().log_end_offset(), 1);
+        assert_eq!(leader_log.read().high_watermark(), 1);
+
+        h2.shutdown();
+        b2.shutdown().await.unwrap();
+        b1.shutdown().await.unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn overview_reports_resident_cache_memory_and_refreshes_local_heartbeat() {
+        let broker = Broker::start(rk_config::Config::ephemeral()).await.unwrap();
+        let http = AdminHttpServer::start("127.0.0.1:0", Arc::clone(broker.inner()))
+            .await
+            .unwrap();
+
+        let _ = http_request(
+            http.addr(),
+            "POST",
+            "/api/v1/topics",
+            Some(r#"{"name":"mem-hb-topic","num_partitions":1}"#),
+        )
+        .await;
+        let post = http_request(
+            http.addr(),
+            "POST",
+            "/api/v1/topics/mem-hb-topic/messages",
+            Some(r#"{"partition":0,"key":"k","value":"resident-hot-tail-payload-check"}"#),
+        )
+        .await;
+        assert!(post.contains("201 Created"), "got: {post}");
+
+        let ov1_raw = http_request(http.addr(), "GET", "/api/v1/overview", None).await;
+        let ov1_body = ov1_raw.split("\r\n\r\n").nth(1).unwrap();
+        let ov1: serde_json::Value = serde_json::from_str(ov1_body).unwrap();
+        let mem1 = ov1["metrics"]["memory_allocated_bytes"].as_u64().unwrap();
+        let hb1 = ov1["brokers"][0]["last_heartbeat_ms"].as_i64().unwrap();
+        assert!(
+            mem1 > 0,
+            "memory_allocated_bytes should include resident hot-tail cache, got {mem1}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let ov2_raw = http_request(http.addr(), "GET", "/api/v1/overview", None).await;
+        let ov2_body = ov2_raw.split("\r\n\r\n").nth(1).unwrap();
+        let ov2: serde_json::Value = serde_json::from_str(ov2_body).unwrap();
+        let hb2 = ov2["brokers"][0]["last_heartbeat_ms"].as_i64().unwrap();
+        assert!(
+            hb2 > hb1,
+            "local standalone broker last_heartbeat_ms should refresh (hb1={hb1}, hb2={hb2})"
+        );
+
+        let prom = http_request(http.addr(), "GET", "/metrics", None).await;
+        assert!(prom.contains(&format!("rustkafka_memory_allocated_bytes {mem1}")));
+
+        http.shutdown();
+        broker.shutdown().await.unwrap();
     }
 }

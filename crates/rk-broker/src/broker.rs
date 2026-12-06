@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -9,7 +9,10 @@ use std::time::Duration;
 use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use rk_common::{Clock, MemoryBudget, NO_PRODUCER_ID, RkResult, SystemClock, TopicPartition};
+use rk_common::{
+    Clock, ErrorCode, MemoryBudget, NO_PRODUCER_ID, RkError, RkResult, SystemClock, TopicId,
+    TopicPartition,
+};
 use rk_config::{AuthMode, Config, FlushPolicy, HardwareProfile, RunMode};
 use rk_coordinator::{
     GroupCoordinator, ProducerStateManager, ShareGroupCoordinator, TransactionCoordinator,
@@ -18,9 +21,13 @@ use rk_metadata::{
     BrokerInfo, ClusterMetadata, MetadataCache, MetadataCommand, RemoteSegmentMetadata,
     ReplicatedAbortedTxn,
 };
+use rk_protocol::messages::produce_request::{
+    PartitionProduceData, ProduceRequest, TopicProduceData,
+};
 use rk_protocol::{
-    FrameDecodeResult, decode_request_frame, encode_response_frame_vectored,
-    encode_unsupported_api_versions_response, parse_control_batch_is_commit, split_raw_batches,
+    FrameDecodeResult, RequestBody, ResponseBody, decode_request_frame,
+    encode_response_frame_vectored, encode_unsupported_api_versions_response,
+    parse_control_batch_is_commit, split_raw_batches,
 };
 use rk_raft::{ChaosNetworkController, ClusterTransportSecurity, ControllerRaftNode};
 use rk_replication::{LeaderReplicaState, plan_controlled_shutdown_transfers};
@@ -74,8 +81,34 @@ pub struct BrokerInner {
 }
 
 impl BrokerInner {
+    /// Opens or creates a partition log scoped to its active `TopicId` so deleted/recreated
+    /// topics with the same name never reuse stale on-disk generations.
+    pub fn get_or_create_topic_partition(
+        &self,
+        tp: &TopicPartition,
+        topic_id: Option<TopicId>,
+    ) -> RkResult<Arc<RwLock<PartitionLog>>> {
+        let resolved = topic_id.or_else(|| {
+            self.metadata_cache
+                .load()
+                .topics
+                .get(&tp.topic)
+                .map(|t| t.topic_id)
+        });
+        self.storage.get_or_create_partition_with_id(tp, resolved)
+    }
+
+    /// Reports total broker-tracked RAM including active in-flight request permits and
+    /// resident storage caches (hot-tail rings + I/O read buffer pool).
+    pub fn reported_memory_allocated_bytes(&self) -> usize {
+        self.memory_budget
+            .allocated_bytes()
+            .saturating_add(self.storage.resident_memory_bytes())
+    }
+
     /// Rebuilds per-partition `ProducerStateManager`, `.txnindex`, and `LSO` by scanning
     /// existing local segments on startup or after follower truncation.
+    /// If scanning fails, the partition is quarantined offline rather than publishing partial state.
     pub fn rebuild_partition_producer_state(
         &self,
         tp: &TopicPartition,
@@ -91,7 +124,8 @@ impl BrokerInner {
                 }
                 if hdr.is_control() {
                     if let Some(is_commit) = parse_control_batch_is_commit(raw)? {
-                        let first_off = psm.complete_txn(hdr.producer_id);
+                        let first_off =
+                            psm.complete_txn_with_epoch(hdr.producer_id, hdr.producer_epoch);
                         if !is_commit && let Some(first_offset) = first_off {
                             aborted_to_record.push(AbortedTxn {
                                 producer_id: hdr.producer_id,
@@ -119,11 +153,30 @@ impl BrokerInner {
             tracing::error!(
                 partition = %tp,
                 %err,
-                "failed to scan batches while rebuilding producer state"
+                "failed to scan batches while rebuilding producer state; quarantining partition offline"
             );
+            self.producer_states.remove(tp);
+            self.leader_states.remove(tp);
+            self.storage
+                .mark_partition_offline(tp, format!("producer state scan failed: {err}"));
+            return;
         }
 
+        let is_multi_replica = self
+            .metadata_cache
+            .load()
+            .topics
+            .get(&tp.topic)
+            .and_then(|t| t.partitions.get(&tp.partition))
+            .is_some_and(|p| p.replicas.len() > 1);
+
         let mut log = log_arc.write();
+        if is_multi_replica && !log.has_persisted_high_watermark() {
+            // Never treat an unverified local tail as committed HW on a multi-replica partition
+            // after an unclean restart without a high-watermark checkpoint.
+            let conservative_hw = log.log_start_offset();
+            log.reset_high_watermark_for_recovery(conservative_hw);
+        }
         for ab in aborted_to_record {
             if let Err(err) = log.record_aborted_txn(ab) {
                 tracing::error!(
@@ -165,7 +218,8 @@ impl BrokerInner {
             }
             if hdr.is_control() {
                 if let Ok(Some(is_commit)) = parse_control_batch_is_commit(frame) {
-                    let first_off = psm.complete_txn(hdr.producer_id);
+                    let first_off =
+                        psm.complete_txn_with_epoch(hdr.producer_id, hdr.producer_epoch);
                     if !is_commit && let Some(first_offset) = first_off {
                         let _ = log.record_aborted_txn(AbortedTxn {
                             producer_id: hdr.producer_id,
@@ -191,14 +245,26 @@ impl BrokerInner {
         log.set_last_stable_offset(lso);
     }
 
-    /// Synchronizes local group offsets & transaction state from the latest Raft `ClusterMetadata`
-    /// whenever `metadata_version` advances. O(1) atomic fast-path when unchanged.
+    /// Synchronizes local storage generations, group offsets, share states & transaction state
+    /// from the latest Raft `ClusterMetadata` whenever `metadata_version` advances.
     pub fn sync_coordinators_if_needed(&self) {
         let meta = self.metadata_cache.load();
         let ver = meta.metadata_version;
         let prev = self.last_synced_meta_version.load(Ordering::Acquire);
         if prev == ver {
             return;
+        }
+        if ver > 0 {
+            let active_topics: BTreeMap<String, TopicId> = meta
+                .topics
+                .iter()
+                .map(|(name, tmeta)| (name.clone(), tmeta.topic_id))
+                .collect();
+            let purged = self.storage.reconcile_topics(&active_topics);
+            for tp in purged {
+                self.leader_states.remove(&tp);
+                self.producer_states.remove(&tp);
+            }
         }
         if !meta.group_offsets.is_empty() || prev != 0 {
             self.group_coordinator
@@ -210,7 +276,63 @@ impl BrokerInner {
                 .write()
                 .import_replicated(&meta.transactions);
         }
+        if !meta.share_states.is_empty() {
+            self.share_coordinator
+                .write()
+                .import_replicated_states(&meta.share_states);
+        }
         self.last_synced_meta_version.store(ver, Ordering::Release);
+    }
+
+    /// Aborts any `Ongoing` transactions whose `transaction.timeout.ms` has expired so stale
+    /// abandoned transactions cannot permanently block `read_committed` consumers on their partitions.
+    pub async fn abort_expired_ongoing_transactions(self: &Arc<Self>) -> usize {
+        self.sync_coordinators_if_needed();
+        if self.raft.current_leader_id().await != Some(self.config.node_id) {
+            return 0;
+        }
+        let now_ms = self.clock.now_ms();
+        let (expired_plans, coord_epoch) = {
+            let mut tc = self.txn_coordinator.write();
+            let expired = tc.prepare_expired_ongoing_aborts(now_ms);
+            (expired, tc.coordinator_epoch())
+        };
+        if expired_plans.is_empty() {
+            return 0;
+        }
+        let mut aborted = 0usize;
+        for (tid, prev_epoch, plan) in expired_plans {
+            if let Err(err) = crate::dispatcher::txn::replicate_txn_state_pub(self, &tid).await {
+                tracing::warn!(
+                    transactional_id = %tid,
+                    %err,
+                    "failed to persist PrepareAbort for expired transaction; rolling back"
+                );
+                self.txn_coordinator
+                    .write()
+                    .rollback_fenced_abort(&tid, prev_epoch);
+                continue;
+            }
+            match crate::dispatcher::txn::execute_end_txn_plan(
+                self,
+                &tid,
+                plan,
+                coord_epoch,
+                now_ms,
+            )
+            .await
+            {
+                Ok(()) => aborted += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        transactional_id = %tid,
+                        %err,
+                        "expired transaction abort incomplete; PrepareAbort recovery will retry"
+                    );
+                }
+            }
+        }
+        aborted
     }
 
     /// When this broker becomes the active Raft Controller, finishes any in-flight
@@ -251,6 +373,126 @@ impl BrokerInner {
         }
         recovered
     }
+    /// Produces a single pre-built RecordBatch through the full Kafka Broker produce contract
+    /// (`acks=-1`): executes locally when this node is the partition leader (enforcing
+    /// `min.insync.replicas` & HW replication) or forwards over Kafka RPC to the actual leader.
+    pub async fn produce_single_record(
+        self: &Arc<Self>,
+        topic: &str,
+        partition: i32,
+        raw_batch: Bytes,
+    ) -> RkResult<i64> {
+        self.sync_coordinators_if_needed();
+        let meta = self.metadata_cache.load();
+        let Some(tmeta) = meta.topics.get(topic) else {
+            return Err(RkError::kafka(
+                ErrorCode::UnknownTopicOrPartition,
+                format!("unknown topic '{topic}'"),
+            ));
+        };
+        let Some(pmeta) = tmeta.partitions.get(&partition) else {
+            return Err(RkError::kafka(
+                ErrorCode::UnknownTopicOrPartition,
+                format!("unknown partition {topic}-{partition}"),
+            ));
+        };
+        if pmeta.leader < 0 {
+            return Err(RkError::kafka(
+                ErrorCode::LeaderNotAvailable,
+                format!("partition {topic}-{partition} currently has no active leader"),
+            ));
+        }
+
+        let produce_req = ProduceRequest {
+            transactional_id: None,
+            acks: -1,
+            timeout_ms: 10_000,
+            topic_data: vec![TopicProduceData {
+                name: topic.to_string(),
+                partition_data: vec![PartitionProduceData {
+                    index: partition,
+                    records: Some(raw_batch),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let resp = if pmeta.leader == self.config.node_id {
+            let super_principal = self
+                .config
+                .security
+                .super_users
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "User:ANONYMOUS".to_string());
+            let mut conn = ConnectionContext::new("127.0.0.1".into(), false);
+            conn.principal = super_principal;
+            match crate::dispatcher::data::handle_produce(
+                self,
+                &conn,
+                Some("rustkafka-admin-http"),
+                9,
+                produce_req,
+            )
+            .await?
+            {
+                Some(ResponseBody::Produce(r)) => r,
+                _ => {
+                    return Err(RkError::Internal(
+                        "unexpected empty produce response on local leader".into(),
+                    ));
+                }
+            }
+        } else {
+            let Some(leader_broker) = meta.brokers.get(&pmeta.leader) else {
+                return Err(RkError::kafka(
+                    ErrorCode::LeaderNotAvailable,
+                    format!(
+                        "leader broker {} not found in cluster metadata",
+                        pmeta.leader
+                    ),
+                ));
+            };
+            let leader_addr = format!("{}:{}", leader_broker.host, leader_broker.port);
+            match crate::replication_task::send_kafka_rpc(
+                self.as_ref(),
+                &leader_addr,
+                9,
+                1,
+                &RequestBody::Produce(produce_req),
+            )
+            .await?
+            {
+                ResponseBody::Produce(r) => r,
+                _ => {
+                    return Err(RkError::Internal(format!(
+                        "unexpected response forwarding Produce to leader {leader_addr}"
+                    )));
+                }
+            }
+        };
+
+        let Some(pr) = resp
+            .responses
+            .first()
+            .and_then(|tr| tr.partition_responses.first())
+        else {
+            return Err(RkError::Internal("empty produce partition response".into()));
+        };
+        if pr.error_code != ErrorCode::None.code() {
+            let ec = ErrorCode::from_code(pr.error_code);
+            return Err(RkError::kafka(
+                ec,
+                pr.error_message
+                    .clone()
+                    .unwrap_or_else(|| format!("produce failed with error code {}", pr.error_code)),
+            ));
+        }
+        Ok(pr.base_offset)
+    }
+
     pub fn persist_offsets(&self) {
         let Some(path) = &self.offsets_path else {
             return;
@@ -690,7 +932,10 @@ impl Broker {
                                     b.metrics.active_connections.fetch_sub(1, Ordering::Relaxed);
                                 });
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                tracing::warn!(%err, "Kafka TCP accept error; backing off briefly");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
                         }
                     }
                 }
@@ -751,12 +996,16 @@ impl Broker {
                                                 log.read().mark_dirty();
                                             }
                                         }
+                                        let _ = log.read().persist_high_watermark_if_dirty();
                                     }
                                 });
                             }
                         }
-                        // Every ~1 second compact sealed segments off-lock and recover Prepare* txns
+                        // Every ~1 second sync topic generations, abort expired Ongoing txns,
+                        // recover Prepare* txns, and compact sealed segments off-lock.
                         if ticks.is_multiple_of(10) {
+                            maint_inner.sync_coordinators_if_needed();
+                            let _ = maint_inner.abort_expired_ongoing_transactions().await;
                             let _ = maint_inner.recover_pending_transactions().await;
                             if compact_in_flight
                                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -780,9 +1029,11 @@ impl Broker {
                                             .and_then(|v| v.parse::<i64>().ok())
                                             .unwrap_or(86_400_000);
                                         if let Some(l) = maint_inner.storage.get_partition(&tp) {
-                                            let snap = l.read().snapshot_sealed_for_compaction();
-                                            if let Some((io, inputs)) = snap {
-                                                jobs.push((tp, l, io, inputs, del_ret));
+                                            let snap = l
+                                                .read()
+                                                .snapshot_sealed_for_compaction_at(now_ms, del_ret);
+                                            if let Some((io, inputs, aborted_txns)) = snap {
+                                                jobs.push((tp, l, io, inputs, aborted_txns, del_ret));
                                             }
                                         }
                                     }
@@ -799,22 +1050,39 @@ impl Broker {
                                             }
                                         }
                                         let _guard = ResetFlag(flag);
-                                        for (tp, log_arc, io, inputs, del_ret) in jobs {
+                                        for (tp, log_arc, io, inputs, aborted_txns, del_ret) in jobs {
+                                            let t0 = std::time::Instant::now();
                                             match prepare_compaction(
                                                 &inputs,
+                                                &aborted_txns,
                                                 now_ms,
                                                 del_ret,
                                                 io.as_ref(),
                                             ) {
                                                 Ok(staged) => {
-                                                    if let Err(err) =
-                                                        log_arc.write().apply_staged_compaction(staged)
+                                                    match log_arc
+                                                        .write()
+                                                        .apply_staged_compaction(staged)
                                                     {
-                                                        tracing::error!(
-                                                            partition = %tp,
-                                                            %err,
-                                                            "failed to apply compacted segments"
-                                                        );
+                                                        Ok(stats) if stats.segments_cleaned > 0 => {
+                                                            tracing::info!(
+                                                                partition = %tp,
+                                                                segments_cleaned = stats.segments_cleaned,
+                                                                records_in = stats.records_in,
+                                                                records_out = stats.records_out,
+                                                                tombstones_removed = stats.tombstones_removed,
+                                                                elapsed_ms = t0.elapsed().as_millis() as u64,
+                                                                "log compaction completed"
+                                                            );
+                                                        }
+                                                        Ok(_) => {}
+                                                        Err(err) => {
+                                                            tracing::error!(
+                                                                partition = %tp,
+                                                                %err,
+                                                                "failed to apply compacted segments"
+                                                            );
+                                                        }
                                                     }
                                                 }
                                                 Err(err) => {
@@ -839,13 +1107,18 @@ impl Broker {
                         {
                             tracing::warn!("tiered storage cycle failed: {err}");
                         }
-                        // Every ~5 seconds check expired classic group members & topic-aware retention
+                        // Every ~5 seconds check expired Classic & KIP-848 group members & topic-aware retention
                         if ticks.is_multiple_of(50) {
                             let now_ms = maint_inner.clock.now_ms();
-                            maint_inner.group_coordinator.write().expire_timed_out_members(now_ms);
                             let meta = maint_inner.metadata_cache.load();
+                            maint_inner
+                                .group_coordinator
+                                .write()
+                                .expire_timed_out_members_with_metadata(now_ms, &meta, 45_000);
                             let global_ret_ms = maint_inner.config.retention_ms().unwrap_or(-1);
                             let global_ret_bytes = maint_inner.config.retention_bytes().unwrap_or(-1);
+                            let mut retention_cleaned_partitions = 0usize;
+                            let mut retention_deleted_segments = 0usize;
                             for tp in maint_inner.storage.list_partitions() {
                                 let tmeta = meta.topics.get(&tp.topic);
                                 let cleanup_policy = tmeta
@@ -874,16 +1147,29 @@ impl Broker {
                                     .and_then(|t| t.configs.get("retention.bytes"))
                                     .and_then(|v| v.parse::<i64>().ok())
                                     .unwrap_or(global_ret_bytes);
-                                if let Some(l) = maint_inner.storage.get_partition(&tp)
-                                    && let Err(err) =
-                                        l.write().enforce_retention(ret_ms, ret_bytes, now_ms)
-                                {
-                                    tracing::warn!(
-                                        partition = %tp,
-                                        %err,
-                                        "retention enforcement failed"
-                                    );
+                                if let Some(l) = maint_inner.storage.get_partition(&tp) {
+                                    match l.write().enforce_retention(ret_ms, ret_bytes, now_ms) {
+                                        Ok(deleted) if deleted > 0 => {
+                                            retention_cleaned_partitions += 1;
+                                            retention_deleted_segments += deleted;
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                partition = %tp,
+                                                %err,
+                                                "retention enforcement failed"
+                                            );
+                                        }
+                                    }
                                 }
+                            }
+                            if retention_deleted_segments > 0 {
+                                tracing::info!(
+                                    partitions = retention_cleaned_partitions,
+                                    deleted_segments = retention_deleted_segments,
+                                    "retention cycle removed expired segments"
+                                );
                             }
                         }
                     }

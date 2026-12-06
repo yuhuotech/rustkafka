@@ -297,14 +297,14 @@ impl FileRaftLogStore {
                 let wal_p = d.join("raft_log.wal");
                 let legacy_p = d.join("raft_log.json");
 
-                let data = if meta_p.exists() || wal_p.exists() {
-                    let meta: PersistedLogMeta = if meta_p.exists() {
-                        let raw = std::fs::read(&meta_p)?;
-                        serde_json::from_slice(&raw)
-                            .map_err(|e| RkError::CorruptData(format!("corrupt raft_meta: {e}")))?
-                    } else {
-                        PersistedLogMeta::default()
-                    };
+                // Treat `raft_meta.json` as the atomic migration commit point.
+                // If an earlier upgrade crashed after writing `raft_log.wal` but before
+                // committing `raft_meta.json`, `legacy_p` is still intact and we re-migrate
+                // cleanly instead of loading empty default consensus metadata.
+                let data = if meta_p.exists() {
+                    let raw = std::fs::read(&meta_p)?;
+                    let meta: PersistedLogMeta = serde_json::from_slice(&raw)
+                        .map_err(|e| RkError::CorruptData(format!("corrupt raft_meta: {e}")))?;
                     let mut logs = if wal_p.exists() {
                         read_wal_entries(&wal_p)?
                     } else {
@@ -320,7 +320,10 @@ impl FileRaftLogStore {
                         logs,
                     }
                 } else if legacy_p.exists() {
-                    // Transparent migration from pre-WAL `raft_log.json`
+                    // Transparent, crash-safe migration from pre-WAL `raft_log.json`:
+                    // 1. Write & fsync `raft_log.wal`
+                    // 2. Atomically write & fsync `raft_meta.json` (commit point)
+                    // 3. Remove `raft_log.json` and sync parent dir
                     let raw = std::fs::read(&legacy_p)?;
                     let loaded: PersistedLogData = serde_json::from_slice(&raw)
                         .map_err(|e| RkError::CorruptData(format!("corrupt raft_log: {e}")))?;
@@ -337,7 +340,18 @@ impl FileRaftLogStore {
                     }
                     atomic_write_fsync(&wal_p, &wal_bytes)?;
                     atomic_write_fsync(&meta_p, &meta_bytes)?;
+                    let _ = std::fs::remove_file(&legacy_p);
+                    let _ = sync_parent_dir(&legacy_p);
                     loaded
+                } else if wal_p.exists() {
+                    // Fresh WAL-only recovery when no legacy file ever existed.
+                    let logs = read_wal_entries(&wal_p)?;
+                    PersistedLogData {
+                        vote: None,
+                        committed: None,
+                        last_purged: None,
+                        logs,
+                    }
                 } else {
                     PersistedLogData::default()
                 };
@@ -1143,7 +1157,10 @@ impl ControllerRaftNode {
                                     }
                                 });
                             }
-                            Err(_) => break,
+                            Err(err) => {
+                                tracing::warn!(%err, "Cluster Raft TCP accept error; backing off briefly");
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
                         }
                     }
                 }
@@ -1896,5 +1913,46 @@ mod tests {
 
         rn2.shutdown().await;
         rn1.shutdown().await;
+    }
+
+    #[test]
+    fn wal_migration_crash_after_wal_before_meta_preserves_vote_and_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("raft_log.json");
+        let wal_path = dir.path().join("raft_log.wal");
+        let meta_path = dir.path().join("raft_meta.json");
+
+        let committed_id = LogId::new(openraft::CommittedLeaderId::new(7, 2), 5);
+        let purged_id = LogId::new(openraft::CommittedLeaderId::new(4, 1), 2);
+        let vote = Vote::new(7, 2);
+        let mut logs = BTreeMap::new();
+        for idx in 3..=5u64 {
+            logs.insert(
+                idx,
+                Entry::<TypeConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(7, 2), idx),
+                    payload: EntryPayload::Blank,
+                },
+            );
+        }
+        let legacy = PersistedLogData {
+            vote: Some(vote),
+            committed: Some(committed_id),
+            last_purged: Some(purged_id),
+            logs,
+        };
+        std::fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        // Simulate crash right after writing `raft_log.wal` and BEFORE committing `raft_meta.json`.
+        std::fs::write(&wal_path, b"partial-or-prior-wal").unwrap();
+        assert!(!meta_path.exists());
+
+        let store = FileRaftLogStore::open(Some(dir.path())).unwrap();
+        let inner = store.inner.read();
+        assert_eq!(inner.vote, Some(vote));
+        assert_eq!(inner.committed, Some(committed_id));
+        assert_eq!(inner.last_purged, Some(purged_id));
+        assert_eq!(inner.logs.len(), 3);
+        assert!(meta_path.exists());
+        assert!(!legacy_path.exists());
     }
 }

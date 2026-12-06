@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.90"
@@ -90,6 +90,7 @@ rcgen = "0.13"
 # HTTP, CLI & observability
 axum = "0.8"
 clap = { version = "4.5", features = ["derive", "env"] }
+mimalloc = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 thiserror = "2.0"

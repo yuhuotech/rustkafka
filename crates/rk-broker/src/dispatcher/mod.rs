@@ -87,8 +87,10 @@ pub const SUPPORTED_APIS: &[ApiKey] = &[
     ApiKey::DescribeUserScramCredentials,
     ApiKey::AlterUserScramCredentials,
     ApiKey::DescribeQuorum,
+    ApiKey::UpdateFeatures,
     ApiKey::DescribeCluster,
     ApiKey::DescribeProducers,
+    ApiKey::UnregisterBroker,
     ApiKey::DescribeTransactions,
     ApiKey::ListTransactions,
     ApiKey::ConsumerGroupHeartbeat,
@@ -144,7 +146,9 @@ pub async fn dispatch_request(
     }
 
     let client_id = req.client_id.clone();
+    let api_key = req.api_key;
     let api_version = req.api_version;
+    let mut excluded_wait = std::time::Duration::ZERO;
 
     let res = match req.body {
         RequestBody::ApiVersions(_) => Ok(Some(ResponseBody::ApiVersions(
@@ -171,9 +175,10 @@ pub async fn dispatch_request(
             data::handle_produce(inner, conn, client_id.as_deref(), api_version, p).await
         }
         RequestBody::Fetch(f) => {
-            Ok(Some(ResponseBody::Fetch(
-                data::handle_fetch(inner, conn, client_id.as_deref(), api_version, f).await,
-            )))
+            let (resp, wait) =
+                data::handle_fetch(inner, conn, client_id.as_deref(), api_version, f).await;
+            excluded_wait = wait;
+            Ok(Some(ResponseBody::Fetch(resp)))
         }
         RequestBody::ListOffsets(l) => Ok(Some(ResponseBody::ListOffsets(
             data::handle_list_offsets(inner, conn, l),
@@ -182,7 +187,7 @@ pub async fn dispatch_request(
             data::handle_offset_for_leader_epoch(inner, conn, o),
         ))),
         RequestBody::DeleteRecords(d) => Ok(Some(ResponseBody::DeleteRecords(
-            data::handle_delete_records(inner, conn, d),
+            data::handle_delete_records(inner, conn, d).await,
         ))),
 
         // Consumer Groups (Classic + KIP-848)
@@ -235,7 +240,7 @@ pub async fn dispatch_request(
             share::handle_share_fetch(inner, conn, api_version, r).await,
         ))),
         RequestBody::ShareAcknowledge(r) => Ok(Some(ResponseBody::ShareAcknowledge(
-            share::handle_share_acknowledge(inner, conn, r),
+            share::handle_share_acknowledge(inner, conn, r).await,
         ))),
 
         // Transactions & Idempotency (EOS)
@@ -255,7 +260,7 @@ pub async fn dispatch_request(
             txn::handle_end_txn(inner, conn, api_version, r).await,
         ))),
         RequestBody::WriteTxnMarkers(r) => Ok(Some(ResponseBody::WriteTxnMarkers(
-            txn::handle_write_txn_markers(inner, conn, r),
+            txn::handle_write_txn_markers(inner, conn, r).await,
         ))),
         RequestBody::DescribeTransactions(r) => Ok(Some(ResponseBody::DescribeTransactions(
             txn::handle_describe_transactions(inner, conn, r),
@@ -344,20 +349,35 @@ pub async fn dispatch_request(
         RequestBody::DescribeDelegationToken(r) => Ok(Some(ResponseBody::DescribeDelegationToken(
             admin::handle_describe_delegation_token(inner, conn, r),
         ))),
-        RequestBody::ListClientMetricsResources(_) => Ok(Some(
+        RequestBody::ListClientMetricsResources(r) => Ok(Some(
             ResponseBody::ListClientMetricsResources(
-                admin::handle_list_client_metrics_resources(inner, conn),
+                admin::handle_list_client_metrics_resources(inner, conn, api_version, r),
             ),
         )),
+        RequestBody::UpdateFeatures(r) => Ok(Some(ResponseBody::UpdateFeatures(
+            admin::handle_update_features(inner, conn, api_version, r).await,
+        ))),
+        RequestBody::UnregisterBroker(r) => Ok(Some(ResponseBody::UnregisterBroker(
+            admin::handle_unregister_broker(inner, conn, r).await,
+        ))),
         other => Err(rk_common::RkError::kafka(
             ErrorCode::UnsupportedVersion,
             format!("API {:?} not enabled on broker", other.api_key()),
         )),
     };
 
+    let processing = start.elapsed().saturating_sub(excluded_wait);
     inner
         .metrics
-        .record_latency_us(start.elapsed().as_micros() as u64);
+        .record_latency_us(processing.as_micros() as u64);
+    if processing >= std::time::Duration::from_millis(200) {
+        tracing::warn!(
+            ?api_key,
+            api_version,
+            elapsed_ms = processing.as_millis() as u64,
+            "slow broker request"
+        );
+    }
     if res.is_err() {
         inner
             .metrics
@@ -617,15 +637,22 @@ async fn handle_describe_quorum(
     let nodes = meta
         .brokers
         .values()
-        .map(|b| Node {
-            node_id: b.node_id,
-            listeners: vec![Listener {
-                name: "CONTROLLER".into(),
-                host: b.host.clone(),
-                port: b.port as u16,
+        .map(|b| {
+            let (ctrl_host, ctrl_port) = b
+                .cluster_addr
+                .rsplit_once(':')
+                .and_then(|(h, p)| p.parse::<u16>().ok().map(|port| (h.to_string(), port)))
+                .unwrap_or_else(|| (b.host.clone(), b.port as u16));
+            Node {
+                node_id: b.node_id,
+                listeners: vec![Listener {
+                    name: "CONTROLLER".into(),
+                    host: ctrl_host,
+                    port: ctrl_port,
+                    ..Default::default()
+                }],
                 ..Default::default()
-            }],
-            ..Default::default()
+            }
         })
         .collect();
 

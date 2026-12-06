@@ -40,7 +40,7 @@ export interface SoakPoint {
 }
 
 export const GITHUB_REPO = 'https://github.com/yuhuotech/rustkafka';
-export const GITHUB_RELEASES = 'https://github.com/yuhuotech/rustkafka/releases/tag/v0.1.5';
+export const GITHUB_RELEASES = 'https://github.com/yuhuotech/rustkafka/releases/tag/v0.1.6';
 export const DOCS_TESTING_REPORT = `${GITHUB_REPO}/blob/main/docs/testing-report.md`;
 export const DOCS_READINESS_REVIEW = `${GITHUB_REPO}/blob/main/docs/production-readiness-review-2026-12-06.md`;
 export const DOCS_ARCHITECTURE = `${GITHUB_REPO}/blob/main/docs/architecture.md`;

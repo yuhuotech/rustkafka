@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rk_common::{ErrorCode, Offset, PartitionId, TimestampMs, TopicId, TopicPartition};
-use rk_metadata::ClusterMetadata;
+use rk_metadata::{ClusterMetadata, ReplicatedSharePartitionState};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -647,5 +647,130 @@ impl ShareGroupCoordinator {
             return ErrorCode::InvalidRecordState;
         };
         pstate.acknowledge(member_id, batches, now_ms)
+    }
+
+    /// Exports a durable snapshot of a Share Partition's state for Control Plane Raft persistence.
+    /// Ephemeral in-flight `Acquired` locks are encoded as `Available` (0) so a new leader/restarted
+    /// broker will redeliver unacknowledged records while preserving `delivery_counts`,
+    /// `start_offset`, `Acknowledged` (2), and `Archived` (3) terminal states.
+    pub fn export_partition_state(
+        &self,
+        group_id: &str,
+        tp: &TopicPartition,
+    ) -> Option<ReplicatedSharePartitionState> {
+        let pstate = self.groups.get(group_id)?.partitions.get(tp)?;
+        let record_states = pstate
+            .records
+            .iter()
+            .map(|(&off, st)| {
+                let code = match st {
+                    ShareRecordState::Available | ShareRecordState::Acquired { .. } => 0u8,
+                    ShareRecordState::Acknowledged => 2u8,
+                    ShareRecordState::Archived => 3u8,
+                };
+                (off, code)
+            })
+            .collect();
+        Some(ReplicatedSharePartitionState {
+            start_offset: pstate.start_offset,
+            next_acquire_offset: pstate.next_acquire_offset,
+            record_states,
+            delivery_counts: pstate.delivery_counts.clone(),
+            max_delivery_count: pstate.max_delivery_count,
+            lock_duration_ms: pstate.lock_duration_ms,
+        })
+    }
+
+    /// Hydrates durable Share Partition states replicated through Control Plane Raft on startup
+    /// or Controller failover.
+    pub fn import_replicated_states(
+        &mut self,
+        share_states: &BTreeMap<
+            String,
+            BTreeMap<String, BTreeMap<PartitionId, ReplicatedSharePartitionState>>,
+        >,
+    ) {
+        for (group_id, topics) in share_states {
+            let group = self
+                .groups
+                .entry(group_id.clone())
+                .or_insert_with(|| ShareGroup::new(group_id.clone()));
+            for (topic, parts) in topics {
+                for (&pid, rep) in parts {
+                    let tp = TopicPartition::new(topic, pid);
+                    // Only overwrite local partition state if absent or behind the replicated state
+                    // (avoid clobbering active in-memory acquisition locks during steady-state sync).
+                    let should_apply = match group.partitions.get(&tp) {
+                        None => true,
+                        Some(existing) => {
+                            let has_live_locks = existing
+                                .records
+                                .values()
+                                .any(|st| matches!(st, ShareRecordState::Acquired { .. }));
+                            !has_live_locks
+                                && (rep.start_offset > existing.start_offset
+                                    || rep.next_acquire_offset > existing.next_acquire_offset)
+                        }
+                    };
+                    if should_apply {
+                        let records = rep
+                            .record_states
+                            .iter()
+                            .map(|(&off, &code)| {
+                                let st = match code {
+                                    2 => ShareRecordState::Acknowledged,
+                                    3 => ShareRecordState::Archived,
+                                    _ => ShareRecordState::Available,
+                                };
+                                (off, st)
+                            })
+                            .collect();
+                        group.partitions.insert(
+                            tp,
+                            SharePartitionState {
+                                start_offset: rep.start_offset,
+                                next_acquire_offset: rep.next_acquire_offset,
+                                records,
+                                delivery_counts: rep.delivery_counts.clone(),
+                                max_delivery_count: rep.max_delivery_count.max(1),
+                                lock_duration_ms: rep.lock_duration_ms.max(10),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn initialize_partition_state(
+        &mut self,
+        group_id: &str,
+        tp: &TopicPartition,
+        start_offset: Offset,
+    ) {
+        let lock_ms = self.record_lock_duration_ms;
+        let max_dc = self.max_delivery_count;
+        let group = self
+            .groups
+            .entry(group_id.to_string())
+            .or_insert_with(|| ShareGroup::new(group_id.to_string()));
+        group
+            .partitions
+            .insert(tp.clone(), SharePartitionState::new(start_offset, lock_ms, max_dc));
+    }
+
+    pub fn read_partition_state(
+        &self,
+        group_id: &str,
+        tp: &TopicPartition,
+    ) -> Option<&SharePartitionState> {
+        self.groups.get(group_id)?.partitions.get(tp)
+    }
+
+    pub fn delete_partition_state(&mut self, group_id: &str, tp: &TopicPartition) -> bool {
+        if let Some(group) = self.groups.get_mut(group_id) {
+            return group.partitions.remove(tp).is_some();
+        }
+        false
     }
 }

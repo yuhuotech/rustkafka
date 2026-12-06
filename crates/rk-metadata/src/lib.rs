@@ -137,6 +137,20 @@ pub struct ReplicatedTxnRecord {
     pub last_update_ms: TimestampMs,
 }
 
+/// Durable KIP-932 Share Partition state replicated through Control Plane Raft.
+/// State codes per offset: 0 = Available, 2 = Acknowledged, 3 = Archived.
+/// Any ephemeral `Acquired` lock collapses back to `Available` on failover/restart while
+/// retaining `delivery_counts` and permanently completed `start_offset` / `Acknowledged` / `Archived`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedSharePartitionState {
+    pub start_offset: Offset,
+    pub next_acquire_offset: Offset,
+    pub record_states: BTreeMap<Offset, u8>,
+    pub delivery_counts: BTreeMap<Offset, i16>,
+    pub max_delivery_count: i16,
+    pub lock_duration_ms: i64,
+}
+
 /// Complete deterministic cluster metadata state replicated via Control Plane Raft.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterMetadata {
@@ -147,6 +161,12 @@ pub struct ClusterMetadata {
     pub topics: BTreeMap<String, TopicMetadata>,
     pub topic_id_to_name: HashMap<TopicId, String>,
     pub broker_configs: BTreeMap<NodeId, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub group_configs: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub client_metrics_configs: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub feature_versions: BTreeMap<String, i16>,
     pub acls: Vec<AclBinding>,
     pub scram_credentials: BTreeMap<String, BTreeMap<String, ScramCredentialRecord>>,
     pub client_quotas: Vec<ClientQuotaEntry>,
@@ -157,6 +177,9 @@ pub struct ClusterMetadata {
     pub group_offsets: BTreeMap<String, BTreeMap<String, BTreeMap<PartitionId, ReplicatedOffsetRecord>>>,
     #[serde(default)]
     pub transactions: BTreeMap<String, ReplicatedTxnRecord>,
+    #[serde(default)]
+    pub share_states:
+        BTreeMap<String, BTreeMap<String, BTreeMap<PartitionId, ReplicatedSharePartitionState>>>,
     pub next_producer_id: i64,
 }
 
@@ -176,6 +199,9 @@ impl ClusterMetadata {
             topics: BTreeMap::new(),
             topic_id_to_name: HashMap::new(),
             broker_configs: BTreeMap::new(),
+            group_configs: BTreeMap::new(),
+            client_metrics_configs: BTreeMap::new(),
+            feature_versions: BTreeMap::from([("metadata.version".to_string(), 20)]),
             acls: Vec::new(),
             scram_credentials: BTreeMap::new(),
             client_quotas: Vec::new(),
@@ -183,6 +209,7 @@ impl ClusterMetadata {
             remote_segments: BTreeMap::new(),
             group_offsets: BTreeMap::new(),
             transactions: BTreeMap::new(),
+            share_states: BTreeMap::new(),
             next_producer_id: 1000,
         }
     }
@@ -410,6 +437,15 @@ impl ClusterMetadata {
             MetadataCommand::DeleteTopic { name } => {
                 if let Some(removed) = self.topics.remove(&name) {
                     self.topic_id_to_name.remove(&removed.topic_id);
+                    // Purge topic-scoped remote segments, committed offsets, and share states
+                    // so recreating a topic with the same name never inherits stale generations.
+                    self.remote_segments.remove(&name);
+                    for gmap in self.group_offsets.values_mut() {
+                        gmap.remove(&name);
+                    }
+                    for smap in self.share_states.values_mut() {
+                        smap.remove(&name);
+                    }
                     MetadataApplyResult::Ok
                 } else {
                     MetadataApplyResult::Error(
@@ -421,6 +457,7 @@ impl ClusterMetadata {
             MetadataCommand::CreatePartitions {
                 topic,
                 new_total_count,
+                assignments,
             } => {
                 let (current_count, rf) = match self.topics.get(&topic) {
                     Some(t) => {
@@ -448,9 +485,54 @@ impl ClusterMetadata {
                         ),
                     );
                 }
-                let extra = match self.assign_replicas_rack_aware(new_total_count, rf) {
-                    Ok(a) => a,
-                    Err(e) => return MetadataApplyResult::Error(e.to_error_code(), e.to_string()),
+                let added_count = (new_total_count - current_count) as usize;
+                let extra: BTreeMap<PartitionId, Vec<NodeId>> = if let Some(manual) = assignments {
+                    if manual.len() != added_count {
+                        return MetadataApplyResult::Error(
+                            ErrorCode::InvalidReplicaAssignment,
+                            format!(
+                                "assignments count {} does not match added partitions {added_count}",
+                                manual.len()
+                            ),
+                        );
+                    }
+                    let mut map = BTreeMap::new();
+                    for (idx, replicas) in manual.into_iter().enumerate() {
+                        if replicas.len() != rf as usize {
+                            return MetadataApplyResult::Error(
+                                ErrorCode::InvalidReplicaAssignment,
+                                format!(
+                                    "assignment for partition {} has {} replicas, expected {rf}",
+                                    current_count + idx as i32,
+                                    replicas.len()
+                                ),
+                            );
+                        }
+                        let mut uniq = BTreeSet::new();
+                        for &bid in &replicas {
+                            if !self.brokers.contains_key(&bid) {
+                                return MetadataApplyResult::Error(
+                                    ErrorCode::InvalidReplicaAssignment,
+                                    format!("unknown broker id {bid} in partition assignment"),
+                                );
+                            }
+                            if !uniq.insert(bid) {
+                                return MetadataApplyResult::Error(
+                                    ErrorCode::InvalidReplicaAssignment,
+                                    format!("duplicate broker id {bid} in partition assignment"),
+                                );
+                            }
+                        }
+                        map.insert(current_count + idx as i32, replicas);
+                    }
+                    map
+                } else {
+                    match self.assign_replicas_rack_aware(new_total_count, rf) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            return MetadataApplyResult::Error(e.to_error_code(), e.to_string());
+                        }
+                    }
                 };
                 if let Some(t) = self.topics.get_mut(&topic) {
                     for pid in current_count..new_total_count {
@@ -902,6 +984,99 @@ impl ClusterMetadata {
                 self.transactions.insert(txn.transactional_id.clone(), txn);
                 MetadataApplyResult::Ok
             }
+            MetadataCommand::UpsertSharePartitionState {
+                group_id,
+                topic,
+                partition,
+                state,
+            } => {
+                self.share_states
+                    .entry(group_id)
+                    .or_default()
+                    .entry(topic)
+                    .or_default()
+                    .insert(partition, state);
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::DeleteSharePartitionState {
+                group_id,
+                topic,
+                partition,
+            } => {
+                if let Some(tmap) = self.share_states.get_mut(&group_id) {
+                    if let Some(pmap) = tmap.get_mut(&topic) {
+                        pmap.remove(&partition);
+                        if pmap.is_empty() {
+                            tmap.remove(&topic);
+                        }
+                    }
+                    if tmap.is_empty() {
+                        self.share_states.remove(&group_id);
+                    }
+                }
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::UnregisterBroker { node_id } => {
+                let Some(b) = self.brokers.get(&node_id) else {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::BrokerIdNotRegistered,
+                        format!("broker {node_id} not registered"),
+                    );
+                };
+                if !b.fenced {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidRequest,
+                        format!("broker {node_id} is still active/unfenced; fence before unregistering"),
+                    );
+                }
+                self.brokers.remove(&node_id);
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::UpdateFeature { name, max_version } => {
+                if name.is_empty() {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidRequest,
+                        "feature name cannot be empty".into(),
+                    );
+                }
+                if max_version <= 0 {
+                    self.feature_versions.remove(&name);
+                } else {
+                    self.feature_versions.insert(name, max_version);
+                }
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::UpdateGroupConfigs {
+                group_id,
+                updates,
+                deletes,
+            } => {
+                let entry = self.group_configs.entry(group_id).or_default();
+                for (k, v) in updates {
+                    entry.insert(k, v);
+                }
+                for k in deletes {
+                    entry.remove(&k);
+                }
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::UpdateClientMetricsConfigs {
+                resource_name,
+                updates,
+                deletes,
+            } => {
+                let entry = self
+                    .client_metrics_configs
+                    .entry(resource_name)
+                    .or_default();
+                for (k, v) in updates {
+                    entry.insert(k, v);
+                }
+                for k in deletes {
+                    entry.remove(&k);
+                }
+                MetadataApplyResult::Ok
+            }
         }
     }
 }
@@ -943,6 +1118,8 @@ pub enum MetadataCommand {
     CreatePartitions {
         topic: String,
         new_total_count: i32,
+        #[serde(default)]
+        assignments: Option<Vec<Vec<NodeId>>>,
     },
     AlterPartition {
         topic: String,
@@ -1020,6 +1197,34 @@ pub enum MetadataCommand {
         group_id: String,
     },
     UpsertTransaction(ReplicatedTxnRecord),
+    UpsertSharePartitionState {
+        group_id: String,
+        topic: String,
+        partition: PartitionId,
+        state: ReplicatedSharePartitionState,
+    },
+    DeleteSharePartitionState {
+        group_id: String,
+        topic: String,
+        partition: PartitionId,
+    },
+    UnregisterBroker {
+        node_id: NodeId,
+    },
+    UpdateFeature {
+        name: String,
+        max_version: i16,
+    },
+    UpdateGroupConfigs {
+        group_id: String,
+        updates: BTreeMap<String, String>,
+        deletes: Vec<String>,
+    },
+    UpdateClientMetricsConfigs {
+        resource_name: String,
+        updates: BTreeMap<String, String>,
+        deletes: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1153,6 +1358,7 @@ mod tests {
             meta.apply(MetadataCommand::CreatePartitions {
                 topic: "orders".into(),
                 new_total_count: 5,
+                assignments: None,
             }),
             MetadataApplyResult::Ok
         );

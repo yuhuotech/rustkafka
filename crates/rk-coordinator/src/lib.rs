@@ -14,7 +14,7 @@ pub use share::{
     ShareAckType, ShareGroup, ShareGroupCoordinator, ShareGroupMember, ShareHeartbeatInput,
     ShareHeartbeatOutput, SharePartitionState, ShareRecordState,
 };
-pub use transaction::{EndTxnPlan, TransactionCoordinator, TxnMetadata, TxnState};
+pub use transaction::{EndTxnPlan, InitProducerAction, TransactionCoordinator, TxnMetadata, TxnState};
 
 #[cfg(test)]
 mod tests {
@@ -514,5 +514,151 @@ mod tests {
         );
         assert!(sc.acquire_records("workers", &m2, &tp, 0, 6, 10, 2700).is_empty());
         assert_eq!(sc.describe_group("workers").unwrap().partitions[&tp].start_offset, 6);
+    }
+
+    #[test]
+    fn classic_group_expiry_isolated_and_kip848_hard_exit_rebalances() {
+        let mut meta = ClusterMetadata::new("exp-test");
+        meta.apply(MetadataCommand::RegisterBroker(BrokerInfo {
+            node_id: 1,
+            host: "127.0.0.1".into(),
+            port: 9092,
+            cluster_addr: "127.0.0.1:9093".into(),
+            rack: None,
+            epoch: 1,
+            fenced: false,
+            last_heartbeat_ms: 1000,
+        }));
+        meta.apply(MetadataCommand::CreateTopic {
+            name: "events".into(),
+            topic_id: Uuid::new_v4(),
+            num_partitions: 4,
+            replication_factor: 1,
+            manual_assignments: None,
+            configs: BTreeMap::new(),
+            is_internal: false,
+        });
+
+        let mut coord = GroupCoordinator::new(1000, 60_000);
+        // Classic group A (stale member) + Classic group B (healthy member with fresh heartbeat)
+        let a_join = coord.join_group(JoinGroupInput {
+            group_id: "classic-a".into(),
+            member_id: "m-a1".into(),
+            group_instance_id: None,
+            client_id: "c".into(),
+            client_host: "127.0.0.1".into(),
+            session_timeout_ms: 2000,
+            rebalance_timeout_ms: 2000,
+            protocol_type: "consumer".into(),
+            protocols: vec![("range".into(), Bytes::from_static(b"a"))],
+            require_known_member_id: false,
+            now_ms: 1000,
+        });
+        assert_eq!(a_join.error_code, ErrorCode::None);
+        coord
+            .sync_group(
+                "classic-a",
+                a_join.generation_id,
+                &a_join.member_id,
+                vec![(a_join.member_id.clone(), Bytes::from_static(b"assign"))],
+            )
+            .unwrap();
+
+        let b_join = coord.join_group(JoinGroupInput {
+            group_id: "classic-b".into(),
+            member_id: "m-b1".into(),
+            group_instance_id: None,
+            client_id: "c".into(),
+            client_host: "127.0.0.1".into(),
+            session_timeout_ms: 5000,
+            rebalance_timeout_ms: 5000,
+            protocol_type: "consumer".into(),
+            protocols: vec![("range".into(), Bytes::from_static(b"b"))],
+            require_known_member_id: false,
+            now_ms: 1000,
+        });
+        assert_eq!(b_join.error_code, ErrorCode::None);
+        coord
+            .sync_group(
+                "classic-b",
+                b_join.generation_id,
+                &b_join.member_id,
+                vec![(b_join.member_id.clone(), Bytes::from_static(b"assign"))],
+            )
+            .unwrap();
+        // Refresh healthy classic-b heartbeat at t=4000
+        assert_eq!(
+            coord.heartbeat("classic-b", b_join.generation_id, &b_join.member_id, None, 4000),
+            ErrorCode::None
+        );
+
+        // KIP-848 group with two members: m1 stops heartbeating, m2 stays alive
+        let k1 = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "kip848-g".into(),
+                member_id: "k1".into(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                rebalance_timeout_ms: 2000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1000,
+            },
+            &meta,
+        );
+        assert_eq!(k1.error_code, ErrorCode::None);
+        let k2 = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "kip848-g".into(),
+                member_id: "k2".into(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                rebalance_timeout_ms: 2000,
+                subscribed_topic_names: Some(vec!["events".into()]),
+                server_assignor: Some("uniform".into()),
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1000,
+            },
+            &meta,
+        );
+        assert_eq!(k2.error_code, ErrorCode::None);
+        // k2 sends fresh heartbeat at t=4000; k1 vanished at t=1000
+        let k2_hb = coord.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "kip848-g".into(),
+                member_id: "k2".into(),
+                member_epoch: k2.member_epoch,
+                instance_id: None,
+                rack_id: None,
+                rebalance_timeout_ms: 2000,
+                subscribed_topic_names: None,
+                server_assignor: Some("uniform".into()),
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 4000,
+            },
+            &meta,
+        );
+        assert_eq!(k2_hb.error_code, ErrorCode::None);
+
+        let expired = coord.expire_timed_out_members_with_metadata(4500, &meta, 5000);
+        assert_eq!(expired, 2); // classic-a m-a1 + kip848-g k1
+        assert_eq!(coord.describe_classic_group("classic-a").unwrap().state, GroupState::Empty);
+        // Healthy classic-b MUST remain Stable (not contaminated by classic-a expiry)
+        assert_eq!(coord.describe_classic_group("classic-b").unwrap().state, GroupState::Stable);
+        // KIP-848 group evicted k1 and reassigned all 4 partitions to surviving k2
+        let g848 = coord.describe_kip848_group("kip848-g").unwrap();
+        assert_eq!(g848.members.len(), 1);
+        let k2_parts: usize = g848.members["k2"]
+            .assigned_partitions
+            .values()
+            .map(Vec::len)
+            .sum();
+        assert_eq!(k2_parts, 4);
     }
 }

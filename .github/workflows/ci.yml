@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: Rust Clippy, Tests & Release Smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
+      - name: Run Clippy (-D warnings)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run full workspace unit, persistence, failover & security tests
+        run: cargo test --workspace --locked
+      - name: Build release binary & run doctor smoke test
+        run: |
+          cargo build --release --locked --bin rustkafka
+          ./target/release/rustkafka --version
+          ./target/release/rustkafka doctor
+      - name: Run Python & Node.js client compatibility suites against release binary
+        run: |
+          set -euo pipefail
+          python3 -m venv tests/compat/python/.venv
+          tests/compat/python/.venv/bin/pip install -q -r tests/compat/python/requirements.txt
+          (cd tests/compat/node && npm ci --no-audit --no-fund)
+          SKIP_BUILD=1 TARGETS=rustkafka SUITES="python python-ng node" bash tests/compat/run_matrix.sh
+
+  website-check:
+    name: Official Website Build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: "website/package-lock.json"
+      - name: Install & build website
+        working-directory: website
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build

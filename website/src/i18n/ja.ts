@@ -18,7 +18,7 @@ export const ja: Dictionary = {
     themeLight: 'ライトモードへ切替',
   },
   hero: {
-    badge: 'v0.1.5 リリース · 100% Safe Rust · Apache-2.0',
+    badge: 'v0.1.6 リリース · 100% Safe Rust · Apache-2.0',
     headlineLine1: 'Kafka プロトコル完全互換。',
     headlineAccent: 'JVM 不要、3 ms 起動。',
     subtitle:
@@ -148,10 +148,10 @@ export const ja: Dictionary = {
       cli:
         '10 ms 起動のネイティブ CLI で環境診断、トピック・消費グループ運用、Quorum 確認、負荷試験を完結。',
     },
-    binariesTitle: 'クロスプラットフォーム公式バイナリ（v0.1.5）',
+    binariesTitle: 'クロスプラットフォーム公式バイナリ（v0.1.6）',
     binariesSub:
       'Linux glibc、完全静的リンクの Linux musl（Alpine/scratch 向け）、macOS、Windows 用アーカイブを SHA256SUMS 付きで配布。',
-    downloadBtn: 'v0.1.5 をダウンロード',
+    downloadBtn: 'v0.1.6 をダウンロード',
   },
   console: {
     eyebrow: '内蔵 Web 管理コンソール',
@@ -259,7 +259,7 @@ export const ja: Dictionary = {
       '14 のモジュラー Crate によるデュアルプレーン Raft + ISR、原子的クラッシュ復旧、KIP-405 階層化ストレージ、ゼロトラスト暗号通信。',
     diagram: {
       clients: '標準 Kafka クライアント（Java · Go · Python · Rust · Node · Flink · Spark · kcat）',
-      brokerPlane: 'rk-broker · 60 Kafka API · 全 API ACL & クォータ · Purgatory ロングポーリング',
+      brokerPlane: 'rk-broker · 62 Kafka API · 全 API ACL & クォータ · Purgatory ロングポーリング',
       controlPlane: '制御面 · OpenRaft Quorum · CRC32C Fsync WAL · KIP-455 3 段階安全再配置',
       dataPlane: 'データ面 · Epoch 隔離 ISR / ELR · acks=all + min.insync.replicas · クロスノード EOS',
       storagePlane: 'rk-storage · ネイティブ RecordBatch v2 · 5 圧縮 · 非破壊コンパクション · S3 SigV4',
@@ -268,13 +268,13 @@ export const ja: Dictionary = {
     cards: {
       safeRustTitle: '100% Safe Rust & 原子リカバリ',
       safeRustDesc:
-        'ワークスペース全体で #![forbid(unsafe_code)]。log-start-offset の原子永続化、再起動時の ProducerState / LSO 完全再構築、破損セグメントの無言切り捨て防止と隔離を実装。',
+        'ワークスペース全体で #![forbid(unsafe_code)]。TopicId 世代分離、log-start-offset / HW の原子永続化、再起動時の ProducerState / LSO 完全再構築、破損セグメント隔離を実装。',
       protocolTitle: 'Schema 駆動 Kafka プロトコル互換',
       protocolDesc:
-        '公式 186 件の JSON Schema から型安全なコーデックを自動生成。60 API、RecordBatch v0/v1/v2 変換、KIP-848、KIP-932 Share Groups に対応。',
+        '公式 186 件の JSON Schema から型安全なコーデックを自動生成。62 API（Kafka 4.4 ListConfigResources v0–v1・UpdateFeatures・UnregisterBroker 含む）、RecordBatch v0/v1/v2 変換、Classic + KIP-848、Raft 永続化 KIP-932 Share Groups に対応。',
       eosTitle: 'EOS トランザクション & 厳格合意',
       eosDesc:
-        'べき等性、再実行可能な Prepare* 復旧、世代・メンバー検証付きの Raft 優先 OffsetCommit、KIP-455 3 段階再配置、コールドリード read_committed を実装。',
+        'べき等性、引継ぎフェンシングと進行中タイムアウト自動中止、マルチレプリカ marker の HW 複製待機、LSO 境界コンパクションと冷読、Topic 単位 ACL 付き Raft 優先 OffsetCommit、KIP-455 3 段階再配置を実装。',
       tieredTitle: 'KIP-405 階層化ストレージ（ネイティブ S3）',
       tieredDesc:
         '重量級 SDK 不要の純 Rust AWS SigV4 S3 & ローカル冷層バックエンド。封存セグメントを自動オフロードし、offset 0 から透過的に読み戻し。',
@@ -310,18 +310,18 @@ export const ja: Dictionary = {
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + リモート JWKS & aud 検証', status: 'PASS' },
       { name: 'Kafka 4.1.1 KafkaShareConsumer', detail: 'KIP-932 v1 並列取得、ACCEPT / RELEASE / REJECT', status: 'PASS' },
     ],
-    maturityTitle: '透明性のある開発状況（v0.1.5）',
-    maturityDesc: '実測検証レポートと本番導入レビュー監査結果の両方をオープンに公開しています。',
+    maturityTitle: '透明性のある開発状況（v0.1.6）',
+    maturityDesc: '実測検証レポートおよび初回・再監査の是正結果をオープンに公開しています。',
     maturityDone:
-      'v0.1.5 完了項目：監査 P0 全 9 件（再起動起点/未完了トランザクション隔離、クロスノード EndTxn、Raft 優先 OffsetCommit、3 段階安全再配置、fsync Raft WAL、冷読隔離、HTTP/ACL 強化、ノード間 mTLS+SASL）と 79 件のテスト合格。',
+      'v0.1.6 完了項目：監査・再監査のローカル再現可能な P0/P1 全件（3 ノード DeleteRecords 切替保持、TopicId 分離、トランザクション引継ぎ/タイムアウト・marker HW 待機、LSO 境界コンパクション/退避、KIP-101 截断、Raft WAL 原子移行、OffsetCommit Topic ACL、HTTP リーダールーティング書込み、API 74 v0–v1 等 62 API、Share グループ Raft 永続化、CI 多言語互換ゲート）を解決し、94 件のテストと 7 クライアント群すべて合格。',
     maturityNext:
-      'ロードマップ継続項目：Kafka 4.0–4.4 残余 API・v1 ListConfigResources、Share Group 永続化、複数物理機での 72 時間耐久および移行ランブック整備。',
+      'ロードマップ継続項目：Kafka 4.0–4.4 残余 15 API と上位バージョン拡張、複数物理機 3 障害ドメインでの RF=3 72 時間耐久・電源断検証および既存 Kafka 移行ランブック整備。',
     readReview: '本番導入レビューを読む',
   },
   footer: {
     ctaTitle: '3 ミリ秒で、JVM レスのストリーミングを開始。',
     ctaSub: 'Linux / macOS / Windows 向け静的バイナリをダウンロードするか、Cargo でソースからビルドできます。',
-    ctaDownload: 'v0.1.5 をダウンロード',
+    ctaDownload: 'v0.1.6 をダウンロード',
     ctaStar: 'GitHub で見る',
     tagline: '100% Safe Rust 製の Kafka 互換分散イベントストリーミング基盤。JVM 不要・単一バイナリ・Web コンソール内蔵。',
     docsHeading: 'ドキュメント',
@@ -330,7 +330,7 @@ export const ja: Dictionary = {
     linkOps: 'デプロイ & HA ガイド',
     linkTesting: 'テスト & ベンチマーク報告',
     linkReview: '本番導入レビュー',
-    linkReleases: 'GitHub Releases (v0.1.5)',
+    linkReleases: 'GitHub Releases (v0.1.6)',
     linkIssues: 'Issues & ディスカッション',
     linkLicense: 'Apache-2.0 ライセンス',
     copyright: 'RustKafka · Apache License 2.0 オープンソース',

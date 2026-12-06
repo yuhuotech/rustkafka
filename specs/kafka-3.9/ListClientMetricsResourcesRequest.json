@@ -18,9 +18,11 @@
   "type": "request",
   "listeners": ["broker"],
   "name": "ListClientMetricsResourcesRequest",
-  "validVersions": "0",
+  "validVersions": "0-1",
   "flexibleVersions": "0+",
   "fields": [
+    { "name": "ResourceTypes", "type": "[]int8", "versions": "1+",
+      "about": "The list of resource type. If the list is empty, it uses default supported config resource types." }
   ]
 }
   

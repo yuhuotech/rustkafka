@@ -107,7 +107,7 @@ export function ConsoleShowcase() {
               <div className="console-brand">
                 <img src="/logo-dark.svg" alt="" width={20} height={22} />
                 <span className="console-brand-name">RustKafka</span>
-                <span className="console-ver mono">v0.1.5</span>
+                <span className="console-ver mono">v0.1.6</span>
               </div>
 
               <div className="console-nav-group">{t.console.sidebar.cluster}</div>

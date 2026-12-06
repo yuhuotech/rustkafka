@@ -15,7 +15,7 @@ export function Architecture() {
       icon: FileCode2,
       title: t.architecture.cards.protocolTitle,
       desc: t.architecture.cards.protocolDesc,
-      tag: '186 Schemas · 60 APIs',
+      tag: '186 Schemas · 62 APIs',
     },
     {
       icon: Cpu,

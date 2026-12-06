@@ -981,31 +981,78 @@ impl GroupCoordinator {
     }
 
     pub fn expire_timed_out_members(&mut self, now_ms: TimestampMs) -> usize {
-        let mut expired = 0usize;
+        self.expire_classic_members(now_ms)
+    }
+
+    /// Expires timed-out members across BOTH Classic groups (strictly isolated per group) and
+    /// KIP-848 consumer groups (removing crashed members and recomputing partition assignments).
+    pub fn expire_timed_out_members_with_metadata(
+        &mut self,
+        now_ms: TimestampMs,
+        metadata: &ClusterMetadata,
+        kip848_session_timeout_ms: i64,
+    ) -> usize {
+        let mut total_expired = self.expire_classic_members(now_ms);
+        let default_timeout = kip848_session_timeout_ms.max(1000);
+        for group in self.kip848_groups.values_mut() {
+            let dead: Vec<String> = group
+                .members
+                .iter()
+                .filter(|(_, m)| {
+                    let limit = if m.rebalance_timeout_ms > 0 {
+                        i64::from(m.rebalance_timeout_ms).min(default_timeout)
+                    } else {
+                        default_timeout
+                    };
+                    now_ms.saturating_sub(m.last_heartbeat_ms) > limit
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut group_expired = 0usize;
+            for mid in dead {
+                if group.members.remove(&mid).is_some() {
+                    group_expired += 1;
+                }
+            }
+            if group_expired > 0 {
+                group.group_epoch += 1;
+                recompute_kip848_assignments(group, metadata);
+                total_expired += group_expired;
+            }
+        }
+        total_expired
+    }
+
+    fn expire_classic_members(&mut self, now_ms: TimestampMs) -> usize {
+        let mut total_expired = 0usize;
         for group in self.classic_groups.values_mut() {
             let dead: Vec<String> = group
                 .members
                 .iter()
-                .filter(|(_, m)| now_ms.saturating_sub(m.last_heartbeat_ms) > i64::from(m.session_timeout_ms))
+                .filter(|(_, m)| {
+                    now_ms.saturating_sub(m.last_heartbeat_ms) > i64::from(m.session_timeout_ms)
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
+            let mut group_expired = 0usize;
             for mid in dead {
                 if let Some(m) = group.members.remove(&mid) {
                     if let Some(inst) = m.group_instance_id {
                         group.static_members.remove(&inst);
                     }
-                    expired += 1;
+                    group_expired += 1;
                 }
             }
-            if expired > 0 {
+            if group_expired > 0 {
                 group.state = if group.members.is_empty() {
                     GroupState::Empty
                 } else {
                     GroupState::PreparingRebalance
                 };
+                total_expired += group_expired;
             }
         }
-        expired
+        total_expired
     }
 
     /// KIP-848 Server-Side ConsumerGroupHeartbeat handler with Uniform & Range assignors.

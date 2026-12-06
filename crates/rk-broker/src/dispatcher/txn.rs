@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rk_common::{ErrorCode, RkError, RkResult, TopicPartition};
-use rk_coordinator::{CommittedOffset, EndTxnPlan};
+use rk_coordinator::{CommittedOffset, EndTxnPlan, InitProducerAction};
 use rk_metadata::{MetadataApplyResult, MetadataCommand, ReplicatedOffsetRecord};
 use rk_protocol::{RequestBody, ResponseBody, build_txn_control_batch};
 use rk_replication::LeaderReplicaState;
@@ -48,6 +49,7 @@ use rk_storage::AbortedTxn;
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
+use crate::purgatory::Purgatory;
 
 fn txn_allowed(inner: &BrokerInner, conn: &ConnectionContext, tid: &str, op: i8) -> bool {
     let meta = inner.metadata_cache.load();
@@ -69,6 +71,13 @@ fn map_txn_error_code(err: ErrorCode, api_version: i16, min_fenced_version: i16)
     } else {
         err.code()
     }
+}
+
+pub(crate) async fn replicate_txn_state_pub(
+    inner: &Arc<BrokerInner>,
+    transactional_id: &str,
+) -> RkResult<()> {
+    replicate_txn_state(inner, transactional_id).await
 }
 
 async fn replicate_txn_state(inner: &Arc<BrokerInner>, transactional_id: &str) -> RkResult<()> {
@@ -130,41 +139,99 @@ pub async fn handle_init_producer_id(
         };
     }
 
-    let init_res = inner.txn_coordinator.write().init_producer_id(
-        req.transactional_id.as_deref(),
-        req.transaction_timeout_ms,
-        req.producer_id,
-        req.producer_epoch,
-        now_ms,
-    );
-    match init_res {
-        Ok((pid, epoch)) => {
-            if let Some(tid) = req.transactional_id.as_deref()
-                && let Err(err) = replicate_txn_state(inner, tid).await
-            {
+    // For an existing transactional_id with an Ongoing/Prepare* transaction, fence the prior
+    // producer and durably complete all Abort/Commit markers BEFORE issuing a new epoch.
+    for _ in 0..2 {
+        let (action, coord_epoch) = {
+            let mut tc = inner.txn_coordinator.write();
+            let act = tc.prepare_init_producer_id(
+                req.transactional_id.as_deref(),
+                req.transaction_timeout_ms,
+                req.producer_id,
+                req.producer_epoch,
+                now_ms,
+            );
+            (act, tc.coordinator_epoch())
+        };
+        match action {
+            Ok(InitProducerAction::Ready {
+                producer_id: pid,
+                producer_epoch: epoch,
+            }) => {
+                if let Some(tid) = req.transactional_id.as_deref()
+                    && let Err(err) = replicate_txn_state(inner, tid).await
+                {
+                    return InitProducerIdResponse {
+                        throttle_time_ms: 0,
+                        error_code: err.to_error_code().code(),
+                        producer_id: -1,
+                        producer_epoch: -1,
+                        ..Default::default()
+                    };
+                }
                 return InitProducerIdResponse {
                     throttle_time_ms: 0,
-                    error_code: err.to_error_code().code(),
+                    error_code: ErrorCode::None.code(),
+                    producer_id: pid,
+                    producer_epoch: epoch,
+                    ..Default::default()
+                };
+            }
+            Ok(InitProducerAction::FinishPending {
+                plan,
+                newly_prepared_abort,
+                previous_epoch,
+            }) => {
+                let tid = req.transactional_id.as_deref().unwrap_or_default();
+                if newly_prepared_abort
+                    && let Err(err) = replicate_txn_state(inner, tid).await
+                {
+                    inner
+                        .txn_coordinator
+                        .write()
+                        .rollback_fenced_abort(tid, previous_epoch);
+                    return InitProducerIdResponse {
+                        throttle_time_ms: 0,
+                        error_code: err.to_error_code().code(),
+                        producer_id: -1,
+                        producer_epoch: -1,
+                        ..Default::default()
+                    };
+                }
+                if let Err(err) = execute_end_txn_plan(inner, tid, plan, coord_epoch, now_ms).await
+                {
+                    tracing::warn!(
+                        transactional_id = %tid,
+                        %err,
+                        "InitProducerId takeover abort incomplete; asking client to retry"
+                    );
+                    return InitProducerIdResponse {
+                        throttle_time_ms: 0,
+                        error_code: ErrorCode::ConcurrentTransactions.code(),
+                        producer_id: -1,
+                        producer_epoch: -1,
+                        ..Default::default()
+                    };
+                }
+            }
+            Err(e) => {
+                return InitProducerIdResponse {
+                    throttle_time_ms: 0,
+                    error_code: e.to_error_code().code(),
                     producer_id: -1,
                     producer_epoch: -1,
                     ..Default::default()
                 };
             }
-            InitProducerIdResponse {
-                throttle_time_ms: 0,
-                error_code: ErrorCode::None.code(),
-                producer_id: pid,
-                producer_epoch: epoch,
-                ..Default::default()
-            }
         }
-        Err(e) => InitProducerIdResponse {
-            throttle_time_ms: 0,
-            error_code: e.to_error_code().code(),
-            producer_id: -1,
-            producer_epoch: -1,
-            ..Default::default()
-        },
+    }
+
+    InitProducerIdResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::ConcurrentTransactions.code(),
+        producer_id: -1,
+        producer_epoch: -1,
+        ..Default::default()
     }
 }
 
@@ -656,10 +723,10 @@ pub async fn execute_end_txn_plan(
     let mut last_err: Option<RkError> = None;
 
     for tp in &plan.partitions {
-        let Some(pmeta) = meta
+        let Some((tmeta, pmeta)) = meta
             .topics
             .get(&tp.topic)
-            .and_then(|t| t.partitions.get(&tp.partition))
+            .and_then(|t| t.partitions.get(&tp.partition).map(|p| (t, p)))
         else {
             // Topic/partition was deleted; no marker needed.
             inner
@@ -679,17 +746,26 @@ pub async fn execute_end_txn_plan(
             continue;
         }
         if leader_id == inner.config.node_id {
+            let min_isr = tmeta
+                .configs
+                .get("min.insync.replicas")
+                .and_then(|v| v.parse::<i16>().ok())
+                .unwrap_or(inner.config.defaults.min_insync_replicas);
             match write_marker_to_partition(
                 inner,
                 tp,
+                Some(tmeta.topic_id),
                 pmeta,
+                min_isr,
                 leader_epoch,
                 plan.producer_id,
                 plan.producer_epoch,
                 coord_epoch,
                 plan.is_commit,
                 now_ms,
-            ) {
+            )
+            .await
+            {
                 Ok(()) => {
                     inner
                         .txn_coordinator
@@ -884,11 +960,12 @@ pub async fn execute_end_txn_plan(
     Ok(())
 }
 
-pub fn handle_write_txn_markers(
+pub async fn handle_write_txn_markers(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     req: WriteTxnMarkersRequest,
 ) -> WriteTxnMarkersResponse {
+    inner.sync_coordinators_if_needed();
     let now_ms = inner.clock.now_ms();
     let meta = inner.metadata_cache.load();
     let cluster_ok = inner.authorizer.is_allowed(
@@ -917,26 +994,37 @@ pub fn handle_write_txn_markers(
                 let code = match meta
                     .topics
                     .get(&t.name)
-                    .and_then(|tm| tm.partitions.get(&pid))
+                    .and_then(|tm| tm.partitions.get(&pid).map(|pm| (tm, pm)))
                 {
                     None => ErrorCode::UnknownTopicOrPartition.code(),
-                    Some(pmeta) if pmeta.leader != inner.config.node_id => {
+                    Some((_, pmeta)) if pmeta.leader != inner.config.node_id => {
                         ErrorCode::NotLeaderOrFollower.code()
                     }
-                    Some(pmeta) => match write_marker_to_partition(
-                        inner,
-                        &tp,
-                        pmeta,
-                        pmeta.leader_epoch,
-                        m.producer_id,
-                        m.producer_epoch,
-                        m.coordinator_epoch,
-                        m.transaction_result,
-                        now_ms,
-                    ) {
-                        Ok(()) => ErrorCode::None.code(),
-                        Err(e) => e.to_error_code().code(),
-                    },
+                    Some((tmeta, pmeta)) => {
+                        let min_isr = tmeta
+                            .configs
+                            .get("min.insync.replicas")
+                            .and_then(|v| v.parse::<i16>().ok())
+                            .unwrap_or(inner.config.defaults.min_insync_replicas);
+                        match write_marker_to_partition(
+                            inner,
+                            &tp,
+                            Some(tmeta.topic_id),
+                            pmeta,
+                            min_isr,
+                            pmeta.leader_epoch,
+                            m.producer_id,
+                            m.producer_epoch,
+                            m.coordinator_epoch,
+                            m.transaction_result,
+                            now_ms,
+                        )
+                        .await
+                        {
+                            Ok(()) => ErrorCode::None.code(),
+                            Err(e) => e.to_error_code().code(),
+                        }
+                    }
                 };
                 part_res.push(WritableTxnMarkerPartitionResult {
                     partition_index: pid,
@@ -963,10 +1051,12 @@ pub fn handle_write_txn_markers(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_marker_to_partition(
+async fn write_marker_to_partition(
     inner: &Arc<BrokerInner>,
     tp: &TopicPartition,
+    topic_id: Option<rk_common::TopicId>,
     pmeta: &rk_metadata::PartitionMetadata,
+    min_isr: i16,
     leader_epoch: i32,
     producer_id: i64,
     producer_epoch: i16,
@@ -974,36 +1064,107 @@ fn write_marker_to_partition(
     is_commit: bool,
     now_ms: i64,
 ) -> RkResult<()> {
-    let log_arc = inner.storage.get_or_create_partition(tp)?;
-    let mut log = log_arc.write();
-    let next_offset = log.log_end_offset();
-    let marker = build_txn_control_batch(
-        next_offset,
-        leader_epoch,
-        now_ms,
-        producer_id,
-        producer_epoch,
-        coordinator_epoch,
-        is_commit,
-    )?;
+    let single_replica = pmeta.replicas.len() <= 1;
+    let effective_min_isr = if single_replica { 1 } else { min_isr.max(1) };
+    if (pmeta.isr.len() as i16) < effective_min_isr {
+        return Err(RkError::kafka(
+            ErrorCode::NotEnoughReplicas,
+            format!(
+                "ISR size {} below min.insync.replicas {effective_min_isr} for marker write on {tp}",
+                pmeta.isr.len()
+            ),
+        ));
+    }
+
+    let log_arc = inner.get_or_create_topic_partition(tp, topic_id)?;
     let single_isr = pmeta.isr.len() <= 1;
-    let ar = log.append_raw(marker, leader_epoch, now_ms, single_isr)?;
-    if single_isr {
-        log.set_high_watermark(ar.next_offset);
-    } else {
-        let mut lst = inner
-            .leader_states
-            .entry(tp.clone())
-            .or_insert_with(|| LeaderReplicaState::from_metadata(pmeta, ar.base_offset, now_ms));
-        let new_hw = lst.update_leader_leo(ar.next_offset);
-        log.set_high_watermark(new_hw);
+    let (next_offset, target_hw) = {
+        let mut log = log_arc.write();
+        let next_offset = log.log_end_offset();
+        let marker = build_txn_control_batch(
+            next_offset,
+            leader_epoch,
+            now_ms,
+            producer_id,
+            producer_epoch,
+            coordinator_epoch,
+            is_commit,
+        )?;
+        let ar = log.append_raw(marker, leader_epoch, now_ms, single_isr)?;
+        if single_isr {
+            log.set_high_watermark(ar.next_offset);
+        } else {
+            let mut lst = inner
+                .leader_states
+                .entry(tp.clone())
+                .or_insert_with(|| LeaderReplicaState::from_metadata(pmeta, ar.base_offset, now_ms));
+            lst.sync_metadata(pmeta, now_ms);
+            let new_hw = lst.update_leader_leo(ar.next_offset);
+            log.set_high_watermark(new_hw);
+        }
+        (next_offset, ar.next_offset)
+    };
+    inner.purgatory.notify_new_data(tp);
+
+    // For multi-replica partitions, wait until the marker is durably replicated past HW across
+    // at least `min.insync.replicas` BEFORE marking the transaction complete on this partition.
+    if !single_replica && !single_isr {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let latest_meta = inner.metadata_cache.load();
+            let Some(cur_pm) = latest_meta
+                .topics
+                .get(&tp.topic)
+                .and_then(|t| t.partitions.get(&tp.partition))
+            else {
+                return Err(RkError::kafka(
+                    ErrorCode::UnknownTopicOrPartition,
+                    format!("partition {tp} disappeared during marker replication"),
+                ));
+            };
+            if cur_pm.leader != inner.config.node_id {
+                return Err(RkError::kafka(
+                    ErrorCode::NotLeaderOrFollower,
+                    format!("lost leadership on {tp} before marker replicated"),
+                ));
+            }
+            if (cur_pm.isr.len() as i16) < effective_min_isr {
+                return Err(RkError::kafka(
+                    ErrorCode::NotEnoughReplicasAfterAppend,
+                    format!(
+                        "ISR shrunk below min.insync.replicas {effective_min_isr} before marker replicated on {tp}"
+                    ),
+                ));
+            }
+            let cur_hw = log_arc.read().high_watermark();
+            let rep_ok = inner
+                .leader_states
+                .get(tp)
+                .map(|lst| lst.replicated_count_at_least(target_hw) >= effective_min_isr as usize)
+                .unwrap_or(cur_hw >= target_hw);
+            if cur_hw >= target_hw && rep_ok {
+                break;
+            }
+            let now_inst = tokio::time::Instant::now();
+            if now_inst >= deadline {
+                return Err(RkError::kafka(
+                    ErrorCode::RequestTimedOut,
+                    format!("timed out waiting for marker replication to HW {target_hw} on {tp}"),
+                ));
+            }
+            let notifier = inner.purgatory.hw_notifier(tp);
+            let wait_dur = (deadline - now_inst).min(Duration::from_millis(50));
+            let _ = Purgatory::wait_with_timeout(notifier, wait_dur).await;
+        }
     }
 
     let first_offset = inner
         .producer_states
-        .get_mut(tp)
-        .and_then(|mut psm| psm.complete_txn(producer_id));
+        .entry(tp.clone())
+        .or_default()
+        .complete_txn_with_epoch(producer_id, producer_epoch);
 
+    let mut log = log_arc.write();
     if !is_commit && let Some(first_off) = first_offset {
         let hw = log.high_watermark();
         log.record_aborted_txn(AbortedTxn {

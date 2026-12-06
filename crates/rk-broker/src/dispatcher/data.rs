@@ -79,6 +79,7 @@ pub async fn handle_produce(
 
     let mut pending_hw_waits: Vec<(TopicPartition, Offset, i16)> = Vec::new();
     let mut topic_responses = Vec::with_capacity(req.topic_data.len());
+    inner.sync_coordinators_if_needed();
 
     for topic_req in req.topic_data {
         let mut part_resps = Vec::with_capacity(topic_req.partition_data.len());
@@ -304,7 +305,7 @@ pub async fn handle_produce(
                 continue;
             }
 
-            let log_arc = match inner.storage.get_or_create_partition(&tp) {
+            let log_arc = match inner.get_or_create_topic_partition(&tp, topic_meta.map(|t| t.topic_id)) {
                 Ok(l) => l,
                 Err(e) => {
                     part_resps.push(PartitionProduceResponse {
@@ -517,7 +518,7 @@ pub async fn handle_fetch(
     client_id: Option<&str>,
     api_version: i16,
     req: FetchRequest,
-) -> FetchResponse {
+) -> (FetchResponse, Duration) {
     inner
         .metrics
         .fetch_requests_total
@@ -537,6 +538,7 @@ pub async fn handle_fetch(
     let min_bytes = req.min_bytes.max(1) as usize;
     let max_wait = Duration::from_millis(req.max_wait_ms.clamp(0, 10_000) as u64);
     let deadline = tokio::time::Instant::now() + max_wait;
+    let mut purgatory_wait = Duration::ZERO;
 
     // First attempt + optional long-poll Purgatory wait if consumer requested min_bytes > 0
     loop {
@@ -574,36 +576,47 @@ pub async fn handle_fetch(
                     &meta.client_quotas,
                 )
             };
-            return FetchResponse {
-                throttle_time_ms,
-                error_code: ErrorCode::None.code(),
-                session_id: req.session_id,
-                responses,
-                ..Default::default()
-            };
+            return (
+                FetchResponse {
+                    throttle_time_ms,
+                    error_code: ErrorCode::None.code(),
+                    session_id: req.session_id,
+                    responses,
+                    ..Default::default()
+                },
+                purgatory_wait,
+            );
         }
 
         let Some(wait_tp) = first_wait_tp else {
-            return FetchResponse {
-                throttle_time_ms: 0,
-                error_code: ErrorCode::None.code(),
-                session_id: req.session_id,
-                responses,
-                ..Default::default()
-            };
+            return (
+                FetchResponse {
+                    throttle_time_ms: 0,
+                    error_code: ErrorCode::None.code(),
+                    session_id: req.session_id,
+                    responses,
+                    ..Default::default()
+                },
+                purgatory_wait,
+            );
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return FetchResponse {
-                throttle_time_ms: 0,
-                error_code: ErrorCode::None.code(),
-                session_id: req.session_id,
-                responses,
-                ..Default::default()
-            };
+            return (
+                FetchResponse {
+                    throttle_time_ms: 0,
+                    error_code: ErrorCode::None.code(),
+                    session_id: req.session_id,
+                    responses,
+                    ..Default::default()
+                },
+                purgatory_wait,
+            );
         }
         let notifier = inner.purgatory.fetch_notifier(&wait_tp);
+        let wait_start = std::time::Instant::now();
         let _ = Purgatory::wait_with_timeout(notifier, remaining).await;
+        purgatory_wait = purgatory_wait.saturating_add(wait_start.elapsed());
     }
 }
 
@@ -696,7 +709,8 @@ async fn execute_fetch_pass(
                 first_wait_tp = Some(tp.clone());
             }
 
-            let log_arc = match inner.storage.get_or_create_partition(&tp) {
+            let log_arc =
+                match inner.get_or_create_topic_partition(&tp, resolved.map(|t| t.topic_id)) {
                 Ok(l) => l,
                 Err(_) => {
                     part_resps.push(PartitionData {
@@ -708,14 +722,22 @@ async fn execute_fetch_pass(
                 }
             };
 
-            // If this is a Follower replica fetching, advance LeaderReplicaState & HW!
+            // If this is a Follower replica fetching, advance LeaderReplicaState, HW & log_start_offset!
             if is_follower {
-                let leader_leo = log_arc.read().log_end_offset();
+                let (leader_leo, leader_lso) = {
+                    let g = log_arc.read();
+                    (g.log_end_offset(), g.log_start_offset())
+                };
                 let mut lst = inner.leader_states.entry(tp.clone()).or_insert_with(|| {
                     LeaderReplicaState::from_metadata(pmeta, leader_leo, now_ms)
                 });
-                let (new_hw, isr_decision) =
-                    lst.on_follower_fetch(replica_id, part_req.fetch_offset, now_ms);
+                lst.update_leader_log_start_offset(leader_lso);
+                let (new_hw, isr_decision) = lst.on_follower_fetch_with_start(
+                    replica_id,
+                    part_req.fetch_offset,
+                    part_req.log_start_offset,
+                    now_ms,
+                );
                 {
                     let mut log = log_arc.write();
                     if new_hw > log.high_watermark() {
@@ -726,6 +748,9 @@ async fn execute_fetch_pass(
                             .map(|psm| psm.compute_lso(new_hw))
                             .unwrap_or(new_hw);
                         log.set_last_stable_offset(lso);
+                        inner.purgatory.notify_hw_advanced(&tp);
+                    } else if part_req.log_start_offset > 0 {
+                        // Wake any pending `DeleteRecords` waiting for follower log_start_offset ACK.
                         inner.purgatory.notify_hw_advanced(&tp);
                     }
                 }
@@ -1031,6 +1056,7 @@ pub fn handle_list_offsets(
     conn: &ConnectionContext,
     req: ListOffsetsRequest,
 ) -> ListOffsetsResponse {
+    inner.sync_coordinators_if_needed();
     let meta = inner.metadata_cache.load();
     let read_committed = IsolationLevel::from_i8(req.isolation_level) == IsolationLevel::ReadCommitted;
     let mut topics = Vec::with_capacity(req.topics.len());
@@ -1078,7 +1104,9 @@ pub fn handle_list_offsets(
                 continue;
             };
             let tp = TopicPartition::new(&t.name, p.partition_index);
-            let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) else {
+            let Ok(log_arc) =
+                inner.get_or_create_topic_partition(&tp, tmeta.map(|tm| tm.topic_id))
+            else {
                 parts.push(ListOffsetsPartitionResponse {
                     partition_index: p.partition_index,
                     error_code: ErrorCode::KafkaStorageError.code(),
@@ -1191,23 +1219,50 @@ pub fn handle_offset_for_leader_epoch(
         let mut parts = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
             let tp = TopicPartition::new(&t.topic, p.partition);
-            if let Some(log_arc) = inner.storage.get_partition(&tp) {
-                let (epoch, end_offset) = log_arc.read().end_offset_for_epoch(p.leader_epoch);
-                parts.push(EpochEndOffset {
-                    error_code: ErrorCode::None.code(),
-                    partition: p.partition,
-                    leader_epoch: epoch,
-                    end_offset,
-                    ..Default::default()
-                });
-            } else {
-                parts.push(EpochEndOffset {
-                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
-                    partition: p.partition,
-                    leader_epoch: -1,
-                    end_offset: -1,
-                    ..Default::default()
-                });
+            match meta
+                .topics
+                .get(&t.topic)
+                .and_then(|tm| tm.partitions.get(&p.partition).map(|pm| (tm, pm)))
+            {
+                None => {
+                    parts.push(EpochEndOffset {
+                        error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                        partition: p.partition,
+                        leader_epoch: -1,
+                        end_offset: -1,
+                        ..Default::default()
+                    });
+                }
+                Some((_, pmeta)) if pmeta.leader != inner.config.node_id => {
+                    parts.push(EpochEndOffset {
+                        error_code: ErrorCode::NotLeaderOrFollower.code(),
+                        partition: p.partition,
+                        leader_epoch: -1,
+                        end_offset: -1,
+                        ..Default::default()
+                    });
+                }
+                Some((tmeta, _)) => match inner.get_or_create_topic_partition(&tp, Some(tmeta.topic_id)) {
+                    Ok(log_arc) => {
+                        let (epoch, end_offset) = log_arc.read().end_offset_for_epoch(p.leader_epoch);
+                        parts.push(EpochEndOffset {
+                            error_code: ErrorCode::None.code(),
+                            partition: p.partition,
+                            leader_epoch: epoch,
+                            end_offset,
+                            ..Default::default()
+                        });
+                    }
+                    Err(_) => {
+                        parts.push(EpochEndOffset {
+                            error_code: ErrorCode::KafkaStorageError.code(),
+                            partition: p.partition,
+                            leader_epoch: -1,
+                            end_offset: -1,
+                            ..Default::default()
+                        });
+                    }
+                },
             }
         }
         topics.push(OffsetForLeaderTopicResult {
@@ -1223,12 +1278,16 @@ pub fn handle_offset_for_leader_epoch(
     }
 }
 
-pub fn handle_delete_records(
+pub async fn handle_delete_records(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     req: DeleteRecordsRequest,
 ) -> DeleteRecordsResponse {
+    inner.sync_coordinators_if_needed();
     let meta = inner.metadata_cache.load();
+    let timeout = Duration::from_millis((req.timeout_ms.max(1000) as u64).min(30_000));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let now_ms = inner.clock.now_ms();
     let mut topics = Vec::with_capacity(req.topics.len());
     for t in req.topics {
         if !inner.authorizer.is_allowed(
@@ -1258,26 +1317,131 @@ pub fn handle_delete_records(
         }
         let mut parts = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
-            let tp = TopicPartition::new(&t.name, p.partition_index);
-            match inner.storage.get_partition(&tp) {
-                Some(log_arc) => match log_arc.write().delete_records_before(p.offset) {
-                    Ok(low_wm) => parts.push(DeleteRecordsPartitionResult {
-                        partition_index: p.partition_index,
-                        low_watermark: low_wm,
-                        error_code: ErrorCode::None.code(),
-                        ..Default::default()
-                    }),
-                    Err(e) => parts.push(DeleteRecordsPartitionResult {
-                        partition_index: p.partition_index,
-                        low_watermark: -1,
-                        error_code: e.to_error_code().code(),
-                        ..Default::default()
-                    }),
-                },
-                None => parts.push(DeleteRecordsPartitionResult {
+            let Some(tmeta) = meta.topics.get(&t.name) else {
+                parts.push(DeleteRecordsPartitionResult {
                     partition_index: p.partition_index,
                     low_watermark: -1,
                     error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    ..Default::default()
+                });
+                continue;
+            };
+            let Some(pmeta) = tmeta.partitions.get(&p.partition_index) else {
+                parts.push(DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: -1,
+                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    ..Default::default()
+                });
+                continue;
+            };
+            if pmeta.leader != inner.config.node_id {
+                parts.push(DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: -1,
+                    error_code: ErrorCode::NotLeaderOrFollower.code(),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let tp = TopicPartition::new(&t.name, p.partition_index);
+            let Ok(log_arc) = inner.get_or_create_topic_partition(&tp, Some(tmeta.topic_id)) else {
+                parts.push(DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: -1,
+                    error_code: ErrorCode::KafkaStorageError.code(),
+                    ..Default::default()
+                });
+                continue;
+            };
+            let (hw, leo) = {
+                let g = log_arc.read();
+                (g.high_watermark(), g.log_end_offset())
+            };
+            let target_offset = if p.offset == -1 {
+                hw
+            } else if p.offset < 0 || p.offset > hw {
+                parts.push(DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: -1,
+                    error_code: ErrorCode::OffsetOutOfRange.code(),
+                    ..Default::default()
+                });
+                continue;
+            } else {
+                p.offset
+            };
+
+            let del_res = log_arc.write().delete_records_before(target_offset);
+            match del_res {
+                Ok(low_wm) => {
+                    if pmeta.replicas.len() <= 1 || pmeta.isr.len() <= 1 {
+                        parts.push(DeleteRecordsPartitionResult {
+                            partition_index: p.partition_index,
+                            low_watermark: low_wm,
+                            error_code: ErrorCode::None.code(),
+                            ..Default::default()
+                        });
+                    } else {
+                        {
+                            let mut lst = inner.leader_states.entry(tp.clone()).or_insert_with(|| {
+                                LeaderReplicaState::from_metadata(pmeta, leo, now_ms)
+                            });
+                            lst.sync_metadata(pmeta, now_ms);
+                            lst.update_leader_log_start_offset(low_wm);
+                        }
+                        // Wait until all active ISR replicas report `log_start_offset >= low_wm`
+                        // in their replica FetchRequest so a subsequent leader failover preserves
+                        // the acknowledged deletion boundary.
+                        let mut final_code = ErrorCode::RequestTimedOut.code();
+                        let final_lwm;
+                        loop {
+                            let latest_meta = inner.metadata_cache.load();
+                            let Some(cur_pm) = latest_meta
+                                .topics
+                                .get(&t.name)
+                                .and_then(|tm| tm.partitions.get(&p.partition_index))
+                            else {
+                                final_code = ErrorCode::UnknownTopicOrPartition.code();
+                                final_lwm = -1;
+                                break;
+                            };
+                            if cur_pm.leader != inner.config.node_id {
+                                final_code = ErrorCode::NotLeaderOrFollower.code();
+                                final_lwm = -1;
+                                break;
+                            }
+                            let replicated_lwm = inner
+                                .leader_states
+                                .get(&tp)
+                                .map(|lst| lst.low_watermark_across_isr())
+                                .unwrap_or(0);
+                            if replicated_lwm >= low_wm {
+                                final_code = ErrorCode::None.code();
+                                final_lwm = low_wm;
+                                break;
+                            }
+                            let now_inst = tokio::time::Instant::now();
+                            if now_inst >= deadline {
+                                final_lwm = replicated_lwm;
+                                break;
+                            }
+                            let notifier = inner.purgatory.hw_notifier(&tp);
+                            let wait_dur = (deadline - now_inst).min(Duration::from_millis(50));
+                            let _ = Purgatory::wait_with_timeout(notifier, wait_dur).await;
+                        }
+                        parts.push(DeleteRecordsPartitionResult {
+                            partition_index: p.partition_index,
+                            low_watermark: final_lwm,
+                            error_code: final_code,
+                            ..Default::default()
+                        });
+                    }
+                }
+                Err(e) => parts.push(DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: -1,
+                    error_code: e.to_error_code().code(),
                     ..Default::default()
                 }),
             }

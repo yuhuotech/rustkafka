@@ -70,6 +70,26 @@ pub struct TxnMetadata {
     pub last_update_ms: TimestampMs,
 }
 
+/// Decision returned by `prepare_init_producer_id` so the broker can finish aborting or
+/// completing any in-flight transaction BEFORE issuing a fenced epoch to a new producer.
+#[derive(Debug, Clone)]
+pub enum InitProducerAction {
+    Ready {
+        producer_id: ProducerId,
+        producer_epoch: ProducerEpoch,
+    },
+    /// An existing transaction for this `transactional_id` is `Ongoing`, `PrepareCommit`, or
+    /// `PrepareAbort` and MUST be completed (writing all control markers & replicating to Raft)
+    /// before a new epoch is granted.
+    FinishPending {
+        plan: EndTxnPlan,
+        /// True when we just transitioned `Ongoing -> PrepareAbort` and must roll back to
+        /// `Ongoing` if Raft persistence fails prior to dispatching markers.
+        newly_prepared_abort: bool,
+        previous_epoch: ProducerEpoch,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct EndTxnPlan {
     pub producer_id: ProducerId,
@@ -102,19 +122,23 @@ impl TransactionCoordinator {
     }
 
     /// Handles `InitProducerId` for both idempotent-only (`transactional_id = None`)
-    /// and transactional EOS producers (bumping epoch to fence zombies).
-    pub fn init_producer_id(
+    /// and transactional EOS producers, ensuring any active `Ongoing`/`Prepare*` transaction
+    /// is properly aborted/completed before issuing a new fenced epoch.
+    pub fn prepare_init_producer_id(
         &mut self,
         transactional_id: Option<&str>,
         txn_timeout_ms: i32,
         current_pid: ProducerId,
         current_epoch: ProducerEpoch,
         now_ms: TimestampMs,
-    ) -> RkResult<(ProducerId, ProducerEpoch)> {
+    ) -> RkResult<InitProducerAction> {
         let Some(tid) = transactional_id else {
             let pid = self.next_ephemeral_pid;
             self.next_ephemeral_pid += 1;
-            return Ok((pid, 0));
+            return Ok(InitProducerAction::Ready {
+                producer_id: pid,
+                producer_epoch: 0,
+            });
         };
 
         if tid.is_empty() {
@@ -131,25 +155,74 @@ impl TransactionCoordinator {
         }
 
         if let Some(existing) = self.txns.get_mut(tid) {
-            if current_pid >= 0 && current_pid == existing.producer_id && current_epoch < existing.producer_epoch {
+            if current_pid >= 0
+                && current_pid == existing.producer_id
+                && current_epoch < existing.producer_epoch
+            {
                 return Err(RkError::kafka(
                     ErrorCode::ProducerFenced,
                     format!("producer fenced for transactional_id '{tid}'"),
                 ));
             }
-            if existing.producer_epoch == i16::MAX {
-                existing.producer_id = self.next_ephemeral_pid;
-                self.next_ephemeral_pid += 1;
-                existing.producer_epoch = 0;
-            } else {
-                existing.producer_epoch += 1;
+            match existing.state {
+                TxnState::Ongoing => {
+                    // Fence the old zombie producer by bumping epoch before writing Abort markers.
+                    let previous_epoch = existing.producer_epoch;
+                    existing.producer_epoch = existing.producer_epoch.saturating_add(1);
+                    existing.state = TxnState::PrepareAbort;
+                    existing.pending_group_offsets.clear();
+                    existing.last_update_ms = now_ms;
+                    let plan = EndTxnPlan {
+                        producer_id: existing.producer_id,
+                        producer_epoch: existing.producer_epoch,
+                        is_commit: false,
+                        partitions: existing.partitions.iter().cloned().collect(),
+                        group_offsets_to_commit: BTreeMap::new(),
+                    };
+                    return Ok(InitProducerAction::FinishPending {
+                        plan,
+                        newly_prepared_abort: true,
+                        previous_epoch,
+                    });
+                }
+                TxnState::PrepareCommit | TxnState::PrepareAbort => {
+                    let is_commit = existing.state == TxnState::PrepareCommit;
+                    let plan = EndTxnPlan {
+                        producer_id: existing.producer_id,
+                        producer_epoch: existing.producer_epoch,
+                        is_commit,
+                        partitions: existing.partitions.iter().cloned().collect(),
+                        group_offsets_to_commit: if is_commit {
+                            existing.pending_group_offsets.clone()
+                        } else {
+                            BTreeMap::new()
+                        },
+                    };
+                    return Ok(InitProducerAction::FinishPending {
+                        plan,
+                        newly_prepared_abort: false,
+                        previous_epoch: existing.producer_epoch,
+                    });
+                }
+                TxnState::Empty | TxnState::CompleteCommit | TxnState::CompleteAbort | TxnState::Dead => {
+                    if existing.producer_epoch == i16::MAX {
+                        existing.producer_id = self.next_ephemeral_pid;
+                        self.next_ephemeral_pid += 1;
+                        existing.producer_epoch = 0;
+                    } else {
+                        existing.producer_epoch += 1;
+                    }
+                    existing.txn_timeout_ms = txn_timeout_ms;
+                    existing.state = TxnState::Empty;
+                    existing.partitions.clear();
+                    existing.pending_group_offsets.clear();
+                    existing.last_update_ms = now_ms;
+                    return Ok(InitProducerAction::Ready {
+                        producer_id: existing.producer_id,
+                        producer_epoch: existing.producer_epoch,
+                    });
+                }
             }
-            existing.txn_timeout_ms = txn_timeout_ms;
-            existing.state = TxnState::Empty;
-            existing.partitions.clear();
-            existing.pending_group_offsets.clear();
-            existing.last_update_ms = now_ms;
-            return Ok((existing.producer_id, existing.producer_epoch));
         }
 
         let pid = self.next_ephemeral_pid;
@@ -168,7 +241,77 @@ impl TransactionCoordinator {
                 last_update_ms: now_ms,
             },
         );
-        Ok((pid, 0))
+        Ok(InitProducerAction::Ready {
+            producer_id: pid,
+            producer_epoch: 0,
+        })
+    }
+
+    /// Reverts a newly prepared takeover/timeout abort if Raft persistence failed before markers ran.
+    pub fn rollback_fenced_abort(&mut self, transactional_id: &str, previous_epoch: ProducerEpoch) {
+        if let Some(meta) = self.txns.get_mut(transactional_id)
+            && meta.state == TxnState::PrepareAbort
+        {
+            meta.state = TxnState::Ongoing;
+            meta.producer_epoch = previous_epoch;
+        }
+    }
+
+    /// Scans all `Ongoing` transactions whose `txn_timeout_ms` has elapsed, fences each producer
+    /// by bumping its epoch, transitions it to `PrepareAbort`, and returns `(tid, prev_epoch, plan)`
+    /// for durable Raft persistence and marker execution.
+    pub fn prepare_expired_ongoing_aborts(
+        &mut self,
+        now_ms: TimestampMs,
+    ) -> Vec<(String, ProducerEpoch, EndTxnPlan)> {
+        let mut expired = Vec::new();
+        for (tid, meta) in &mut self.txns {
+            if meta.state == TxnState::Ongoing
+                && now_ms.saturating_sub(meta.txn_start_ms) > i64::from(meta.txn_timeout_ms)
+            {
+                let prev_epoch = meta.producer_epoch;
+                meta.producer_epoch = meta.producer_epoch.saturating_add(1);
+                meta.state = TxnState::PrepareAbort;
+                meta.pending_group_offsets.clear();
+                meta.last_update_ms = now_ms;
+                let plan = EndTxnPlan {
+                    producer_id: meta.producer_id,
+                    producer_epoch: meta.producer_epoch,
+                    is_commit: false,
+                    partitions: meta.partitions.iter().cloned().collect(),
+                    group_offsets_to_commit: BTreeMap::new(),
+                };
+                expired.push((tid.clone(), prev_epoch, plan));
+            }
+        }
+        expired
+    }
+
+    /// Convenience wrapper for unit tests and non-active transactions.
+    pub fn init_producer_id(
+        &mut self,
+        transactional_id: Option<&str>,
+        txn_timeout_ms: i32,
+        current_pid: ProducerId,
+        current_epoch: ProducerEpoch,
+        now_ms: TimestampMs,
+    ) -> RkResult<(ProducerId, ProducerEpoch)> {
+        match self.prepare_init_producer_id(
+            transactional_id,
+            txn_timeout_ms,
+            current_pid,
+            current_epoch,
+            now_ms,
+        )? {
+            InitProducerAction::Ready {
+                producer_id,
+                producer_epoch,
+            } => Ok((producer_id, producer_epoch)),
+            InitProducerAction::FinishPending { .. } => Err(RkError::kafka(
+                ErrorCode::ConcurrentTransactions,
+                "existing transaction must finish aborting before new producer epoch can be issued",
+            )),
+        }
     }
 
     fn get_validated_mut(

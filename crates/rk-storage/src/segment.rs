@@ -153,9 +153,9 @@ impl Segment {
             io.truncate(&log_path, valid_len as u64)?;
         }
 
-        // Persist rebuilt sparse indexes so lookups are exact
-        io.write_all_overwrite(&index_path, &offset_index.encode_all())?;
-        io.write_all_overwrite(&timeindex_path, &time_index.encode_all())?;
+        // Atomically persist rebuilt sparse indexes so crashes never leave half-written indexes
+        io.write_atomic_durable(&index_path, &offset_index.encode_all())?;
+        io.write_atomic_durable(&timeindex_path, &time_index.encode_all())?;
         let txn_index = TxnIndex::load(&txnindex_path, io)?;
 
         Ok(Self {
@@ -449,6 +449,15 @@ impl Segment {
         io.remove_file(&self.timeindex_path)?;
         io.remove_file(&self.txnindex_path)?;
         Ok(())
+    }
+
+    /// Releases cached append-mode write FDs once a segment is sealed so read-only historical
+    /// segments do not pin 3-4 extra write descriptors per segment.
+    pub fn release_write_handles(&self, io: &dyn StorageIo) {
+        io.close_writer(&self.log_path);
+        io.close_writer(&self.index_path);
+        io.close_writer(&self.timeindex_path);
+        io.close_writer(&self.txnindex_path);
     }
 
     pub fn sync(&self, io: &dyn StorageIo) -> RkResult<()> {

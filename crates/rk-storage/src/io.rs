@@ -14,6 +14,9 @@ use rk_common::{RkError, RkResult};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
+#[cfg(target_os = "macos")]
+const MAX_CACHED_FDS: usize = 64;
+#[cfg(not(target_os = "macos"))]
 const MAX_CACHED_FDS: usize = 512;
 const MAX_POOLED_READ_BUFS: usize = 32;
 const MAX_POOLED_BUF_CAP: usize = 4 * 1024 * 1024;
@@ -88,6 +91,18 @@ pub trait StorageIo: Send + Sync + std::fmt::Debug {
     fn rename(&self, from: &Path, to: &Path) -> RkResult<()>;
     fn remove_file(&self, path: &Path) -> RkResult<()>;
     fn exists(&self, path: &Path) -> bool;
+    /// Releases any cached write handle for `path` (e.g., when a log segment is sealed).
+    fn close_writer(&self, path: &Path) {
+        let _ = path;
+    }
+    /// Releases all cached reader/writer handles under `dir` (e.g., before deleting a partition directory).
+    fn close_dir(&self, dir: &Path) {
+        let _ = dir;
+    }
+    /// Reports resident buffer-pool memory held by this I/O backend for broker memory metrics.
+    fn pooled_memory_bytes(&self) -> usize {
+        0
+    }
 }
 
 #[derive(Debug)]
@@ -117,6 +132,14 @@ impl PosixIo {
         Self::default()
     }
 
+    pub fn cached_writer_count(&self) -> usize {
+        self.writers.len()
+    }
+
+    pub fn cached_reader_count(&self) -> usize {
+        self.readers.len()
+    }
+
     fn take_read_buf(&self, min_len: usize) -> Vec<u8> {
         let mut buf = self.read_pool.lock().pop().unwrap_or_default();
         if buf.len() < min_len {
@@ -128,6 +151,11 @@ impl PosixIo {
     fn invalidate(&self, path: &Path) {
         self.writers.remove(path);
         self.readers.remove(path);
+    }
+
+    fn clear_fd_caches(&self) {
+        self.writers.clear();
+        self.readers.clear();
     }
 
     fn get_or_open_writer(&self, path: &Path) -> RkResult<Arc<Mutex<CachedWriter>>> {
@@ -146,7 +174,14 @@ impl PosixIo {
                 self.writers.remove(&k);
             }
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = match OpenOptions::new().create(true).append(true).open(path) {
+            Ok(f) => f,
+            Err(err) if matches!(err.raw_os_error(), Some(23 | 24)) => {
+                self.clear_fd_caches();
+                OpenOptions::new().create(true).append(true).open(path)?
+            }
+            Err(err) => return Err(err.into()),
+        };
         let len = file.metadata()?.len();
         let entry = Arc::new(Mutex::new(CachedWriter {
             file: Arc::new(file),
@@ -174,7 +209,14 @@ impl PosixIo {
                 self.readers.remove(&k);
             }
         }
-        let file = File::open(path)?;
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(err) if matches!(err.raw_os_error(), Some(23 | 24)) => {
+                self.clear_fd_caches();
+                File::open(path)?
+            }
+            Err(err) => return Err(err.into()),
+        };
         #[cfg(unix)]
         let entry = Arc::new(file);
         #[cfg(not(unix))]
@@ -412,6 +454,23 @@ impl StorageIo for PosixIo {
     fn exists(&self, path: &Path) -> bool {
         path.exists()
     }
+
+    fn close_writer(&self, path: &Path) {
+        self.writers.remove(path);
+    }
+
+    fn close_dir(&self, dir: &Path) {
+        self.writers.retain(|k, _| !k.starts_with(dir));
+        self.readers.retain(|k, _| !k.starts_with(dir));
+    }
+
+    fn pooled_memory_bytes(&self) -> usize {
+        self.read_pool
+            .lock()
+            .iter()
+            .map(Vec::capacity)
+            .sum()
+    }
 }
 
 /// Fault-injecting wrapper over `PosixIo` for deterministic crash, ENOSPC & bad-disk testing.
@@ -544,14 +603,32 @@ impl StorageIo for FaultInjectingIo {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> RkResult<()> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(RkError::Io(std::io::Error::other("injected write EIO")));
+        }
         self.inner.rename(from, to)
     }
 
     fn remove_file(&self, path: &Path) -> RkResult<()> {
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err(RkError::Io(std::io::Error::other("injected write EIO")));
+        }
         self.inner.remove_file(path)
     }
 
     fn exists(&self, path: &Path) -> bool {
         self.inner.exists(path)
+    }
+
+    fn close_writer(&self, path: &Path) {
+        self.inner.close_writer(path);
+    }
+
+    fn close_dir(&self, dir: &Path) {
+        self.inner.close_dir(dir);
+    }
+
+    fn pooled_memory_bytes(&self) -> usize {
+        self.inner.pooled_memory_bytes()
     }
 }

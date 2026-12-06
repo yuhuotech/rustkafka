@@ -467,4 +467,185 @@ mod tests {
         assert!(mgr2.get_or_create_partition(&tp_bad).is_err());
         assert!(mgr2.get_partition(&tp_good).is_some());
     }
+
+    #[test]
+    fn compaction_and_offload_respect_lso_and_hw_checkpoint_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 200,
+            ..Default::default()
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg.clone(), Arc::new(PosixIo::new())).unwrap();
+
+        // Offset 0: committed key "k" = "A"
+        let mut b0 = RecordBatchBuilder::new(0, 1000);
+        b0.push_record(Some(Bytes::from_static(b"k")), Some(Bytes::from_static(b"A")));
+        log.append_raw(b0.build().unwrap(), 0, 1000, true).unwrap();
+
+        // Offset 1: open transactional batch writing key "k" = "B" (LSO pinned at 1!)
+        let mut b1 = RecordBatchBuilder::new(0, 1001);
+        b1.producer_id = 77;
+        b1.producer_epoch = 0;
+        b1.base_sequence = 0;
+        b1.is_transactional = true;
+        b1.push_record(Some(Bytes::from_static(b"k")), Some(Bytes::from_static(b"B")));
+        log.append_raw(b1.build().unwrap(), 0, 1001, true).unwrap();
+        log.set_last_stable_offset(1);
+
+        // Offset 2+: pad records to force segment roll while txn at offset 1 is still open
+        for i in 0..4 {
+            let mut pad = RecordBatchBuilder::new(0, 1002 + i);
+            pad.push_record(
+                Some(Bytes::from(format!("pad-{i}"))),
+                Some(Bytes::from(vec![b'x'; 80])),
+            );
+            log.append_raw(pad.build().unwrap(), 0, 1002 + i, true).unwrap();
+        }
+        assert!(log.segment_count() >= 2);
+        assert_eq!(log.last_stable_offset(), 1);
+
+        // While LSO = 1, sealed segment 0 (next_offset > 1) MUST NOT be compacted or offloaded!
+        assert!(log.snapshot_sealed_for_compaction().is_none());
+        assert!(
+            log.sealed_segments_for_offload(&std::collections::BTreeSet::new())
+                .unwrap()
+                .is_empty()
+        );
+
+        // Now abort the transaction in a later segment (cross-segment abort) and advance LSO
+        let abort_off = log.log_end_offset();
+        let abort_ctrl = rk_protocol::build_txn_control_batch(abort_off, 0, 1010, 77, 0, 1, false).unwrap();
+        log.append_raw(abort_ctrl, 0, 1010, true).unwrap();
+        log.record_aborted_txn(AbortedTxn {
+            producer_id: 77,
+            first_offset: 1,
+            last_offset: abort_off,
+            last_stable_offset: log.high_watermark(),
+        })
+        .unwrap();
+        let hw_now = log.high_watermark();
+        log.set_last_stable_offset(hw_now);
+
+        // Compaction now runs safely and MUST keep key "k" = "A" (skipping aborted "B")
+        let stats = log.compact(2000, 86_400_000).unwrap();
+        assert!(stats.segments_cleaned >= 1);
+        let fetched = log.read(0, 65536, true, false).unwrap();
+        let mut found_k = None;
+        for (hdr, frame) in &fetched.batches {
+            if hdr.is_control() || (hdr.is_transactional() && hdr.producer_id == 77) {
+                continue;
+            }
+            let (_, recs) = rk_protocol::decode_batch_records(frame).unwrap();
+            for r in recs {
+                if r.key.as_deref() == Some(b"k") {
+                    found_k = r.value.clone();
+                }
+            }
+        }
+        assert_eq!(found_k.as_deref(), Some(b"A".as_slice()));
+
+        // Verify HW checkpoint persists lower HW than LEO across reopen
+        let mut tail = RecordBatchBuilder::new(0, 2010);
+        tail.push_record(Some(Bytes::from_static(b"u")), Some(Bytes::from_static(b"uncommitted-tail")));
+        log.append_raw(tail.build().unwrap(), 0, 2010, false).unwrap();
+        assert!(log.log_end_offset() > log.high_watermark());
+        let expected_hw = log.high_watermark();
+        log.flush().unwrap();
+        drop(log);
+
+        let reopened = PartitionLog::open_with_clean_flag(
+            dir.path(),
+            cfg,
+            Arc::new(PosixIo::new()),
+            true,
+        )
+        .unwrap();
+        assert!(reopened.has_persisted_high_watermark());
+        assert_eq!(reopened.high_watermark(), expected_hw);
+    }
+
+    #[test]
+    fn compaction_skips_clean_segments_until_new_roll_or_tombstone_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 120,
+            hot_tail_cache_bytes: 64 * 1024,
+            flush_policy: FlushPolicy::Periodic,
+            log_append_time: false,
+            ..Default::default()
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg, Arc::new(PosixIo::new())).unwrap();
+
+        log.append_raw(make_batch(1000, &[(b"k1", Some(b"v1-old-padding-data"))]), 1, 1000, true)
+            .unwrap();
+        log.append_raw(make_batch(1500, &[(b"k2", None)]), 1, 1500, true) // tombstone
+            .unwrap();
+        log.append_raw(make_batch(2000, &[(b"k1", Some(b"v1-new-padding-data"))]), 1, 2000, true)
+            .unwrap();
+        log.append_raw(make_batch(2500, &[(b"k3", Some(b"active-segment-data"))]), 1, 2500, true)
+            .unwrap();
+        assert!(log.segment_count() >= 3);
+
+        // First compaction cleans superseded k1 but retains unexpired tombstone k2 (ts=1500, ret=5000)
+        let st1 = log.compact(3000, 5000).unwrap();
+        assert!(st1.segments_cleaned >= 1);
+        assert_eq!(st1.tombstones_removed, 0);
+
+        // Immediately polling again before tombstone expiry or new segment roll MUST be a no-op
+        assert!(log.snapshot_sealed_for_compaction_at(4000, 5000).is_none());
+        let st2 = log.compact(4000, 5000).unwrap();
+        assert_eq!(st2.segments_cleaned, 0);
+        assert_eq!(st2.records_in, 0);
+
+        // Once tombstone retention expires (7000 - 1500 >= 5000), compaction wakes up and removes it
+        assert!(log.snapshot_sealed_for_compaction_at(7000, 5000).is_some());
+        let st3 = log.compact(7000, 5000).unwrap();
+        assert_eq!(st3.tombstones_removed, 1);
+
+        // Clean again after tombstone removal
+        assert!(log.snapshot_sealed_for_compaction_at(8000, 5000).is_none());
+
+        // Rolling a new sealed segment re-arms compaction
+        log.append_raw(make_batch(9000, &[(b"k3", Some(b"k3-updated-padding-1"))]), 1, 9000, true)
+            .unwrap();
+        log.append_raw(make_batch(9500, &[(b"k4", Some(b"k4-active-padding-2"))]), 1, 9500, true)
+            .unwrap();
+        assert!(log.snapshot_sealed_for_compaction_at(9600, 5000).is_some());
+    }
+
+    #[test]
+    fn sealed_segments_release_writer_handles_and_report_resident_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let io = Arc::new(PosixIo::new());
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 160,
+            hot_tail_cache_bytes: 64 * 1024,
+            flush_policy: FlushPolicy::Periodic,
+            log_append_time: false,
+            ..Default::default()
+        };
+        let mgr = StorageManager::open_with_io(vec![root.path().to_path_buf()], cfg, io.clone())
+            .unwrap();
+        let tp = TopicPartition::new("fd-test", 0);
+        let log_arc = mgr.get_or_create_partition(&tp).unwrap();
+
+        {
+            let mut log = log_arc.write();
+            for i in 0..8 {
+                let val = vec![b'a' + (i as u8); 120];
+                log.append_raw(make_batch(1000 + i * 10, &[(b"k", Some(&val))]), 1, 1000 + i * 10, true)
+                    .unwrap();
+            }
+            assert!(log.segment_count() >= 5);
+        }
+
+        // Only the single active segment's files (.log/.index/.timeindex) may stay cached as writers
+        assert!(
+            io.cached_writer_count() <= 3,
+            "sealed segments leaked writer FDs: cached_writers={}",
+            io.cached_writer_count()
+        );
+        assert!(mgr.hot_tail_used_bytes() > 0);
+        assert!(mgr.resident_memory_bytes() >= mgr.hot_tail_used_bytes());
+    }
 }

@@ -1,6 +1,13 @@
 use clap::Parser;
+use mimalloc::MiMalloc;
 use rk_cli::{Cli, run_cli};
 use tracing_subscriber::EnvFilter;
+
+// Use mimalloc as the default global allocator so multi-threaded broker workloads
+// avoid glibc ptmalloc2 arena retention out-of-the-box without requiring env vars.
+// Advanced users can still override tuning knobs via standard `MIMALLOC_*` env vars.
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 #[tokio::main]
 async fn main() {

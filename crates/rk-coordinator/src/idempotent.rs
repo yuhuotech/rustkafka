@@ -113,7 +113,9 @@ impl ProducerStateManager {
         if producer_epoch > entry.producer_epoch {
             entry.producer_epoch = producer_epoch;
             entry.recent_batches.clear();
-            entry.current_txn_first_offset = None;
+            // Do NOT clear `current_txn_first_offset` here: an open transaction from an older
+            // epoch must only be closed by an explicit Commit/Abort control marker (`complete_txn`)
+            // so uncommitted data can never leak across producer epoch bumps.
         }
         if entry.recent_batches.len() >= MAX_SEQUENCE_WINDOW {
             entry.recent_batches.pop_front();
@@ -135,6 +137,26 @@ impl ProducerStateManager {
         self.producers
             .get_mut(&producer_id)
             .and_then(|e| e.current_txn_first_offset.take())
+    }
+
+    /// Marks an open transaction complete AND updates the tracked `producer_epoch` to at least
+    /// `marker_epoch` (clearing stale sequence entries when the epoch advances) so any late
+    /// in-flight writes from a fenced zombie producer are rejected immediately.
+    pub fn complete_txn_with_epoch(
+        &mut self,
+        producer_id: ProducerId,
+        marker_epoch: ProducerEpoch,
+    ) -> Option<Offset> {
+        let entry = self.producers.entry(producer_id).or_insert_with(|| ProducerEntry {
+            producer_epoch: marker_epoch,
+            recent_batches: VecDeque::with_capacity(MAX_SEQUENCE_WINDOW),
+            current_txn_first_offset: None,
+        });
+        if marker_epoch > entry.producer_epoch {
+            entry.producer_epoch = marker_epoch;
+            entry.recent_batches.clear();
+        }
+        entry.current_txn_first_offset.take()
     }
 
     /// Computes Last Stable Offset (LSO) = `min(high_watermark, min(ongoing txn first_offsets))`.

@@ -5,6 +5,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use rk_common::{ErrorCode, Offset, TopicPartition};
 use rk_coordinator::{AcquiredRange, ShareAckBatch, ShareHeartbeatInput};
+use rk_metadata::MetadataCommand;
 use rk_protocol::messages::share_acknowledge_request::ShareAcknowledgeRequest;
 use rk_protocol::messages::share_acknowledge_response::{
     LeaderIdAndEpoch as AckLeader, PartitionData as AckPartData, ShareAcknowledgeResponse,
@@ -31,12 +32,40 @@ use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
 use crate::purgatory::Purgatory;
 
+async fn persist_share_partition_state(
+    inner: &Arc<BrokerInner>,
+    group_id: &str,
+    tp: &TopicPartition,
+) -> ErrorCode {
+    let Some(state) = inner
+        .share_coordinator
+        .read()
+        .export_partition_state(group_id, tp)
+    else {
+        return ErrorCode::None;
+    };
+    match inner
+        .raft
+        .propose(MetadataCommand::UpsertSharePartitionState {
+            group_id: group_id.to_string(),
+            topic: tp.topic.clone(),
+            partition: tp.partition,
+            state,
+        })
+        .await
+    {
+        Ok(_) => ErrorCode::None,
+        Err(_) => ErrorCode::CoordinatorNotAvailable,
+    }
+}
+
 pub fn handle_share_group_heartbeat(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     client_id: Option<&str>,
     req: ShareGroupHeartbeatRequest,
 ) -> ShareGroupHeartbeatResponse {
+    inner.sync_coordinators_if_needed();
     let meta = inner.metadata_cache.load();
     if !inner.authorizer.is_allowed(
         &conn.principal,
@@ -186,6 +215,7 @@ pub async fn handle_share_fetch(
     api_version: i16,
     req: ShareFetchRequest,
 ) -> ShareFetchResponse {
+    inner.sync_coordinators_if_needed();
     let group_id = req.group_id.clone().unwrap_or_default();
     let member_id = req.member_id.clone().unwrap_or_default();
     if group_id.is_empty() || member_id.is_empty() {
@@ -245,6 +275,7 @@ pub async fn handle_share_fetch(
     let meta = inner.metadata_cache.load();
     let now_ms = inner.clock.now_ms();
     let mut ack_results: BTreeMap<(uuid::Uuid, i32), ErrorCode> = BTreeMap::new();
+    let mut acked_tps: Vec<TopicPartition> = Vec::new();
     for t in &req.topics {
         let topic_name = meta.topic_by_id(&t.topic_id).map(|tm| tm.name.clone());
         for p in &t.partitions {
@@ -260,16 +291,23 @@ pub async fn handle_share_fetch(
                             ack_types: b.acknowledge_types.clone(),
                         })
                         .collect();
-                    inner
+                    let code = inner
                         .share_coordinator
                         .write()
-                        .acknowledge(&group_id, &member_id, &tp, &batches, now_ms)
+                        .acknowledge(&group_id, &member_id, &tp, &batches, now_ms);
+                    if code == ErrorCode::None {
+                        acked_tps.push(tp);
+                    }
+                    code
                 } else {
                     ErrorCode::UnknownTopicId
                 };
                 ack_results.insert((t.topic_id, p.partition_index), ec);
             }
         }
+    }
+    for tp in acked_tps {
+        let _ = persist_share_partition_state(inner, &group_id, &tp).await;
     }
 
     if req.share_session_epoch == -1 {
@@ -320,7 +358,8 @@ pub async fn handle_share_fetch(
             &max_bytes_by_tp,
             max_records_cap,
             &ack_results,
-        );
+        )
+        .await;
 
         if total_acquired > 0 || !ack_results.is_empty() || tokio::time::Instant::now() >= deadline {
             return ShareFetchResponse {
@@ -357,7 +396,7 @@ pub async fn handle_share_fetch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_share_fetch_pass(
+async fn execute_share_fetch_pass(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     group_id: &str,
@@ -456,7 +495,7 @@ fn execute_share_fetch_pass(
             continue;
         }
 
-        let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) else {
+        let Ok(log_arc) = inner.get_or_create_topic_partition(&tp, Some(tmeta.topic_id)) else {
             by_topic
                 .entry(topic_id)
                 .or_default()
@@ -489,6 +528,7 @@ fn execute_share_fetch_pass(
             None
         } else {
             total_acquired += ranges.len();
+            let _ = persist_share_partition_state(inner, group_id, &tp).await;
             read_acquired_records(&log_arc.read(), &ranges, part_max_bytes as usize)
         };
 
@@ -585,11 +625,12 @@ fn read_acquired_records(
     }
 }
 
-pub fn handle_share_acknowledge(
+pub async fn handle_share_acknowledge(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     req: ShareAcknowledgeRequest,
 ) -> ShareAcknowledgeResponse {
+    inner.sync_coordinators_if_needed();
     let group_id = req.group_id.unwrap_or_default();
     let member_id = req.member_id.unwrap_or_default();
     if group_id.is_empty() || member_id.is_empty() {
@@ -681,10 +722,16 @@ pub fn handle_share_acknowledge(
                     ack_types: b.acknowledge_types,
                 })
                 .collect();
-            let ec = inner
+            let mut ec = inner
                 .share_coordinator
                 .write()
                 .acknowledge(&group_id, &member_id, &tp, &batches, now_ms);
+            if ec == ErrorCode::None {
+                let persist_ec = persist_share_partition_state(inner, &group_id, &tp).await;
+                if persist_ec != ErrorCode::None {
+                    ec = persist_ec;
+                }
+            }
             part_resps.push(AckPartData {
                 partition_index: p.partition_index,
                 error_code: ec.code(),

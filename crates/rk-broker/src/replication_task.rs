@@ -287,13 +287,18 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
             for (tname, pid, epoch) in &parts {
                 let tp = TopicPartition::new(tname, *pid);
                 if synced_epochs.get(&tp) != Some(epoch) {
-                    let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) else {
+                    let topic_id = meta.topics.get(tname).map(|t| t.topic_id);
+                    let Ok(log_arc) = inner.get_or_create_topic_partition(&tp, topic_id) else {
                         unsynced_tps.insert(tp);
                         continue;
                     };
-                    let (local_leo, local_epoch) = {
+                    let (local_leo, local_hw, local_epoch) = {
                         let guard = log_arc.read();
-                        (guard.log_end_offset(), guard.end_offset_for_epoch(*epoch).0)
+                        (
+                            guard.log_end_offset(),
+                            guard.high_watermark(),
+                            guard.end_offset_for_epoch(*epoch).0,
+                        )
                     };
                     if local_epoch < 0 {
                         synced_epochs.insert(tp, *epoch);
@@ -319,13 +324,26 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
                             if let Some(pr) = resp.topics.first().and_then(|tr| tr.partitions.first())
                                 && pr.error_code == ErrorCode::None.code()
                             {
-                                if let Some(trunc_to) = compute_follower_truncation(
+                                let trunc_target = compute_follower_truncation(
                                     local_leo,
                                     local_epoch,
                                     pr.leader_epoch,
                                     pr.end_offset,
-                                ) {
-                                    match log_arc.write().truncate_to(trunc_to) {
+                                )
+                                .or(
+                                    // Per KIP-101: if leader has no record for follower's epoch
+                                    // (e.g. empty log or only higher epochs), truncate uncommitted tail to local HW.
+                                    if pr.leader_epoch < 0 && pr.end_offset < 0 && local_leo > local_hw {
+                                        Some(local_hw)
+                                    } else {
+                                        None
+                                    },
+                                );
+                                if let Some(trunc_to) = trunc_target {
+                                    // Drop the partition write lock BEFORE calling
+                                    // `rebuild_partition_producer_state` (which acquires read/write locks).
+                                    let trunc_res = log_arc.write().truncate_to(trunc_to);
+                                    match trunc_res {
                                         Ok(()) => {
                                             inner.rebuild_partition_producer_state(&tp, &log_arc);
                                             true
@@ -364,8 +382,12 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
                 if unsynced_tps.contains(&tp) {
                     continue;
                 }
-                if let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) {
-                    let leo = log_arc.read().log_end_offset();
+                let topic_id = meta.topics.get(tname).map(|t| t.topic_id);
+                if let Ok(log_arc) = inner.get_or_create_topic_partition(&tp, topic_id) {
+                    let (leo, local_lso) = {
+                        let g = log_arc.read();
+                        (g.log_end_offset(), g.log_start_offset())
+                    };
                     fetch_topics
                         .entry(tname.clone())
                         .or_default()
@@ -373,6 +395,7 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
                             partition: *pid,
                             current_leader_epoch: *epoch,
                             fetch_offset: leo,
+                            log_start_offset: local_lso,
                             partition_max_bytes: 4 * 1024 * 1024,
                             ..Default::default()
                         });
@@ -404,11 +427,34 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
             {
                 for topic_resp in resp.responses {
                     for part_resp in topic_resp.partitions {
+                        let tp = TopicPartition::new(&topic_resp.topic, part_resp.partition_index);
+                        let topic_id = meta.topics.get(&topic_resp.topic).map(|t| t.topic_id);
+                        if part_resp.error_code == ErrorCode::OffsetOutOfRange.code() {
+                            if let Ok(log_arc) =
+                                inner.get_or_create_topic_partition(&tp, topic_id)
+                            {
+                                let local_leo = log_arc.read().log_end_offset();
+                                if part_resp.high_watermark >= 0
+                                    && local_leo > part_resp.high_watermark
+                                {
+                                    let trunc_to =
+                                        part_resp.high_watermark.max(part_resp.log_start_offset.max(0));
+                                    let trunc_res = log_arc.write().truncate_to(trunc_to);
+                                    if trunc_res.is_ok() {
+                                        inner.rebuild_partition_producer_state(&tp, &log_arc);
+                                    }
+                                } else if part_resp.log_start_offset >= 0 {
+                                    let _ = log_arc
+                                        .write()
+                                        .advance_log_start_offset(part_resp.log_start_offset);
+                                }
+                            }
+                            continue;
+                        }
                         if part_resp.error_code != ErrorCode::None.code() {
                             continue;
                         }
-                        let tp = TopicPartition::new(&topic_resp.topic, part_resp.partition_index);
-                        if let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) {
+                        if let Ok(log_arc) = inner.get_or_create_topic_partition(&tp, topic_id) {
                             let mut log = log_arc.write();
                             if let Some(records) = part_resp.records
                                 && !records.is_empty()
@@ -416,6 +462,17 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
                             {
                                 inner.apply_follower_batches_to_producer_state(
                                     &tp, &records, &mut log,
+                                );
+                            }
+                            if part_resp.log_start_offset > log.log_start_offset()
+                                && let Err(err) =
+                                    log.advance_log_start_offset(part_resp.log_start_offset)
+                            {
+                                tracing::warn!(
+                                    partition = %tp,
+                                    leader_lso = part_resp.log_start_offset,
+                                    %err,
+                                    "follower failed to advance log_start_offset"
                                 );
                             }
                             log.set_high_watermark(part_resp.high_watermark);

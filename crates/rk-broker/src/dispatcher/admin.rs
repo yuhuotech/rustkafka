@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -71,7 +71,10 @@ use rk_protocol::messages::incremental_alter_configs_request::IncrementalAlterCo
 use rk_protocol::messages::incremental_alter_configs_response::{
     AlterConfigsResourceResponse as IncAlterRes, IncrementalAlterConfigsResponse,
 };
-use rk_protocol::messages::list_client_metrics_resources_response::ListClientMetricsResourcesResponse;
+use rk_protocol::messages::list_client_metrics_resources_request::ListClientMetricsResourcesRequest;
+use rk_protocol::messages::list_client_metrics_resources_response::{
+    ClientMetricsResource, ListClientMetricsResourcesResponse,
+};
 use rk_protocol::messages::list_partition_reassignments_response::{
     ListPartitionReassignmentsResponse, OngoingPartitionReassignment, OngoingTopicReassignment,
 };
@@ -81,6 +84,12 @@ use rk_protocol::messages::sasl_authenticate_request::SaslAuthenticateRequest;
 use rk_protocol::messages::sasl_authenticate_response::SaslAuthenticateResponse;
 use rk_protocol::messages::sasl_handshake_request::SaslHandshakeRequest;
 use rk_protocol::messages::sasl_handshake_response::SaslHandshakeResponse;
+use rk_protocol::messages::unregister_broker_request::UnregisterBrokerRequest;
+use rk_protocol::messages::unregister_broker_response::UnregisterBrokerResponse;
+use rk_protocol::messages::update_features_request::UpdateFeaturesRequest;
+use rk_protocol::messages::update_features_response::{
+    UpdatableFeatureResult, UpdateFeaturesResponse,
+};
 use rk_security::{
     OP_ALTER, OP_ALTER_CONFIGS, OP_CREATE, OP_DELETE, OP_DESCRIBE, OP_DESCRIBE_CONFIGS,
     RESOURCE_CLUSTER, RESOURCE_TOPIC, SaslMechanism, ScramServerSession, authenticate_plain,
@@ -189,9 +198,10 @@ pub async fn handle_create_topics(
                 if let Some(tmeta) = updated.topics.get(&t.name) {
                     for p in tmeta.partitions.values() {
                         if p.replicas.contains(&inner.config.node_id) {
-                            let _ = inner
-                                .storage
-                                .get_or_create_partition(&TopicPartition::new(&t.name, p.partition_id));
+                            let _ = inner.get_or_create_topic_partition(
+                                &TopicPartition::new(&t.name, p.partition_id),
+                                Some(created_id),
+                            );
                         }
                     }
                 }
@@ -368,6 +378,13 @@ pub async fn handle_create_partitions(
             });
             continue;
         }
+        let custom_assignments: Option<Vec<Vec<i32>>> = t.assignments.and_then(|list| {
+            if list.is_empty() {
+                None
+            } else {
+                Some(list.into_iter().map(|a| a.broker_ids).collect())
+            }
+        });
         if req.validate_only {
             let (code, msg) = match meta.topics.get(&t.name) {
                 None => (
@@ -376,6 +393,12 @@ pub async fn handle_create_partitions(
                 ),
                 Some(tm) => {
                     let current_count = tm.partitions.len() as i32;
+                    let rf = tm
+                        .partitions
+                        .values()
+                        .next()
+                        .map(|p| p.replicas.len())
+                        .unwrap_or(1);
                     if t.count <= current_count {
                         (
                             ErrorCode::InvalidPartitions,
@@ -384,6 +407,52 @@ pub async fn handle_create_partitions(
                                 t.count
                             )),
                         )
+                    } else if let Some(ref manual) = custom_assignments {
+                        let added = (t.count - current_count) as usize;
+                        if manual.len() != added {
+                            (
+                                ErrorCode::InvalidReplicaAssignment,
+                                Some(format!(
+                                    "assignments count {} does not match added partitions {added}",
+                                    manual.len()
+                                )),
+                            )
+                        } else {
+                            let mut err = None;
+                            for (idx, replicas) in manual.iter().enumerate() {
+                                if replicas.len() != rf {
+                                    err = Some(format!(
+                                        "assignment for partition {} has {} replicas, expected {rf}",
+                                        current_count + idx as i32,
+                                        replicas.len()
+                                    ));
+                                    break;
+                                }
+                                let mut uniq = BTreeSet::new();
+                                for &bid in replicas {
+                                    if !meta.brokers.contains_key(&bid) {
+                                        err = Some(format!(
+                                            "unknown broker id {bid} in partition assignment"
+                                        ));
+                                        break;
+                                    }
+                                    if !uniq.insert(bid) {
+                                        err = Some(format!(
+                                            "duplicate broker id {bid} in partition assignment"
+                                        ));
+                                        break;
+                                    }
+                                }
+                                if err.is_some() {
+                                    break;
+                                }
+                            }
+                            if let Some(m) = err {
+                                (ErrorCode::InvalidReplicaAssignment, Some(m))
+                            } else {
+                                (ErrorCode::None, None)
+                            }
+                        }
                     } else {
                         (ErrorCode::None, None)
                     }
@@ -402,6 +471,7 @@ pub async fn handle_create_partitions(
             .propose(MetadataCommand::CreatePartitions {
                 topic: t.name.clone(),
                 new_total_count: t.count,
+                assignments: custom_assignments,
             })
             .await
         {
@@ -1909,7 +1979,15 @@ pub fn handle_describe_delegation_token(
 pub fn handle_list_client_metrics_resources(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
+    api_version: i16,
+    req: ListClientMetricsResourcesRequest,
 ) -> ListClientMetricsResourcesResponse {
+    const CONFIG_TYPE_TOPIC: i8 = 2;
+    const CONFIG_TYPE_BROKER: i8 = 4;
+    const CONFIG_TYPE_BROKER_LOGGER: i8 = 8;
+    const CONFIG_TYPE_CLIENT_METRICS: i8 = 16;
+    const CONFIG_TYPE_GROUP: i8 = 32;
+
     let meta = inner.metadata_cache.load();
     if !inner.authorizer.is_allowed(
         &conn.principal,
@@ -1926,10 +2004,245 @@ pub fn handle_list_client_metrics_resources(
             ..Default::default()
         };
     }
+
+    let wanted: BTreeSet<i8> = if api_version == 0 {
+        BTreeSet::from([CONFIG_TYPE_CLIENT_METRICS])
+    } else if req.resource_types.is_empty() {
+        BTreeSet::from([
+            CONFIG_TYPE_TOPIC,
+            CONFIG_TYPE_BROKER,
+            CONFIG_TYPE_BROKER_LOGGER,
+            CONFIG_TYPE_CLIENT_METRICS,
+            CONFIG_TYPE_GROUP,
+        ])
+    } else {
+        let supported = [
+            CONFIG_TYPE_TOPIC,
+            CONFIG_TYPE_BROKER,
+            CONFIG_TYPE_BROKER_LOGGER,
+            CONFIG_TYPE_CLIENT_METRICS,
+            CONFIG_TYPE_GROUP,
+        ];
+        for &rt in &req.resource_types {
+            if !supported.contains(&rt) {
+                return ListClientMetricsResourcesResponse {
+                    throttle_time_ms: 0,
+                    error_code: ErrorCode::InvalidRequest.code(),
+                    client_metrics_resources: Vec::new(),
+                    ..Default::default()
+                };
+            }
+        }
+        req.resource_types.into_iter().collect()
+    };
+
+    let mut resources: Vec<ClientMetricsResource> = Vec::new();
+    if wanted.contains(&CONFIG_TYPE_CLIENT_METRICS) {
+        for name in meta.client_metrics_configs.keys() {
+            resources.push(ClientMetricsResource {
+                name: name.clone(),
+                resource_type: CONFIG_TYPE_CLIENT_METRICS,
+                ..Default::default()
+            });
+        }
+    }
+    if wanted.contains(&CONFIG_TYPE_TOPIC) {
+        for name in meta.topics.keys() {
+            resources.push(ClientMetricsResource {
+                name: name.clone(),
+                resource_type: CONFIG_TYPE_TOPIC,
+                ..Default::default()
+            });
+        }
+    }
+    if wanted.contains(&CONFIG_TYPE_BROKER) {
+        for bid in meta.brokers.keys() {
+            resources.push(ClientMetricsResource {
+                name: bid.to_string(),
+                resource_type: CONFIG_TYPE_BROKER,
+                ..Default::default()
+            });
+        }
+    }
+    if wanted.contains(&CONFIG_TYPE_BROKER_LOGGER) {
+        for bid in meta.brokers.keys() {
+            resources.push(ClientMetricsResource {
+                name: bid.to_string(),
+                resource_type: CONFIG_TYPE_BROKER_LOGGER,
+                ..Default::default()
+            });
+        }
+    }
+    if wanted.contains(&CONFIG_TYPE_GROUP) {
+        let mut group_ids: BTreeSet<String> = meta.group_configs.keys().cloned().collect();
+        for gid in meta.group_offsets.keys() {
+            group_ids.insert(gid.clone());
+        }
+        for (gid, _, _, _) in inner.group_coordinator.read().list_groups() {
+            group_ids.insert(gid);
+        }
+        for gid in group_ids {
+            resources.push(ClientMetricsResource {
+                name: gid,
+                resource_type: CONFIG_TYPE_GROUP,
+                ..Default::default()
+            });
+        }
+    }
+
     ListClientMetricsResourcesResponse {
         throttle_time_ms: 0,
         error_code: ErrorCode::None.code(),
-        client_metrics_resources: Vec::new(),
+        client_metrics_resources: resources,
         ..Default::default()
+    }
+}
+
+pub async fn handle_update_features(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    api_version: i16,
+    req: UpdateFeaturesRequest,
+) -> UpdateFeaturesResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        return UpdateFeaturesResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to update cluster features".into()),
+            results: Vec::new(),
+            ..Default::default()
+        };
+    }
+
+    let mut results = Vec::with_capacity(req.feature_updates.len());
+    for upd in req.feature_updates {
+        let current = meta.feature_versions.get(&upd.feature).copied().unwrap_or(0);
+        let allow_downgrade = if api_version == 0 {
+            upd.allow_downgrade
+        } else {
+            upd.upgrade_type == 2 || upd.upgrade_type == 3
+        };
+        if upd.feature.is_empty() {
+            results.push(UpdatableFeatureResult {
+                feature: upd.feature,
+                error_code: ErrorCode::InvalidRequest.code(),
+                error_message: Some("feature name cannot be empty".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        if upd.max_version_level < current && !allow_downgrade {
+            results.push(UpdatableFeatureResult {
+                feature: upd.feature,
+                error_code: ErrorCode::InvalidUpdateVersion.code(),
+                error_message: Some(format!(
+                    "cannot downgrade feature from {current} to {} without downgrade permission",
+                    upd.max_version_level
+                )),
+                ..Default::default()
+            });
+            continue;
+        }
+        if req.validate_only {
+            results.push(UpdatableFeatureResult {
+                feature: upd.feature,
+                error_code: ErrorCode::None.code(),
+                error_message: None,
+                ..Default::default()
+            });
+            continue;
+        }
+        match inner
+            .raft
+            .propose(MetadataCommand::UpdateFeature {
+                name: upd.feature.clone(),
+                max_version: upd.max_version_level,
+            })
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) => results.push(UpdatableFeatureResult {
+                feature: upd.feature,
+                error_code: ErrorCode::None.code(),
+                error_message: None,
+                ..Default::default()
+            }),
+            Ok(MetadataApplyResult::Error(code, msg)) => results.push(UpdatableFeatureResult {
+                feature: upd.feature,
+                error_code: code.code(),
+                error_message: Some(msg),
+                ..Default::default()
+            }),
+            _ => results.push(UpdatableFeatureResult {
+                feature: upd.feature,
+                error_code: ErrorCode::UnknownServerError.code(),
+                error_message: Some("raft proposal failed".into()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    UpdateFeaturesResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        error_message: None,
+        results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_unregister_broker(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: UnregisterBrokerRequest,
+) -> UnregisterBrokerResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        return UnregisterBrokerResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to unregister broker".into()),
+            ..Default::default()
+        };
+    }
+    match inner
+        .raft
+        .propose(MetadataCommand::UnregisterBroker {
+            node_id: req.broker_id,
+        })
+        .await
+    {
+        Ok(MetadataApplyResult::Ok) => UnregisterBrokerResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::None.code(),
+            error_message: None,
+            ..Default::default()
+        },
+        Ok(MetadataApplyResult::Error(code, msg)) => UnregisterBrokerResponse {
+            throttle_time_ms: 0,
+            error_code: code.code(),
+            error_message: Some(msg),
+            ..Default::default()
+        },
+        _ => UnregisterBrokerResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::UnknownServerError.code(),
+            error_message: Some("raft proposal failed".into()),
+            ..Default::default()
+        },
     }
 }

@@ -20,6 +20,12 @@ use crate::index::{AbortedTxn, LeaderEpochIndex};
 use crate::io::{FileSlice, StorageIo};
 use crate::segment::Segment;
 
+pub type CompactionSnapshot = (
+    Arc<dyn StorageIo>,
+    Vec<SealedSegmentCompactInput>,
+    Vec<AbortedTxn>,
+);
+
 #[derive(Debug, Clone)]
 pub struct PartitionLogConfig {
     pub segment_size_bytes: u64,
@@ -81,13 +87,19 @@ pub struct PartitionLog {
     log_start_offset: Offset,
     high_watermark: Offset,
     last_stable_offset: Offset,
+    has_persisted_hw: bool,
     epoch_index: LeaderEpochIndex,
     hot_tail: HotTailRing,
     dirty: AtomicBool,
+    hw_dirty: AtomicBool,
     pending_sealed_flush: Mutex<Vec<PathBuf>>,
+    compacted_up_to_offset: Offset,
+    earliest_compacted_tombstone_ts: Option<TimestampMs>,
+    compacted_aborted_count: usize,
 }
 
 const LOG_START_OFFSET_FILE: &str = "log-start-offset-checkpoint";
+const HIGH_WATERMARK_FILE: &str = "high-watermark-checkpoint";
 
 impl PartitionLog {
     pub fn open(
@@ -149,6 +161,11 @@ impl PartitionLog {
         let log_start_offset = Self::load_log_start_offset(&dir, io.as_ref())?
             .map(|persisted| persisted.max(min_seg_base).min(leo))
             .unwrap_or(min_seg_base);
+        let persisted_hw = Self::load_high_watermark(&dir, io.as_ref())?;
+        let has_persisted_hw = persisted_hw.is_some();
+        let high_watermark = persisted_hw
+            .map(|hw| hw.clamp(log_start_offset, leo))
+            .unwrap_or(leo);
         let epoch_path = dir.join("leader-epoch-checkpoint");
         let epoch_index = LeaderEpochIndex::load(&epoch_path, io.as_ref())?;
         let hot_tail = HotTailRing::with_global_budget(
@@ -162,12 +179,17 @@ impl PartitionLog {
             config,
             segments,
             log_start_offset,
-            high_watermark: leo,
-            last_stable_offset: leo,
+            high_watermark,
+            last_stable_offset: high_watermark,
+            has_persisted_hw,
             epoch_index,
             hot_tail,
             dirty: AtomicBool::new(false),
+            hw_dirty: AtomicBool::new(false),
             pending_sealed_flush: Mutex::new(Vec::new()),
+            compacted_up_to_offset: 0,
+            earliest_compacted_tombstone_ts: None,
+            compacted_aborted_count: 0,
         })
     }
 
@@ -189,6 +211,48 @@ impl PartitionLog {
         let path = self.dir.join(LOG_START_OFFSET_FILE);
         let payload = format!("{}\n", self.log_start_offset);
         self.io.write_atomic_durable(&path, payload.as_bytes())
+    }
+
+    fn load_high_watermark(dir: &Path, io: &dyn StorageIo) -> RkResult<Option<Offset>> {
+        let path = dir.join(HIGH_WATERMARK_FILE);
+        if !io.exists(&path) {
+            return Ok(None);
+        }
+        let raw = io.read_all(&path)?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|e| RkError::CorruptData(format!("corrupt {HIGH_WATERMARK_FILE}: {e}")))?;
+        let parsed = text.trim().parse::<Offset>().map_err(|e| {
+            RkError::CorruptData(format!("invalid offset in {HIGH_WATERMARK_FILE}: {e}"))
+        })?;
+        Ok(Some(parsed))
+    }
+
+    pub fn persist_high_watermark(&self) -> RkResult<()> {
+        let path = self.dir.join(HIGH_WATERMARK_FILE);
+        let payload = format!("{}\n", self.high_watermark);
+        self.io.write_atomic_durable(&path, payload.as_bytes())?;
+        self.hw_dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn persist_high_watermark_if_dirty(&self) -> RkResult<()> {
+        if self.hw_dirty.load(Ordering::Acquire) {
+            self.persist_high_watermark()?;
+        }
+        Ok(())
+    }
+
+    pub fn has_persisted_high_watermark(&self) -> bool {
+        self.has_persisted_hw
+    }
+
+    /// Conservatively bounds high watermark during multi-replica recovery before replication
+    /// confirms committed offsets.
+    pub fn reset_high_watermark_for_recovery(&mut self, hw: Offset) {
+        let leo = self.log_end_offset();
+        let clamped = hw.clamp(self.log_start_offset, leo);
+        self.high_watermark = clamped;
+        self.last_stable_offset = self.last_stable_offset.min(clamped);
     }
 
     /// Iterates every validated RecordBatch across all local segments in offset order.
@@ -264,9 +328,17 @@ impl PartitionLog {
 
     pub fn set_high_watermark(&mut self, hw: Offset) {
         let leo = self.log_end_offset();
-        self.high_watermark = hw.clamp(self.log_start_offset, leo);
-        if self.last_stable_offset < self.high_watermark {
-            self.last_stable_offset = self.high_watermark;
+        let prev_hw = self.high_watermark;
+        let next_hw = hw.clamp(self.log_start_offset, leo);
+        self.high_watermark = next_hw;
+        if next_hw != prev_hw {
+            self.hw_dirty.store(true, Ordering::Release);
+        }
+        // Only pull LSO up alongside HW when no open transaction was holding LSO below prev_hw.
+        if self.last_stable_offset == prev_hw {
+            self.last_stable_offset = next_hw;
+        } else {
+            self.last_stable_offset = self.last_stable_offset.clamp(self.log_start_offset, next_hw);
         }
     }
 
@@ -280,6 +352,10 @@ impl PartitionLog {
 
     pub fn total_size_bytes(&self) -> u64 {
         self.segments.values().map(|s| s.size_bytes).sum()
+    }
+
+    pub fn hot_tail_used_bytes(&self) -> usize {
+        self.hot_tail.used_bytes()
     }
 
     pub fn end_offset_for_epoch(&self, epoch: LeaderEpoch) -> (LeaderEpoch, Offset) {
@@ -341,12 +417,14 @@ impl PartitionLog {
             .next_back()
             .is_some_and(|s| s.size_bytes > 0 && s.size_bytes + incoming_bytes > self.config.segment_size_bytes);
         if need_roll {
-            if self.dirty.swap(false, Ordering::AcqRel)
-                && let Some(prev) = self.segments.values().next_back()
-            {
-                self.pending_sealed_flush
-                    .lock()
-                    .push(prev.log_path.clone());
+            let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
+            if let Some(prev) = self.segments.values().next_back() {
+                if was_dirty {
+                    self.pending_sealed_flush
+                        .lock()
+                        .push(prev.log_path.clone());
+                }
+                prev.release_write_handles(self.io.as_ref());
             }
             let new_seg = Segment::create(&self.dir, first_offset, self.io.as_ref())?;
             self.segments.insert(first_offset, new_seg);
@@ -373,8 +451,7 @@ impl PartitionLog {
         }
 
         if advance_hw_immediately {
-            self.high_watermark = cursor_offset;
-            self.last_stable_offset = cursor_offset;
+            self.set_high_watermark(cursor_offset);
         }
 
         Ok(AppendResult {
@@ -410,12 +487,14 @@ impl PartitionLog {
             .next_back()
             .is_some_and(|s| s.size_bytes > 0 && s.size_bytes + incoming_bytes > self.config.segment_size_bytes);
         if need_roll {
-            if self.dirty.swap(false, Ordering::AcqRel)
-                && let Some(prev) = self.segments.values().next_back()
-            {
-                self.pending_sealed_flush
-                    .lock()
-                    .push(prev.log_path.clone());
+            let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
+            if let Some(prev) = self.segments.values().next_back() {
+                if was_dirty {
+                    self.pending_sealed_flush
+                        .lock()
+                        .push(prev.log_path.clone());
+                }
+                prev.release_write_handles(self.io.as_ref());
             }
             let new_seg = Segment::create(&self.dir, first_hdr.base_offset, self.io.as_ref())?;
             self.segments.insert(first_hdr.base_offset, new_seg);
@@ -602,13 +681,54 @@ impl PartitionLog {
             active.truncate_to(target_offset, self.io.as_ref())?;
         }
         self.hot_tail.truncate_from(target_offset);
+        self.compacted_up_to_offset = self.compacted_up_to_offset.min(target_offset);
+        self.earliest_compacted_tombstone_ts = None;
+        self.compacted_aborted_count = 0;
         self.epoch_index.truncate_from_end(target_offset);
         self.epoch_index
             .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
         let leo = self.log_end_offset();
         self.high_watermark = self.high_watermark.min(leo);
         self.last_stable_offset = self.last_stable_offset.min(self.high_watermark);
+        self.persist_high_watermark()?;
         Ok(())
+    }
+
+    /// Advances `log_start_offset` on a follower replica when the leader reports a higher
+    /// `log_start_offset` in a `FetchResponse` (replicating `DeleteRecords` & retention).
+    pub fn advance_log_start_offset(&mut self, new_start_offset: Offset) -> RkResult<Offset> {
+        let leo = self.log_end_offset();
+        let target = new_start_offset.clamp(self.log_start_offset, leo);
+        if target <= self.log_start_offset {
+            return Ok(self.log_start_offset);
+        }
+        let prev = self.log_start_offset;
+        self.log_start_offset = target;
+        if let Err(err) = self.persist_log_start_offset() {
+            self.log_start_offset = prev;
+            return Err(err);
+        }
+        if self.high_watermark < target {
+            self.high_watermark = target;
+            self.hw_dirty.store(true, Ordering::Release);
+        }
+        if self.last_stable_offset < target {
+            self.last_stable_offset = target;
+        }
+        let active_base = *self.segments.keys().next_back().unwrap_or(&0);
+        let deletable: Vec<Offset> = self
+            .segments
+            .iter()
+            .filter(|(base, seg)| **base < active_base && seg.next_offset <= target)
+            .map(|(base, _)| *base)
+            .collect();
+        for base in deletable {
+            if let Some(seg) = self.segments.get(&base) {
+                seg.delete_files(self.io.as_ref())?;
+            }
+            self.segments.remove(&base);
+        }
+        Ok(self.log_start_offset)
     }
 
     /// Advances `log_start_offset` (for `DeleteRecords`), persists the checkpoint durably,
@@ -695,30 +815,65 @@ impl PartitionLog {
         Ok(deleted)
     }
 
-    /// Snapshots sealed segment descriptors under a brief read lock so compaction I/O can
-    /// execute on a blocking thread without holding the partition write lock.
-    pub fn snapshot_sealed_for_compaction(
+    /// Snapshots sealed segment descriptors strictly below `min(LSO, HW)` under a brief read lock
+    /// so compaction I/O can execute on a blocking thread without holding the partition write lock
+    /// and without ever touching segments containing open/uncommitted transactions.
+    pub fn snapshot_sealed_for_compaction(&self) -> Option<CompactionSnapshot> {
+        self.snapshot_sealed_for_compaction_inner(None)
+    }
+
+    /// Time-aware compaction snapshot that skips already-clean sealed segments until either a new
+    /// cleanable sealed segment appears, aborted-txn state changes, or a retained tombstone
+    /// reaches `delete_retention_ms`.
+    pub fn snapshot_sealed_for_compaction_at(
         &self,
-    ) -> Option<(Arc<dyn StorageIo>, Vec<SealedSegmentCompactInput>)> {
+        now_ms: TimestampMs,
+        delete_retention_ms: i64,
+    ) -> Option<CompactionSnapshot> {
+        self.snapshot_sealed_for_compaction_inner(Some((now_ms, delete_retention_ms)))
+    }
+
+    fn snapshot_sealed_for_compaction_inner(
+        &self,
+        tombstone_check: Option<(TimestampMs, i64)>,
+    ) -> Option<CompactionSnapshot> {
         if self.segments.len() <= 1 {
             return None;
         }
         let active_base = *self.segments.keys().next_back()?;
+        let cleanable_upper = self.last_stable_offset.min(self.high_watermark);
         let inputs: Vec<SealedSegmentCompactInput> = self
             .segments
             .iter()
-            .filter(|(base, _)| **base < active_base)
+            .filter(|(base, seg)| **base < active_base && seg.next_offset <= cleanable_upper)
             .map(|(_, seg)| SealedSegmentCompactInput {
                 base_offset: seg.base_offset,
+                next_offset: seg.next_offset,
                 log_path: seg.log_path.clone(),
                 txn_index: seg.txn_index.clone(),
             })
             .collect();
         if inputs.is_empty() {
-            None
-        } else {
-            Some((Arc::clone(&self.io), inputs))
+            return None;
         }
+        let max_next_offset = inputs
+            .iter()
+            .map(|s| s.next_offset)
+            .max()
+            .unwrap_or(0);
+        let all_aborted = self.collect_aborted_txns(0, i64::MAX);
+        let has_new_sealed = max_next_offset > self.compacted_up_to_offset;
+        let aborted_changed = all_aborted.len() != self.compacted_aborted_count;
+        let tombstone_due = match (tombstone_check, self.earliest_compacted_tombstone_ts) {
+            (Some((now_ms, delete_retention_ms)), Some(ts)) if delete_retention_ms >= 0 => {
+                now_ms.saturating_sub(ts) >= delete_retention_ms
+            }
+            _ => false,
+        };
+        if !has_new_sealed && !aborted_changed && !tombstone_due {
+            return None;
+        }
+        Some((Arc::clone(&self.io), inputs, all_aborted))
     }
 
     /// Atomically swaps pre-staged `.log.cleaned` files into sealed segments while NEVER
@@ -735,10 +890,11 @@ impl PartitionLog {
             }
             if st.is_empty {
                 let _ = self.io.remove_file(&st.tmp_log_path);
-                if let Some(seg) = self.segments.remove(&st.base_offset) {
+                if let Some(seg) = self.segments.get(&st.base_offset) {
                     seg.delete_files(self.io.as_ref())?;
-                    applied_any = true;
                 }
+                self.segments.remove(&st.base_offset);
+                applied_any = true;
             } else {
                 let log_path = self.segments[&st.base_offset].log_path.clone();
                 if let Err(err) = self.io.rename(&st.tmp_log_path, &log_path) {
@@ -752,10 +908,16 @@ impl PartitionLog {
                     self.io.as_ref(),
                     false,
                 )?;
+                rebuilt.release_write_handles(self.io.as_ref());
                 self.segments.insert(st.base_offset, rebuilt);
                 applied_any = true;
             }
         }
+        self.compacted_up_to_offset = self
+            .compacted_up_to_offset
+            .max(staged.cleaned_up_to_offset);
+        self.earliest_compacted_tombstone_ts = staged.earliest_kept_tombstone_ts;
+        self.compacted_aborted_count = staged.aborted_txns_count;
         if applied_any {
             if let Some(&first_base) = self.segments.keys().next() {
                 let next_start = self.log_start_offset.max(first_base);
@@ -776,7 +938,9 @@ impl PartitionLog {
         now_ms: TimestampMs,
         delete_retention_ms: i64,
     ) -> RkResult<CompactionStats> {
-        let Some((io, inputs)) = self.snapshot_sealed_for_compaction() else {
+        let Some((io, inputs, aborted_txns)) =
+            self.snapshot_sealed_for_compaction_at(now_ms, delete_retention_ms)
+        else {
             return Ok(CompactionStats {
                 segments_cleaned: 0,
                 records_in: 0,
@@ -784,7 +948,13 @@ impl PartitionLog {
                 tombstones_removed: 0,
             });
         };
-        let staged = prepare_compaction(&inputs, now_ms, delete_retention_ms, io.as_ref())?;
+        let staged = prepare_compaction(
+            &inputs,
+            &aborted_txns,
+            now_ms,
+            delete_retention_ms,
+            io.as_ref(),
+        )?;
         self.apply_staged_compaction(staged)
     }
 
@@ -798,6 +968,7 @@ impl PartitionLog {
         if let Some(active) = self.segments.values().next_back() {
             active.sync(self.io.as_ref())?;
         }
+        self.persist_high_watermark()?;
         self.dirty.store(false, Ordering::Release);
         Ok(())
     }
@@ -828,8 +999,9 @@ impl PartitionLog {
         self.dirty.store(true, Ordering::Release);
     }
 
-    /// Reads all sealed (non-active) segments not yet present in `already_uploaded_bases`
-    /// so KIP-405 Tiered Storage can upload them to remote object storage.
+    /// Reads all sealed (non-active) segments strictly below `min(LSO, HW)` not yet present in
+    /// `already_uploaded_bases` so KIP-405 Tiered Storage never offloads or evicts an active open
+    /// transaction before completion.
     pub fn sealed_segments_for_offload(
         &self,
         already_uploaded_bases: &BTreeSet<Offset>,
@@ -838,9 +1010,14 @@ impl PartitionLog {
             return Ok(Vec::new());
         }
         let active_base = *self.segments.keys().next_back().unwrap();
+        let stable_upper = self.last_stable_offset.min(self.high_watermark);
         let mut out = Vec::new();
         for (&base, seg) in &self.segments {
-            if base >= active_base || seg.size_bytes == 0 || already_uploaded_bases.contains(&base) {
+            if base >= active_base
+                || seg.size_bytes == 0
+                || seg.next_offset > stable_upper
+                || already_uploaded_bases.contains(&base)
+            {
                 continue;
             }
             let raw = self.io.read_all(&seg.log_path)?;

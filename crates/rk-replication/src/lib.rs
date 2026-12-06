@@ -7,11 +7,13 @@ use rk_metadata::{ClusterMetadata, PartitionMetadata};
 pub struct FollowerProgress {
     pub broker_id: NodeId,
     pub log_end_offset: Offset,
+    pub log_start_offset: Offset,
     pub last_fetch_ms: TimestampMs,
     pub last_caught_up_ms: TimestampMs,
 }
 
-/// Leader-side replication state tracking follower LEOs, High Watermark (HW), and ISR shrink/expand.
+/// Leader-side replication state tracking follower LEOs, LogStartOffsets, High Watermark (HW),
+/// and ISR shrink/expand.
 #[derive(Debug, Clone)]
 pub struct LeaderReplicaState {
     pub leader_id: NodeId,
@@ -19,6 +21,7 @@ pub struct LeaderReplicaState {
     pub replicas: Vec<NodeId>,
     pub isr: BTreeSet<NodeId>,
     pub leader_leo: Offset,
+    pub leader_log_start_offset: Offset,
     pub high_watermark: Offset,
     pub followers: BTreeMap<NodeId, FollowerProgress>,
 }
@@ -39,6 +42,7 @@ impl LeaderReplicaState {
                     FollowerProgress {
                         broker_id: r,
                         log_end_offset: if part.isr.contains(&r) { leader_leo } else { 0 },
+                        log_start_offset: 0,
                         last_fetch_ms: now_ms,
                         last_caught_up_ms: now_ms,
                     },
@@ -53,6 +57,7 @@ impl LeaderReplicaState {
             replicas: part.replicas.clone(),
             isr,
             leader_leo,
+            leader_log_start_offset: 0,
             high_watermark: hw,
             followers,
         }
@@ -68,12 +73,50 @@ impl LeaderReplicaState {
                 self.followers.entry(r).or_insert(FollowerProgress {
                     broker_id: r,
                     log_end_offset: 0,
+                    log_start_offset: 0,
                     last_fetch_ms: now_ms,
                     last_caught_up_ms: now_ms,
                 });
             }
         }
         self.followers.retain(|id, _| part.replicas.contains(id));
+    }
+
+    /// Updates leader's `log_start_offset` (e.g. after `DeleteRecords` or retention).
+    pub fn update_leader_log_start_offset(&mut self, log_start_offset: Offset) {
+        if log_start_offset > self.leader_log_start_offset {
+            self.leader_log_start_offset = log_start_offset;
+        }
+    }
+
+    /// Counts how many ISR replicas (including leader) have persisted `log_start_offset >= target`.
+    pub fn isr_log_start_replicated_count(&self, target: Offset) -> usize {
+        let mut count = usize::from(self.leader_log_start_offset >= target);
+        for &member in &self.isr {
+            if member == self.leader_id {
+                continue;
+            }
+            if let Some(f) = self.followers.get(&member)
+                && f.log_start_offset >= target
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Computes minimum `log_start_offset` across all active ISR replicas (safe durable delete watermark).
+    pub fn low_watermark_across_isr(&self) -> Offset {
+        let mut lwm = self.leader_log_start_offset;
+        for &member in &self.isr {
+            if member == self.leader_id {
+                continue;
+            }
+            if let Some(f) = self.followers.get(&member) {
+                lwm = lwm.min(f.log_start_offset);
+            }
+        }
+        lwm
     }
 
     /// Counts how many replicas (including the leader) have replicated up to at least `offset`.
@@ -114,8 +157,22 @@ impl LeaderReplicaState {
         follower_leo: Offset,
         now_ms: TimestampMs,
     ) -> (Offset, Option<IsrChangeDecision>) {
+        self.on_follower_fetch_with_start(follower_id, follower_leo, -1, now_ms)
+    }
+
+    /// Updates a follower's replicated LEO and `log_start_offset` upon receiving a replica `FetchRequest`.
+    pub fn on_follower_fetch_with_start(
+        &mut self,
+        follower_id: NodeId,
+        follower_leo: Offset,
+        follower_log_start_offset: Offset,
+        now_ms: TimestampMs,
+    ) -> (Offset, Option<IsrChangeDecision>) {
         if let Some(entry) = self.followers.get_mut(&follower_id) {
             entry.log_end_offset = follower_leo.min(self.leader_leo);
+            if follower_log_start_offset >= 0 {
+                entry.log_start_offset = follower_log_start_offset.max(entry.log_start_offset);
+            }
             entry.last_fetch_ms = now_ms;
             if follower_leo >= self.leader_leo {
                 entry.last_caught_up_ms = now_ms;

@@ -47,7 +47,7 @@ use rk_protocol::messages::offset_fetch_response::{
 };
 use rk_protocol::messages::sync_group_request::SyncGroupRequest;
 use rk_protocol::messages::sync_group_response::SyncGroupResponse;
-use rk_security::{OP_DELETE, OP_DESCRIBE, OP_READ, RESOURCE_GROUP};
+use rk_security::{OP_DELETE, OP_DESCRIBE, OP_READ, RESOURCE_GROUP, RESOURCE_TOPIC};
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
@@ -437,13 +437,26 @@ pub async fn handle_offset_commit(
     }
 
     let now_ms = inner.clock.now_ms();
+    let meta = inner.metadata_cache.load();
     let mut commits = Vec::new();
     let mut repl_commits = Vec::new();
-    let mut topic_shapes: Vec<(String, Vec<i32>)> = Vec::with_capacity(req.topics.len());
+    let mut topic_shapes: Vec<(String, Vec<i32>, bool)> = Vec::with_capacity(req.topics.len());
 
     for t in req.topics {
+        let topic_authorized = inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &t.name,
+            OP_READ,
+            &meta.acls,
+        );
         let mut part_ids = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
+            part_ids.push(p.partition_index);
+            if !topic_authorized {
+                continue;
+            }
             let ts = if p.commit_timestamp > 0 {
                 p.commit_timestamp
             } else {
@@ -468,49 +481,56 @@ pub async fn handle_offset_commit(
                     commit_timestamp_ms: ts,
                 },
             ));
-            part_ids.push(p.partition_index);
         }
-        topic_shapes.push((t.name, part_ids));
+        topic_shapes.push((t.name, part_ids, topic_authorized));
     }
 
     // Commit durably through Control Plane Raft BEFORE updating local memory or acknowledging.
-    let result_code = match inner
-        .raft
-        .propose(MetadataCommand::CommitGroupOffsets {
-            group_id: req.group_id.clone(),
-            offsets: repl_commits,
-        })
-        .await
-    {
-        Ok(MetadataApplyResult::Ok) => {
-            inner
-                .group_coordinator
-                .write()
-                .commit_offsets(&req.group_id, commits);
-            inner.persist_offsets();
-            ErrorCode::None.code()
+    let result_code = if repl_commits.is_empty() {
+        ErrorCode::None.code()
+    } else {
+        match inner
+            .raft
+            .propose(MetadataCommand::CommitGroupOffsets {
+                group_id: req.group_id.clone(),
+                offsets: repl_commits,
+            })
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) => {
+                inner
+                    .group_coordinator
+                    .write()
+                    .commit_offsets(&req.group_id, commits);
+                inner.persist_offsets();
+                ErrorCode::None.code()
+            }
+            Ok(MetadataApplyResult::Error(ec, _)) => ec.code(),
+            Ok(_) => {
+                inner
+                    .group_coordinator
+                    .write()
+                    .commit_offsets(&req.group_id, commits);
+                inner.persist_offsets();
+                ErrorCode::None.code()
+            }
+            Err(_) => ErrorCode::CoordinatorNotAvailable.code(),
         }
-        Ok(MetadataApplyResult::Error(ec, _)) => ec.code(),
-        Ok(_) => {
-            inner
-                .group_coordinator
-                .write()
-                .commit_offsets(&req.group_id, commits);
-            inner.persist_offsets();
-            ErrorCode::None.code()
-        }
-        Err(_) => ErrorCode::CoordinatorNotAvailable.code(),
     };
 
     let topic_resps = topic_shapes
         .into_iter()
-        .map(|(name, part_ids)| OffsetCommitResponseTopic {
+        .map(|(name, part_ids, topic_authorized)| OffsetCommitResponseTopic {
             name,
             partitions: part_ids
                 .into_iter()
                 .map(|partition_index| OffsetCommitResponsePartition {
                     partition_index,
-                    error_code: result_code,
+                    error_code: if topic_authorized {
+                        result_code
+                    } else {
+                        ErrorCode::TopicAuthorizationFailed.code()
+                    },
                     ..Default::default()
                 })
                 .collect(),

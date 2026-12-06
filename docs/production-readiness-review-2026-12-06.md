@@ -1,21 +1,24 @@
 # RustKafka 生产替换审核报告
 
-> **修复进度更新（2026-12-06 · `v0.1.5` · commit `61800d2`）**
-> - **核心结论变化**：原报告基于 `0b95efa`（`0.1.4`）发现的 **9 项 P0（2 项单机重启反例 + 5 项数据/共识/冷读故障路径 + 2 项安全边界）已全部修复并补充回归测试**；P1 中核心代码缺陷大部分已修复，部分运维/持久化/CI 门禁项完成部分收敛；Kafka 4.0–4.4 协议缺口、Share 协调器持久化、独立故障域长稳压测与跨产品迁移演练仍待后续版本完成。
-> - **当前修复验证**：`cargo test --workspace --locked` **79 passed / 0 failed**（较审计基线新增 12 项持久化、共识、冷读、ACL 与安全三节点集群回归测试）；`cargo clippy --locked --workspace --all-targets -- -D warnings` 零警告通过；`cargo build --release --locked --bin rustkafka` 及 `./target/release/rustkafka doctor` 通过。
-> - **状态标记约定**：`✅ 已修复 (v0.1.5)` 表示代码修复与自动化回归测试已合入；`🟡 部分修复 (v0.1.5)` 表示关键风险已收敛，仍有剩余子项；`⬜ 待后续` 表示尚未纳入 `v0.1.5`（协议扩展、外部压测或运维演练）。
+> **修复进度更新（2026-12-06 · `v0.1.5` → `v0.1.6` 复审后全量整改）**
+> - **核心结论变化**：
+>   - `v0.1.5`（`61800d2`）关闭了原基线 `0b95efa`（`0.1.4`）的两项单机重启反例及首批数据/安全 P0，但独立复审（详见 [production-readiness-retest-v0.1.5.md](production-readiness-retest-v0.1.5.md)）又发现 6 项客户端反例（三节点 `DeleteRecords` 切主回退、同名主题重建串旧数据、事务接管泄漏、压缩主题丢已确认值、管理 HTTP 写错节点假成功、`Ongoing` 事务无超时中止）、跨节点 marker 未等复制推进 HW 及 5 项源码风险（Follower 截断锁重入、Raft WAL 迁移中断、消费组过期计数串扰/KIP-848 缺回收、`OffsetCommit` 缺 Topic ACL、恢复 HW 初始取 LEO）。
+>   - **`v0.1.6` 已将上述复审全部本地可验证问题（全部 P0/P1/P2）以及 API 74 `v0–v1`（`ListConfigResources`）、API 57 `UpdateFeatures`、API 64 `UnregisterBroker`、Share Group Raft 持久化、CI/Release 多语言兼容门禁、删分区 FD 回收与 TCP accept 容错、及 18 小时压测定位的 5 项性能/观测问题全部修复落地**。
+>   - **剩余诚实边界**：Kafka 4.0–4.4 剩余缺失 API（4.4.0 剩余 15 个缺失 key 及既有 API 高版本扩展）、物理三故障域 RF=3 72 小时容量/断电等价试验，以及旧 Apache Kafka 存量数据迁移/回退演练，仍作为全面生产替换的独立签收前提保留。
+> - **当前验证结果（`v0.1.6`）**：`cargo clippy --locked --workspace --all-targets -- -D warnings` 零警告；`cargo test --workspace --locked` **94 passed / 0 failed**；`cargo build --release --locked --bin rustkafka` 与 `./target/release/rustkafka doctor` 通过；`TARGETS=rustkafka bash tests/compat/run_matrix.sh` **7/7 外部客户端栈全部 PASS**。
+> - **状态标记约定**：`✅ 已修复` 表示代码修复与自动化回归测试已合入验证；`🟡 部分修复` 表示关键风险已收敛，仍有剩余子项；`⬜ 待后续` 表示仍需独立协议扩展、物理三故障域压测或运维演练。
 
 **原始审核结论（基线 `0.1.4`）：不通过生产替换验收。** 当前版本可以用于隔离环境中的客户端联调。即使在单节点、正常停机、同目录重启的条件下，也能读到重启前未提交的事务消息，并观察到已完成的日志前缀删除失效。这两项足以阻止承载依赖事务隔离或数据删除语义的业务。
 
 审核日期为 2026-12-06，基线为 `main` 的 `0b95efa25c6b4a50ddfc0f593f0ca64ee44aca71`，工作区版本 `0.1.4`。审核覆盖 14 个 crate 所属的协议生成与编解码、Broker、配置、存储、元数据与共识、复制、协调器、安全、HTTP 管理、CLI 与启动入口，以及客户端套件、部署脚本和发布工作流。运行环境为 macOS ARM64、Rust 1.99.1。文中“实测”指本次执行，“源码”指可定位的实现路径，“历史”指仓库既有报告。
 
-| 验收要求 | 基线判断（0.1.4） | 当前状态（v0.1.5） | 决定性证据与修复进展 |
+| 验收要求 | 基线判断（0.1.4） | 当前状态（v0.1.6） | 决定性证据与修复进展 |
 |---|---|---|---|
-| Kafka 3.9–4.4 所有协议 | 未达标 | 🟡 部分进展 | 4.4.0 公布的 77 个 API 中原缺 18 个、19 个版本范围不足。`v0.1.5` 补齐 API 74 v0（`ListClientMetricsResources`，公布 key 增至 60 个）；其余 4.0–4.4 新 API、版本上限及控制器互操作仍待后续补齐。 |
-| 主流客户端所有方法 | 未达标 | 🟡 部分修复 | `v0.1.5` 已修复 `create_partitions(validate_only=True)` 预检假成功、`IncrementalAlterConfigs` `APPEND`/`SUBTRACT` 语义、`electLeaders` 宽泛异常断言与 Python 锁版本；Java 4.4.0 `listConfigResources()`（v1）及全语言公开方法清单待后续补齐。 |
-| 稳定性、耐久性及故障恢复 | 未达标 | 🟡 核心 P0 已关闭 | 两项单机重启反例及 5 项源码判定 P0（跨节点 `EndTxn`、`OffsetCommit` 共识/代次校验、3 阶段安全副本重分配、Raft WAL fsync、冷读 `read_committed`）均已修复并通过回归；P1 中仅 Share 状态持久化仍待后续，真实物理断电测试需独立环境复核。 |
-| 生产性能与容量 | 证据不足 | 🟡 源码瓶颈已缓解 | `v0.1.5` 已消除 Raft 整份 JSON 写放大并将日志压缩移出分区写锁；仍缺少独立三故障域 RF=3 长稳与容量压测数据。 |
-| 自助部署并替换现有 Kafka | 未达标 | 🟡 安全边界已关闭 | `v0.1.5` 已收紧默认管理面监听与鉴权、补全全协议 ACL、打通节点间 TLS/mTLS + SASL 及 Raft 安全传输、增强 `/readyz` 与 `DescribeQuorum`；存量数据迁移、滚动升级与回滚演练仍待后续完成。 |
+| Kafka 3.9–4.4 所有协议 | 未达标 | 🟡 部分进展 | 公布 key 从 59 增至 **62 个**：补齐 API 74 `v0–v1`（`ListConfigResources` 枚举 5 类配置资源）、API 57 `UpdateFeatures`（`[0, 1]`）与 API 64 `UnregisterBroker`（`[0, 0]`）；4.4.0 剩余 15 个缺失 key、既有 API 4.0–4.4 高版本上限及控制器互操作仍待后续补齐。 |
+| 主流客户端所有方法 | 未达标 | 🟡 主流栈与已知反例已闭环 | `v0.1.5`–`v0.1.6` 已修复 `create_partitions(validate_only=True)` 预检与自定义 `assignments` 校验/下发、`IncrementalAlterConfigs` 列表增删、`electLeaders` 严格断言、Python 锁版本及 API 74 `v1` `ListConfigResources` 真实枚举；7/7 外部客户端矩阵全通过；4.4 全量公开方法逐项差分清单仍待后续建立。 |
+| 稳定性、耐久性及故障恢复 | 未达标 | ✅ 本地可测 P0/P1 全关闭（物理三故障域待签） | 原报告与复审报告中的全部本地可验证问题均已修复并固化回归（94/94 通过）：三节点 `DeleteRecords` 切主保留、`TopicId` 代际隔离、事务接管/超时中止与 marker 等待 `min.insync.replicas` 推进 HW、压缩与冷存严守 `min(LSO, HW)` 与跨段中止、Follower 截断无自锁+KIP-101 截断、Raft WAL 原子迁移、HW checkpoint 持久化、Classic/KIP-848 消费组过期回收、Share Group Raft 持久化与重启恢复、删分区 FD 回收与 `accept()` 容错；真实物理整机断电复核仍待独立硬件环境。 |
+| 生产性能与容量 | 证据不足 | 🟡 单机长稳与源码瓶颈已收敛 | 已落地 Raft CRC32C WAL、后台无锁压缩+跳过干净段、`mimalloc` 全局分配器+常驻缓存预算纳管、封存段释放写句柄、长轮询等待剥离延迟直方图，并完成 18 小时单机混合负载（8 亿+ 条 / 1.036 TB / 0 错误 / 0 EOS 泄露，详见 [soak-stability-test-report-2026-12-06.md](soak-stability-test-report-2026-12-06.md)）；独立三故障域 RF=3 长稳与容量压测仍待执行。 |
+| 自助部署并替换现有 Kafka | 未达标 | 🟡 安全与可观测性已闭环 | 已收紧管理 HTTP 默认回环+鉴权+路由至真 Leader 写入、补齐全协议含 `OffsetCommit` 逐 Topic ACL、打通节点间 mTLS+SASL 与 Raft 加密传输、修复 `/readyz` 与 `DescribeQuorum` 真实 Raft 控制端口，并将 Python+Node 兼容门禁接入 CI/Release；存量数据迁移、滚动升级与回滚演练仍待后续完成。 |
 
 ## 一、协议逐版本核对
 
@@ -32,11 +35,11 @@
 
 ¹ 从各官方容器内对应版本 `kafka-clients-*.jar` 的 `common/message/*Request.json` 统计 `validVersions != "none"`。这里也包含控制器、内部或取决于功能配置的请求，所以与监听端计数不同。每条版本线实测一个正式补丁版本，其余补丁版本未经逐个验证。官方版本出处见 [Apache Kafka 发布下载页](https://kafka.apache.org/community/downloads/)。
 
-**4.4.0 普通监听端缺失的 18 个 key**（`v0.1.5` 进度标注）
+**4.4.0 普通监听端缺失的 18 个 key**（`v0.1.6` 进度标注：已补齐 3 个，剩余 15 个）
 
 | 用途 | 缺失的 API | 当前状态 |
 |---|---|---|
-| 配置与管理 | `34 AlterReplicaLogDirs`、`57 UpdateFeatures`、`64 UnregisterBroker`、`74 ListConfigResources`（3.9 中名为 `ListClientMetricsResources`） | 🟡 `74` 已补齐 v0（`ListClientMetricsResources`）；`74` v1 及 `34`/`57`/`64` ⬜ 待后续 |
+| 配置与管理 | `34 AlterReplicaLogDirs`、`57 UpdateFeatures`、`64 UnregisterBroker`、`74 ListConfigResources`（3.9 中名为 `ListClientMetricsResources`） | 🟡 `57`（`[0,1]`）、`64`（`[0,0]`）、`74`（`[0,1]` 真实枚举 5 类资源）已在 `v0.1.6` 补齐；`34 AlterReplicaLogDirs` ⬜ 待后续 |
 | 集群成员 | `80 AddRaftVoter`、`81 RemoveRaftVoter`、`94 UnregisterController` | ⬜ 待后续 |
 | Share 状态与位点 | `83 InitializeShareGroupState`、`84 ReadShareGroupState`、`85 WriteShareGroupState`、`86 DeleteShareGroupState`、`87 ReadShareGroupStateSummary`、`90 DescribeShareGroupOffsets`、`91 AlterShareGroupOffsets`、`92 DeleteShareGroupOffsets` | ⬜ 待后续 |
 | Streams 新消费组协议 | `88 StreamsGroupHeartbeat`、`89 StreamsGroupDescribe`、`93 StreamsGroupTopologyDescriptionUpdate` | ⬜ 待后续 |
@@ -71,7 +74,7 @@
 
 | 方法及前提 | 官方对照 | RustKafka 0.1.4 实测 | 业务影响 | 修复状态（v0.1.5） |
 |---|---|---|---|---|
-| 取自官方镜像的 Java 4.4.0 `Admin.listConfigResources().all().get()` | 4.4.0 成功，本机测试实例返回 9 个配置资源 | `UnsupportedVersionException: The node does not support LIST_CONFIG_RESOURCES` | 使用该接口的管理工具无法列举配置资源。 | 🟡 部分修复：已补齐 API 74 v0（`ListClientMetricsResources`），4.1+ v1 `ListConfigResources` 待后续 schema 升级。 |
+| 取自官方镜像的 Java 4.4.0 `Admin.listConfigResources().all().get()` | 4.4.0 成功，本机测试实例返回 9 个配置资源 | `UnsupportedVersionException: The node does not support LIST_CONFIG_RESOURCES` | 使用该接口的管理工具无法列举配置资源。 | ✅ 已修复（`v0.1.6`）：升级 API 74 至 Kafka 4.4.0 `v0–v1` 线缆协议，枚举 `TOPIC`/`BROKER`/`BROKER_LOGGER`/`CLIENT_METRICS`/`GROUP` 5 类资源并附端到端回归测试（注：本地 Maven 预装最高 4.1.1，4.4.0 jar 联机复跑留待 CI/发布环境）。 |
 | Python `AdminClient.create_partitions(..., validate_only=True)`，对不存在的主题执行 | 4.4.0 返回 `UNKNOWN_TOPIC_OR_PART`（3） | 返回成功 | 自动化发布的预检会放行错误计划。`dispatcher/admin.rs:339` 在校验模式下直接构造成功结果。 | ✅ 已修复：校验模式执行完整主题/分区数/重复校验，仅校验通过才返回成功并补充单测。 |
 | Java 兼容测试 `electLeaders()` 宽泛吞掉 `ExecutionException` | 仅在无需选主时返回 `ElectionNotNeededException` | 捕获全部 `ExecutionException` | 其他服务端错误可能被测试静默放过。 | ✅ 已修复：`KafkaCompatTest.java` 改为严格断言 `ElectionNotNeededException`。 |
 | `IncrementalAlterConfigs` 的 `APPEND`/`SUBTRACT`/未知操作码 | 列表追加/移除，非法操作码报错 | 均走赋值分支，导致列表增删变成覆盖 | 增量配置修改可能误覆盖原有配置列表。 | ✅ 已修复：按逗号分隔列表执行 `APPEND`/`SUBTRACT` 并拒绝未知操作码，补充单测。 |
@@ -98,24 +101,24 @@ P0 表示会破坏业务正确性或生产安全边界，P1 表示相应功能�
 
 | 级别 | 前提、实现与实际影响 | 关键代码 | 验收条件 | 修复状态（v0.1.5） |
 |---|---|---|---|---|
-| P0 | 跨节点结束事务时忽略远端 marker RPC 结果，本地 marker 追加和部分 Raft 提议失败也未传回；流程仍将事务置为完成并返回成功。恢复器只处理 Prepare 状态，可能留下部分分区或事务性位点与最终决定不一致。 | `crates/rk-broker/src/dispatcher/txn.rs:57`、`:353`、`:424`、`:453`、`:461`、`:546` | 在决定持久化、各分区 marker、位点提交前后分别注入失败；最终决定可恢复，逐分区幂等补齐，消费结果及位点一致。 | ✅ 已修复：完整传播 Raft、本地 marker（含 `single_isr` 约束）、远端 `WriteTxnMarkers` RPC 与 `CommitGroupOffsets` 错误，记录已写分区/已提交位点并支持 `Prepare*` 可恢复重入与回滚；新增跨节点 EOS 事务测试。 |
-| P0 | 普通 OffsetCommit 先构造分区成功、修改本机内存，再忽略 Raft 错误；本地快照写入失败也未上报。失去多数派时客户端可能收到无法在新主恢复的成功位点。处理路径也未验证请求中的组代次和成员身份。 | `crates/rk-broker/src/dispatcher/groups.rs:323`、`:360`、`:377`，`crates/rk-broker/src/broker.rs:119` | 隔离协调器、切主和旧代成员提交时，成功回执均可在新主验证，过期提交不能覆盖新进度。 | ✅ 已修复：新增 `validate_offset_commit` 校验代次/成员/实例，改为 Raft 提交成功后再更新本机内存并上报错误；新增失多数派拒绝提交与过期成员拒绝测试。 |
-| P0 | 整组更换副本时，元数据立即替换副本集合；新旧 ISR 无交集时直接把第一个新副本放进 ISR 并可能提升为主，没有已追平的前提。历史记录可能随迁移失去可读来源。 | `crates/rk-metadata/src/lib.rs:588`，`crates/rk-broker/src/dispatcher/admin.rs:590` | 在带历史数据的互不相交副本集之间迁移，全程校验已确认消息；新副本追平后才能切主和移除旧副本。 | ✅ 已修复：实现 KIP-455 三阶段安全迁移（`OAR ∪ RAR` → 新副本追平进入 ISR → 切主与缩容）及 `CancelPartitionReassignment`；新增互不相交副本集迁移端到端测试。 |
-| P0 | 元数据 Raft 的投票、日志及状态机以临时文件写入再 rename；日志追加随即通知 `log_io_completed(Ok)`，没有同步文件和父目录。进程被杀后恢复无法验证主机掉电后的这条承诺。 | `crates/rk-raft/src/lib.rs:142`、`:181`、`:220`、`:298` | 刷盘确认与真实介质持久性一致，在独立故障域进行断电等价试验，验证投票、已提交元数据和客户端回执前缀。 | ✅ 已修复（软件持久化层）：改为 CRC32C 帧格式追加写 `raft_log.wal` + `raft_meta.json`，在 `spawn_blocking` 中同步文件与父目录并支持状态机 checkpoint + WAL 重放与旧 JSON 平滑迁移；物理整机断电复核仍待独立硬件环境。 |
-| P0 | 远端归档回读只按 HW 截取，未传入 `read_committed`，且回包总给空的中止事务列表。事务记录迁入冷段后，隔离行为可能与本地段不同。 | `crates/rk-broker/src/dispatcher/data.rs:777`、`:796`、`:856`、`:908` | 同一组提交、中止和未完成事务在热读、冷读、驱逐后重启三种路径返回相同记录序列。 | ✅ 已修复：远端冷读遵循 `read_committed` 边界并跨远程/本地段聚合去重 `aborted_transactions`；新增跨段中止事务冷读回归测试。 |
-| P1 | 副本切主时的 epoch 查询或截断失败，仍标记该 epoch 已同步，下一轮可能跳过分叉检查。`acks=all` 等待阶段只判断 HW，未重新检查等待期间 ISR 是否降至最小值以下。 | `crates/rk-broker/src/replication_task.rs:147`、`:159`、`:163`，`crates/rk-broker/src/dispatcher/data.rs:169`、`:428` | 分叉追赶过程中注入一次查询/截断失败，恢复后逐条一致；写入飞行中降低 ISR，对照官方错误及确认集合。 | ✅ 已修复：`synced_epochs` 仅在查询和截断均成功后写入（截断后重建生产者状态）；ISR 缩容经 Raft `AlterPartition` 提交后再推进 HW，`acks=all` 等待唤醒时复核领导权与 `min.insync.replicas` 并返回 `NotEnoughReplicasAfterAppend`（附回归测试）。 |
-| P1 | 日志压缩先从内存段表移走活动段及所有封存段，再执行可失败的 I/O；提前返回时未恢复段表，后台还忽略压缩结果。恢复扫描也将任意 batch 校验失败视为尾部截断，可能连同损坏位置之后的完好批次一起截掉。 | `crates/rk-storage/src/log.rs:616`，`crates/rk-broker/src/broker.rs:567`，`crates/rk-storage/src/segment.rs:86` | 分别注入清理 I/O 错误、尾部半写和封存段中部 CRC 损坏；保全可恢复数据，隔离故障分区并告警。 | ✅ 已修复：压缩改为两阶段非破坏性 `.log.cleaned` 暂存并移出写锁执行，出错清理且跳过中止事务；封存段及正常停机活动段遇损坏报 `CorruptData` 不静默截断，由 `StorageManager` 隔离至 `offline_partitions`（附回归测试）。 |
-| P1 | Share ACK 修改内存协调器，节点启动时重新构建空协调器；会话 epoch 在处理 ACK 之后校验。成功 ACK 的记录可能在切主后重新分发，过期请求也可能先产生副作用。 | `crates/rk-broker/src/dispatcher/share.rs:601`、`:623`，`crates/rk-broker/src/broker.rs:432` | 对 Accept、Release、Reject 分别做重启和所有权切换；旧 epoch 请求没有副作用，投递次数和终态与官方一致。 | 🟡 部分修复：已将 `ShareAcknowledge` 会话 epoch 校验前置到状态变更前并补充回归测试，补全 Share ACL 鉴权；Share 组状态持久化与切主恢复 ⬜ 待后续。 |
+| P0 | 跨节点结束事务时忽略远端 marker RPC 结果，本地 marker 追加和部分 Raft 提议失败也未传回；流程仍将事务置为完成并返回成功。恢复器只处理 Prepare 状态，可能留下部分分区或事务性位点与最终决定不一致。 | `crates/rk-broker/src/dispatcher/txn.rs:57`、`:353`、`:424`、`:453`、`:461`、`:546` | 在决定持久化、各分区 marker、位点提交前后分别注入失败；最终决定可恢复，逐分区幂等补齐，消费结果及位点一致。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：完整传播 Raft/本地/远端 marker 与位点错误；`v0.1.6` 进一步补齐多副本 marker 等待 `min.insync.replicas` 复制推进 HW、事务接管先中止旧事务与 `Ongoing` 事务超时自动中止（均附端到端回归）。 |
+| P0 | 普通 OffsetCommit 先构造分区成功、修改本机内存，再忽略 Raft 错误；本地快照写入失败也未上报。失去多数派时客户端可能收到无法在新主恢复的成功位点。处理路径也未验证请求中的组代次和成员身份。 | `crates/rk-broker/src/dispatcher/groups.rs:323`、`:360`、`:377`，`crates/rk-broker/src/broker.rs:119` | 隔离协调器、切主和旧代成员提交时，成功回执均可在新主验证，过期提交不能覆盖新进度。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：校验代次/成员/实例，Raft 提交成功后更新内存（成功回执依赖 Raft，本地快照仅作日志备份）；`v0.1.6` 补齐逐 Topic `READ` ACL 校验并附回归测试。 |
+| P0 | 整组更换副本时，元数据立即替换副本集合；新旧 ISR 无交集时直接把第一个新副本放进 ISR 并可能提升为主，没有已追平的前提。历史记录可能随迁移失去可读来源。 | `crates/rk-metadata/src/lib.rs:588`，`crates/rk-broker/src/dispatcher/admin.rs:590` | 在带历史数据的互不相交副本集之间迁移，全程校验已确认消息；新副本追平后才能切主和移除旧副本。 | ✅ 已修复（`v0.1.5`）：实现 KIP-455 三阶段安全迁移（`OAR ∪ RAR` → 新副本追平进入 ISR → 切主与缩容）及 `CancelPartitionReassignment`；附互不相交副本集迁移端到端测试。 |
+| P0 | 元数据 Raft 的投票、日志及状态机以临时文件写入再 rename；日志追加随即通知 `log_io_completed(Ok)`，没有同步文件和父目录。进程被杀后恢复无法验证主机掉电后的这条承诺。 | `crates/rk-raft/src/lib.rs:142`、`:181`、`:220`、`:298` | 刷盘确认与真实介质持久性一致，在独立故障域进行断电等价试验，验证投票、已提交元数据和客户端回执前缀。 | ✅ 已修复软件层（`v0.1.5`–`v0.1.6`）：CRC32C 追加写 `raft_log.wal` + `raft_meta.json` 并在 `spawn_blocking` 中 fsync 文件与父目录；`v0.1.6` 修复旧 JSON 迁移中断隐患（以 `raft_meta.json` 为原子提交点并附崩溃回归）；物理整机断电复核仍待独立硬件环境。 |
+| P0 | 远端归档回读只按 HW 截取，未传入 `read_committed`，且回包总给空的中止事务列表。事务记录迁入冷段后，隔离行为可能与本地段不同。 | `crates/rk-broker/src/dispatcher/data.rs:777`、`:796`、`:856`、`:908` | 同一组提交、中止和未完成事务在热读、冷读、驱逐后重启三种路径返回相同记录序列。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：冷读遵循 LSO 并聚合远端/本地中止事务；`v0.1.6` 进一步限制冷存卸载仅选择 `next_offset <= min(LSO, HW)` 封存段，杜绝未决事务段提前驱逐。 |
+| P1 | 副本切主时的 epoch 查询或截断失败，仍标记该 epoch 已同步，下一轮可能跳过分叉检查。`acks=all` 等待阶段只判断 HW，未重新检查等待期间 ISR 是否降至最小值以下。 | `crates/rk-broker/src/replication_task.rs:147`、`:159`、`:163`，`crates/rk-broker/src/dispatcher/data.rs:169`、`:428` | 分叉追赶过程中注入一次查询/截断失败，恢复后逐条一致；写入飞行中降低 ISR，对照官方错误及确认集合。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：`v0.1.6` 修复 Follower 截断重入 `RwLock` 自锁并补全 KIP-101 未知 epoch/空 Leader 回退截断，附 `e2e_follower_log_truncation_rebuilds_producer_state_without_deadlock`；`acks=all` 飞行中缩容返回 `NotEnoughReplicasAfterAppend`。 |
+| P1 | 日志压缩先从内存段表移走活动段及所有封存段，再执行可失败的 I/O；提前返回时未恢复段表，后台还忽略压缩结果。恢复扫描也将任意 batch 校验失败视为尾部截断，可能连同损坏位置之后的完好批次一起截掉。 | `crates/rk-storage/src/log.rs:616`，`crates/rk-broker/src/broker.rs:567`，`crates/rk-storage/src/segment.rs:86` | 分别注入清理 I/O 错误、尾部半写和封存段中部 CRC 损坏；保全可恢复数据，隔离故障分区并告警。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：两阶段无锁暂存、封存段损坏隔离；`v0.1.6` 进一步限制压缩上界 `min(LSO, HW)`、传入跨段 `aborted_txns`、修复空清理段先删文件后移表、跳过干净段重复重写并原子写 `.index`/`.timeindex`。 |
+| P1 | Share ACK 修改内存协调器，节点启动时重新构建空协调器；会话 epoch 在处理 ACK 之后校验。成功 ACK 的记录可能在切主后重新分发，过期请求也可能先产生副作用。 | `crates/rk-broker/src/dispatcher/share.rs:601`、`:623`，`crates/rk-broker/src/broker.rs:432` | 对 Accept、Release、Reject 分别做重启和所有权切换；旧 epoch 请求没有副作用，投递次数和终态与官方一致。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：会话 epoch 校验前置 + Share ACL；`v0.1.6` 新增 `ReplicatedSharePartitionState` 经 Raft 持久化 `ShareFetch`/`ShareAcknowledge` 状态并支持重启恢复（`e2e_share_group_ack_state_persists_across_broker_restart` **PASS**）。 |
 | P1 | 非分层分区的后台保留周期使用全局 `retention.ms/bytes`，未按主题覆盖值或仅 `compact` 策略选择删除行为。配置读回正确仍可能按另一个保留期限清理数据。 | `crates/rk-broker/src/broker.rs:583`，`crates/rk-storage/src/log.rs:550` | 不同保留时间、大小和 `compact`/`delete`/组合策略同时运行、实际滚段，按主题检查存留的 key 与 offset。 | ✅ 已修复：后台清理按主题 `cleanup.policy` 与 `retention.ms`/`retention.bytes` 覆盖值执行，保护仅 `compact` 主题不被按时/按量删除（附回归测试）。 |
 
 ## 四、安全、运维与发布
 
 | 级别 | 发现与影响 | 证据及通过条件 | 修复状态（v0.1.5） |
 |---|---|---|---|
-| P0 | 管理 HTTP 默认绑定所有网卡；关闭 Web UI 仅影响静态页面，读写管理路由依然存在。其变更入口没有统一身份和资源授权。Kafka 协议自身也有部分管理 handler 未接收调用者身份，已有 SASL 或 Topic 读写 ACL 测试不足以约束全管理面。 | `crates/rk-config/src/config.rs:382`、`crates/rk-admin-http/src/lib.rs:216`、`crates/rk-broker/src/dispatcher/mod.rs:309`、`dispatcher/admin.rs:908`。按身份、资源、操作做拒绝矩阵，验证拒绝无副作用；默认管理面应有明确访问边界。 | ✅ 已修复：HTTP 默认绑定改为 `127.0.0.1:18080`，增加 `admin_http_token` Bearer/Basic 鉴权、`enable_web_ui=false` 管理路由边界与 `/api/v1/config` 密钥脱敏；全量 Kafka 协议 handler 接入 ACL 校验（封堵 `CreateAcls`/`DeleteAcls`/`AlterUserScramCredentials`、自动建 topic 与 follower `Fetch` 越权），新增全 ACL 拒绝矩阵与 HTTP 鉴权测试。 |
-| P0 | 节点间副本 Fetch 和事务 marker 连接使用普通 TCP，而 Broker 的 Kafka 监听器可以整体要求 TLS/SASL。控制面也另有自己的 TCP RPC。单节点安全测试与明文三节点成功不能证明安全三节点能复制并维持 ISR。 | `crates/rk-broker/src/replication_task.rs:22`、`:203`，`crates/rk-broker/src/broker.rs:315`、`:475`，`crates/rk-raft/src/lib.rs:880`。在具备双向认证的三节点集群验证 RF=3 写入、切主、事务恢复和节点身份隔离。 | ✅ 已修复：节点间副本 Fetch/事务 marker RPC 支持 TLS/mTLS + SASL（`PLAIN`/`SCRAM-SHA-256`），Raft 控制面 RPC 支持 TLS/mTLS + `cluster_auth_token`；新增三节点 mTLS+SASL+ACL 集群复制与跨节点 EOS 事务端到端测试。 |
-| P1 | `/readyz` 仅判断是否知道 Raft leader。`DescribeQuorum` 给各 voter 填相同的元数据版本和当前时间，并使用固定 leader epoch。运维不能依赖这些值判断副本真实进度或选举历史。 | `crates/rk-admin-http/src/lib.rs:256`、`crates/rk-broker/src/dispatcher/mod.rs:545`、`:580`。阻断磁盘或暂停 follower 后验证就绪、真实落后量、错误计数与告警。 | ✅ 已修复：`/readyz` 校验 leader、未 fenced、存储目录健康及零 `offline_partitions`；`DescribeQuorum` 暴露 OpenRaft 真实 term、high watermark 与各 voter 复制进度（附单测）。 |
-| P1 | 发布会做 Clippy、workspace 测试、多平台打包及部分 `doctor` 冒烟。仓库所见工作流由 tag 或人工触发，发布门禁未包含客户端、三节点、差分、恢复和性能矩阵。兼容脚本发现 release 文件存在就复用，可能测到旧二进制。 | `.github/workflows/release.yml`、`tests/compat/run_matrix.sh`。将结果绑定 commit、二进制哈希、客户端锁文件和镜像摘要；阻止缺回归证据的版本发布。 | 🟡 部分修复：`release.yml` 补齐 `--locked` 并运行全量 79 项测试（含持久化/安全/三节点集群测试）；`run_matrix.sh` 默认每次重建 release 并打印 commit 与 sha256；外部多语言客户端、官方差分和长稳压测门禁 ⬜ 待后续。 |
+| P0 | 管理 HTTP 默认绑定所有网卡；关闭 Web UI 仅影响静态页面，读写管理路由依然存在。其变更入口没有统一身份和资源授权。Kafka 协议自身也有部分管理 handler 未接收调用者身份，已有 SASL 或 Topic 读写 ACL 测试不足以约束全管理面。 | `crates/rk-config/src/config.rs:382`、`crates/rk-admin-http/src/lib.rs:216`、`crates/rk-broker/src/dispatcher/mod.rs:309`、`dispatcher/admin.rs:908`。按身份、资源、操作做拒绝矩阵，验证拒绝无副作用；默认管理面应有明确访问边界。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：HTTP 默认绑定 `127.0.0.1:18080`、Bearer/Basic 鉴权、密钥脱敏、写入统一路由至真实 Leader 走 `Produce(acks=-1)` 契约；Kafka 协议全量含 `OffsetCommit` 逐 Topic `READ` ACL 已补齐并附回归。 |
+| P0 | 节点间副本 Fetch 和事务 marker 连接使用普通 TCP，而 Broker 的 Kafka 监听器可以整体要求 TLS/SASL。控制面也另有自己的 TCP RPC。单节点安全测试与明文三节点成功不能证明安全三节点能复制并维持 ISR。 | `crates/rk-broker/src/replication_task.rs:22`、`:203`，`crates/rk-broker/src/broker.rs:315`、`:475`，`crates/rk-raft/src/lib.rs:880`。在具备双向认证的三节点集群验证 RF=3 写入、切主、事务恢复和节点身份隔离。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：节点间副本 Fetch/事务 marker 支持 TLS/mTLS + SASL，Raft 支持 TLS/mTLS + `cluster_auth_token`；附安全三节点复制/EOS 事务及 marker 故障隔离回归测试。 |
+| P1 | `/readyz` 仅判断是否知道 Raft leader。`DescribeQuorum` 给各 voter 填相同的元数据版本和当前时间，并使用固定 leader epoch。运维不能依赖这些值判断副本真实进度或选举历史。 | `crates/rk-admin-http/src/lib.rs:256`、`crates/rk-broker/src/dispatcher/mod.rs:545`、`:580`。阻断磁盘或暂停 follower 后验证就绪、真实落后量、错误计数与告警。 | ✅ 已修复（`v0.1.5`–`v0.1.6`）：`/readyz` 校验 leader、未 fenced、存储目录与零 `offline_partitions`；`DescribeQuorum` 暴露 OpenRaft 真实 term/HW/voter 进度及真实 `cluster_addr` 控制端口。 |
+| P1 | 发布会做 Clippy、workspace 测试、多平台打包及部分 `doctor` 冒烟。仓库所见工作流由 tag 或人工触发，发布门禁未包含客户端、三节点、差分、恢复和性能矩阵。兼容脚本发现 release 文件存在就复用，可能测到旧二进制。 | `.github/workflows/release.yml`、`tests/compat/run_matrix.sh`。将结果绑定 commit、二进制哈希、客户端锁文件和镜像摘要；阻止缺回归证据的版本发布。 | ✅ 核心 CI/Release 门禁已落地（`v0.1.6`）：新增 `.github/workflows/ci.yml` 并在 `release.yml` `verify` 阶段接入 Python + Node.js 外部客户端兼容阻断门禁、Clippy 与全量 94 项测试；全版本官方容器差分与物理压测门禁留待独立 runner。 |
 | P1 | 跨产品切换和回退缺少经过验证的操作记录。原生 RecordBatch、可启动 CLI 和本机三节点脚本，无法保证旧 Kafka 的 topic ID、消费位点、事务状态、ACL、配置可在新集群连续使用。 | `crates/rk-storage/src/manager.rs:68`、`crates/rk-raft/src/lib.rs:260`、`scripts/cluster-3node.sh`。用脱敏存量数据演练新集群迁移、追平、停写切换、位点核对、回退；另做同产品跨版本升级与备份还原，记录 RPO/RTO。 | ⬜ 待后续：属于独立迁移演练、跨版本升级与 RPO/RTO 验收流程，未纳入本次代码修复。 |
 
 ## 五、性能、稳定性与实测边界
@@ -140,9 +143,9 @@ P0 表示会破坏业务正确性或生产安全边界，P1 表示相应功能�
 
 ## 六、关闭顺序与复核入口
 
-1. **先关闭数据与安全 P0（✅ 代码与自动化回归已完成 · `v0.1.5`）。** 已把两项正常重启反例固化为回归，并完成跨节点事务完成、位点成功回执、三阶段安全重分配、冷读隔离、Raft WAL 持久化与 mTLS+SASL+ACL 安全三节点集群修复与测试；真实物理主机断电等价试验待独立故障域硬件环境复核。
-2. **补齐协议与客户端契约（🟡 部分完成 · `v0.1.5`）。** 已修复 Python `validate_only` 预检反例、`IncrementalAlterConfigs` 增量语义、`electLeaders` 测试断言与 Python 依赖锁定，并补齐 API 74 v0；4.0–4.4 剩余缺失 API、版本上限、`ListConfigResources` v1、Share 状态持久化及全语言公开方法清单待后续版本补齐。
-3. **再签署生产容量与替换结论（⬜ 待后续）。** 需在独立三故障域环境收齐 RF=3 长稳压测、跨版本滚动升级、存量迁移和回退演练的原始数据与 RPO/RTO 记录，并与通过门禁的支持矩阵对齐后再签发最终生产替换结论。
+1. **先关闭数据与安全 P0（✅ 本地可验证项已全部关闭 · `v0.1.6`）。** 已关闭首轮报告及复审报告（[production-readiness-retest-v0.1.5.md](production-readiness-retest-v0.1.5.md)）中的全部数据正确性、事务隔离/接管/超时、三节点删除与同名重建、压缩边界、Follower 截断、Raft WAL 迁移、全 ACL 与安全三节点集群问题，共 94 项测试全绿；真实物理主机断电等价试验待独立故障域硬件环境复核。
+2. **补齐协议与客户端契约（🟡 核心增项已落地 · `v0.1.6`）。** 已补齐 API 74 `v0–v1`（`ListConfigResources`）、API 57 `UpdateFeatures`、API 64 `UnregisterBroker`（共 62 个 API）、Share Group Raft 持久化、自定义副本分配校验与 CI/Release 多语言兼容门禁，7 栈外部客户端矩阵全通过；4.0–4.4 剩余 15 个缺失 API、既有 API 高版本扩展及全语言方法级差分清单待后续补齐。
+3. **再签署生产容量与替换结论（⬜ 待后续）。** 虽已完成单节点 18 小时 1 TB+ 持续压测与 5 项瓶颈优化，仍需在独立三故障域环境收齐 RF=3 72 小时容量长稳、跨版本滚动升级、存量迁移和回退演练的原始数据与 RPO/RTO 记录，再签发全面生产替换结论。
 
 基础复核命令如下。`run_matrix.sh` 使用固定测试端口，应确认端口属于测试环境。前三条把构建产物和测试对齐到当前源码。协议表的计数可在同样配置的七个目标上读取 `ApiVersions`，以数值 key 和两个端点重新计算。
 
