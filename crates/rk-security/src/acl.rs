@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::collections::HashSet;
 
 use rk_metadata::AclBinding;
@@ -63,7 +64,7 @@ impl Authorizer {
             if acl.principal != "*" && acl.principal != "User:*" && acl.principal != principal {
                 continue;
             }
-            if acl.host != "*" && acl.host != host {
+            if acl.host != "*" && !hosts_match(&acl.host, host) {
                 continue;
             }
             if acl.operation != OP_ALL && acl.operation != operation {
@@ -86,4 +87,16 @@ fn resource_matches(pattern_type: i8, acl_name: &str, target: &str) -> bool {
         PATTERN_PREFIXED => target.starts_with(acl_name),
         _ => false,
     }
+}
+
+/// Compares ACL host rules against peer host with canonical IPv4-mapped IPv6 normalization
+/// so `::ffff:10.0.0.1` cannot bypass a DENY rule on `10.0.0.1` (and vice versa).
+fn hosts_match(acl_host: &str, peer_host: &str) -> bool {
+    if acl_host == peer_host {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (acl_host.parse::<IpAddr>(), peer_host.parse::<IpAddr>()) {
+        return a.to_canonical() == b.to_canonical();
+    }
+    false
 }

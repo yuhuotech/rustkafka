@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
@@ -33,8 +33,8 @@ use rk_protocol::{
 use rk_raft::{ChaosNetworkController, ClusterTransportSecurity, ControllerRaftNode};
 use rk_replication::{LeaderReplicaState, plan_controlled_shutdown_transfers};
 use rk_security::{
-    Authorizer, JwksValidator, KerberosAuthenticator, QuotaEnforcer, build_tls_acceptor,
-    build_tls_connector,
+    Authorizer, JwksValidator, KerberosAuthenticator, OP_WRITE, QuotaEnforcer, RESOURCE_TOPIC,
+    build_tls_acceptor, build_tls_connector, extract_peer_principal,
 };
 use rk_storage::{
     AbortedTxn, PartitionLog, PartitionLogConfig, PosixIo, RemoteStorageManager, StorageIo,
@@ -43,20 +43,29 @@ use rk_storage::{
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, Semaphore, watch};
+use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
 use crate::connection::ConnectionContext;
 use crate::dispatcher::{build_api_versions_response, dispatch_request};
+use crate::fetch_session::FetchSessionCache;
 use crate::metrics::BrokerMetrics;
 use crate::purgatory::Purgatory;
 use crate::replication_task::run_replication_loop;
+
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const FRAME_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default retention for completed transaction metadata, idle producer IDs, and expired group offsets (7 days).
+const DEFAULT_METADATA_GC_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 pub struct BrokerInner {
     pub config: Config,
     pub kafka_port: u16,
     pub max_message_bytes: usize,
+    pub socket_request_max_bytes: usize,
     pub clock: Arc<dyn Clock>,
     pub memory_budget: Arc<MemoryBudget>,
     pub storage: Arc<StorageManager>,
@@ -67,6 +76,9 @@ pub struct BrokerInner {
     pub share_coordinator: RwLock<ShareGroupCoordinator>,
     pub streams_coordinator: RwLock<StreamsGroupCoordinator>,
     pub txn_coordinator: RwLock<TransactionCoordinator>,
+    pub fetch_sessions: RwLock<FetchSessionCache>,
+    /// Per-transactional_id async mutex preventing concurrent `EndTxn` / background timeout abort races.
+    pub txn_end_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     pub producer_states: DashMap<TopicPartition, ProducerStateManager>,
     pub leader_states: DashMap<TopicPartition, LeaderReplicaState>,
     pub purgatory: Arc<Purgatory>,
@@ -80,7 +92,12 @@ pub struct BrokerInner {
     pub remote_storage: Option<Arc<dyn RemoteStorageManager>>,
     pub offsets_path: Option<PathBuf>,
     offsets_persist_lock: Mutex<()>,
+    sync_coordinators_lock: Mutex<()>,
     pub last_synced_meta_version: AtomicU64,
+    pub connection_semaphore: Arc<Semaphore>,
+    connection_drained: Arc<Notify>,
+    flush_in_flight: Arc<AtomicBool>,
+    compact_in_flight: Arc<AtomicBool>,
 }
 
 impl BrokerInner {
@@ -248,13 +265,18 @@ impl BrokerInner {
         log.set_last_stable_offset(lso);
     }
 
-    /// Synchronizes local storage generations, group offsets, share states & transaction state
-    /// from the latest Raft `ClusterMetadata` whenever `metadata_version` advances.
+    /// Synchronizes local storage generations, group offsets, share states, streams groups &
+    /// transaction state from the latest Raft `ClusterMetadata` strictly monotonically.
     pub fn sync_coordinators_if_needed(&self) {
+        let fast_ver = self.metadata_cache.load().metadata_version;
+        if fast_ver <= self.last_synced_meta_version.load(Ordering::Acquire) {
+            return;
+        }
+        let _sync_guard = self.sync_coordinators_lock.lock();
         let meta = self.metadata_cache.load();
         let ver = meta.metadata_version;
         let prev = self.last_synced_meta_version.load(Ordering::Acquire);
-        if prev == ver {
+        if ver <= prev {
             return;
         }
         if ver > 0 {
@@ -267,6 +289,7 @@ impl BrokerInner {
             for tp in purged {
                 self.leader_states.remove(&tp);
                 self.producer_states.remove(&tp);
+                self.purgatory.remove_partition(&tp);
             }
         }
         if !meta.group_offsets.is_empty() || prev != 0 {
@@ -274,25 +297,45 @@ impl BrokerInner {
                 .write()
                 .sync_replicated_offsets(&meta.group_offsets);
         }
-        if !meta.transactions.is_empty() {
+        if !meta.transactions.is_empty() || prev != 0 {
             self.txn_coordinator
                 .write()
                 .import_replicated(&meta.transactions);
         }
-        if !meta.share_states.is_empty() {
+        if !meta.share_states.is_empty() || prev != 0 {
             self.share_coordinator
                 .write()
                 .import_replicated_states(&meta.share_states);
         }
-        if !meta.streams_groups.is_empty() {
-            let mut sc = self.streams_coordinator.write();
-            for bytes in meta.streams_groups.values() {
+        if !meta.streams_groups.is_empty() || prev != 0 {
+            let mut decoded = BTreeMap::new();
+            for (gid, bytes) in &meta.streams_groups {
                 if let Ok(group) = serde_json::from_slice::<StreamsGroup>(bytes) {
-                    sc.import_group(group);
+                    decoded.insert(gid.clone(), group);
                 }
             }
+            self.streams_coordinator
+                .write()
+                .sync_replicated_groups(&decoded);
         }
         self.last_synced_meta_version.store(ver, Ordering::Release);
+    }
+
+    /// Returns the per-`transactional_id` serialization mutex used to guard `EndTxn`,
+    /// `InitProducerId` abort takeover, and background timeout/failover recovery.
+    pub fn txn_end_lock(&self, transactional_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.txn_end_locks
+            .entry(transactional_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Returns the monotonic coordinator epoch tied to the current Control Plane Raft term.
+    pub fn current_coordinator_epoch(&self) -> i32 {
+        let raft_ep = self.raft.current_term_epoch();
+        let mut tc = self.txn_coordinator.write();
+        tc.set_coordinator_epoch(raft_ep);
+        tc.coordinator_epoch()
     }
 
     /// Aborts any `Ongoing` transactions whose `transaction.timeout.ms` has expired so stale
@@ -303,16 +346,18 @@ impl BrokerInner {
             return 0;
         }
         let now_ms = self.clock.now_ms();
-        let (expired_plans, coord_epoch) = {
-            let mut tc = self.txn_coordinator.write();
-            let expired = tc.prepare_expired_ongoing_aborts(now_ms);
-            (expired, tc.coordinator_epoch())
-        };
+        let coord_epoch = self.current_coordinator_epoch();
+        let expired_plans = self
+            .txn_coordinator
+            .write()
+            .prepare_expired_ongoing_aborts(now_ms);
         if expired_plans.is_empty() {
             return 0;
         }
         let mut aborted = 0usize;
         for (tid, prev_epoch, plan) in expired_plans {
+            let lock = self.txn_end_lock(&tid);
+            let _guard = lock.lock().await;
             if let Err(err) = crate::dispatcher::txn::replicate_txn_state_pub(self, &tid).await {
                 tracing::warn!(
                     transactional_id = %tid,
@@ -353,16 +398,33 @@ impl BrokerInner {
         if self.raft.current_leader_id().await != Some(self.config.node_id) {
             return 0;
         }
-        let (plans, coord_epoch) = {
-            let tc = self.txn_coordinator.read();
-            (tc.pending_prepare_plans(), tc.coordinator_epoch())
-        };
+        let coord_epoch = self.current_coordinator_epoch();
+        let plans = self.txn_coordinator.read().pending_prepare_plans();
         if plans.is_empty() {
             return 0;
         }
         let now_ms = self.clock.now_ms();
         let mut recovered = 0usize;
         for (tid, plan) in plans {
+            let lock = self.txn_end_lock(&tid);
+            let _guard = lock.lock().await;
+            // Re-verify the transaction is still in Prepare* after acquiring the per-tid lock
+            let still_pending = self
+                .txn_coordinator
+                .read()
+                .describe(&tid)
+                .is_some_and(|m| {
+                    m.producer_id == plan.producer_id
+                        && m.producer_epoch == plan.producer_epoch
+                        && matches!(
+                            m.state,
+                            rk_coordinator::TxnState::PrepareCommit
+                                | rk_coordinator::TxnState::PrepareAbort
+                        )
+                });
+            if !still_pending {
+                continue;
+            }
             match crate::dispatcher::txn::execute_end_txn_plan(
                 self,
                 &tid,
@@ -384,17 +446,32 @@ impl BrokerInner {
         }
         recovered
     }
-    /// Produces a single pre-built RecordBatch through the full Kafka Broker produce contract
-    /// (`acks=-1`): executes locally when this node is the partition leader (enforcing
-    /// `min.insync.replicas` & HW replication) or forwards over Kafka RPC to the actual leader.
-    pub async fn produce_single_record(
+
+    /// Produces a single pre-built RecordBatch using the caller's authenticated principal and
+    /// host so Topic `OP_WRITE` ACLs are enforced before local append OR leader forwarding.
+    pub async fn produce_single_record_as(
         self: &Arc<Self>,
+        principal: &str,
+        peer_host: &str,
         topic: &str,
         partition: i32,
         raw_batch: Bytes,
     ) -> RkResult<i64> {
         self.sync_coordinators_if_needed();
         let meta = self.metadata_cache.load();
+        if !self.authorizer.is_allowed(
+            principal,
+            peer_host,
+            RESOURCE_TOPIC,
+            topic,
+            OP_WRITE,
+            &meta.acls,
+        ) {
+            return Err(RkError::kafka(
+                ErrorCode::TopicAuthorizationFailed,
+                format!("principal '{principal}' not authorized to write topic '{topic}'"),
+            ));
+        }
         let Some(tmeta) = meta.topics.get(topic) else {
             return Err(RkError::kafka(
                 ErrorCode::UnknownTopicOrPartition,
@@ -431,18 +508,11 @@ impl BrokerInner {
         };
 
         let resp = if pmeta.leader == self.config.node_id {
-            let super_principal = self
-                .config
-                .security
-                .super_users
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "User:ANONYMOUS".to_string());
-            let mut conn = ConnectionContext::new("127.0.0.1".into(), false);
-            conn.principal = super_principal;
+            let mut conn = ConnectionContext::new(peer_host.to_string(), false);
+            conn.principal = principal.to_string();
             match crate::dispatcher::data::handle_produce(
                 self,
-                &conn,
+                &mut conn,
                 Some("rustkafka-admin-http"),
                 9,
                 produce_req,
@@ -502,6 +572,24 @@ impl BrokerInner {
             ));
         }
         Ok(pr.base_offset)
+    }
+
+    /// Produces a single pre-built RecordBatch using the configured superuser (internal helper).
+    pub async fn produce_single_record(
+        self: &Arc<Self>,
+        topic: &str,
+        partition: i32,
+        raw_batch: Bytes,
+    ) -> RkResult<i64> {
+        let super_principal = self
+            .config
+            .security
+            .super_users
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "User:ANONYMOUS".to_string());
+        self.produce_single_record_as(&super_principal, "127.0.0.1", topic, partition, raw_batch)
+            .await
     }
 
     pub fn persist_offsets(&self) {
@@ -588,9 +676,16 @@ impl BrokerInner {
 
             let snapshots = {
                 let log = log_arc.read();
-                log.sealed_segments_for_offload(&uploaded_bases)?
+                match log.sealed_segments_for_offload(&uploaded_bases) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        tracing::warn!(partition = %tp, %err, "failed to snapshot sealed segments for tiered offload");
+                        continue;
+                    }
+                }
             };
 
+            let mut upload_failed = false;
             for snap in snapshots {
                 let seg_id = Uuid::new_v4().to_string();
                 let prefix = self.config.tiered_storage.s3_prefix.trim_matches('/');
@@ -598,7 +693,11 @@ impl BrokerInner {
                     "{prefix}/{}-{}/{:020}-{seg_id}.log",
                     tp.topic, tp.partition, snap.base_offset
                 );
-                remote.upload_segment(&object_key, snap.raw_log_bytes).await?;
+                if let Err(err) = remote.upload_segment(&object_key, snap.raw_log_bytes).await {
+                    tracing::warn!(partition = %tp, object_key = %object_key, %err, "tiered segment upload failed");
+                    upload_failed = true;
+                    break;
+                }
                 let rmeta = RemoteSegmentMetadata {
                     segment_id: seg_id,
                     topic: tp.topic.clone(),
@@ -607,7 +706,7 @@ impl BrokerInner {
                     end_offset: snap.end_offset,
                     max_timestamp: snap.max_timestamp,
                     size_bytes: snap.size_bytes,
-                    object_key,
+                    object_key: object_key.clone(),
                     aborted_txns: snap
                         .aborted_txns
                         .into_iter()
@@ -619,11 +718,21 @@ impl BrokerInner {
                         })
                         .collect(),
                 };
-                self.raft
+                if let Err(err) = self
+                    .raft
                     .propose(MetadataCommand::AddRemoteSegment(rmeta))
-                    .await?;
+                    .await
+                {
+                    tracing::warn!(partition = %tp, %err, "failed to record remote segment metadata in Raft");
+                    let _ = remote.delete_segment(&object_key).await;
+                    upload_failed = true;
+                    break;
+                }
                 uploaded_bases.insert(snap.base_offset);
                 uploaded_count += 1;
+            }
+            if upload_failed {
+                continue;
             }
 
             // Local eviction for segments already safely stored remotely
@@ -637,16 +746,18 @@ impl BrokerInner {
                 .get("local.retention.bytes")
                 .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(-1);
-            if local_ret_ms >= 0 || local_ret_bytes >= 0 {
-                let _ = log_arc.write().evict_offloaded_local_segments(
+            if (local_ret_ms >= 0 || local_ret_bytes >= 0)
+                && let Err(err) = log_arc.write().evict_offloaded_local_segments(
                     &uploaded_bases,
                     local_ret_ms,
                     local_ret_bytes,
                     now_ms,
-                );
+                )
+            {
+                tracing::warn!(partition = %tp, %err, "local tiered segment eviction failed");
             }
 
-            // Global retention cleanup for expired remote segments
+            // Global retention cleanup for expired remote segments (strictly contiguous prefix only!)
             let global_ret_ms = tmeta
                 .configs
                 .get("retention.ms")
@@ -658,20 +769,29 @@ impl BrokerInner {
                 if let Some(rsegs) = latest_meta.remote_segments_for(&tp) {
                     let mut new_global_start: Option<i64> = None;
                     for rs in rsegs {
-                        if rs.max_timestamp >= 0
-                            && now_ms.saturating_sub(rs.max_timestamp) > global_ret_ms
+                        if rs.max_timestamp < 0
+                            || now_ms.saturating_sub(rs.max_timestamp) <= global_ret_ms
                         {
-                            let _ = remote.delete_segment(&rs.object_key).await;
-                            let _ = self
-                                .raft
-                                .propose(MetadataCommand::DeleteRemoteSegment {
-                                    topic: tp.topic.clone(),
-                                    partition: tp.partition,
-                                    segment_id: rs.segment_id.clone(),
-                                })
-                                .await;
-                            new_global_start = Some(rs.end_offset);
+                            // Strictly stop at first non-expired segment so we never punch offset holes
+                            break;
                         }
+                        if let Err(err) = remote.delete_segment(&rs.object_key).await {
+                            tracing::warn!(partition = %tp, key = %rs.object_key, %err, "remote segment delete failed");
+                            break;
+                        }
+                        if let Err(err) = self
+                            .raft
+                            .propose(MetadataCommand::DeleteRemoteSegment {
+                                topic: tp.topic.clone(),
+                                partition: tp.partition,
+                                segment_id: rs.segment_id.clone(),
+                            })
+                            .await
+                        {
+                            tracing::warn!(partition = %tp, %err, "failed to remove remote segment from Raft");
+                            break;
+                        }
+                        new_global_start = Some(rs.end_offset);
                     }
                     if let Some(ns) = new_global_start {
                         log_arc.write().set_log_start_offset(ns);
@@ -690,6 +810,7 @@ pub struct Broker {
     kafka_addr: SocketAddr,
     cluster_addr: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
+    background_tasks: Vec<JoinHandle<()>>,
     _ephemeral_dir: Option<TempDir>,
 }
 
@@ -716,6 +837,9 @@ impl Broker {
         let hot_tail_bytes = config.effective_hot_tail_cache_bytes(&hw)?;
         let segment_size_bytes = config.segment_size_bytes()?;
         let max_message_bytes = config.max_message_bytes()?;
+        let socket_request_max_bytes = config
+            .socket_request_max_bytes()?
+            .max(max_message_bytes.saturating_add(1024 * 1024));
 
         let (data_dirs, ephemeral_dir) = if config.mode == RunMode::Ephemeral {
             let td = tempfile::tempdir()?;
@@ -824,30 +948,70 @@ impl Broker {
             last_heartbeat_ms: clock.now_ms(),
         };
 
-        // Join existing seed cluster OR bootstrap fresh 1-voter Raft quorum
+        // Join existing seed cluster OR bootstrap fresh 1-voter Raft quorum (split-brain safe!)
         let other_seeds: Vec<&String> = config
             .seed_nodes
             .iter()
-            .filter(|s| s.as_str() != advertise_cluster_addr.as_str() && s.as_str() != cluster_addr.to_string().as_str())
+            .filter(|s| {
+                s.as_str() != advertise_cluster_addr.as_str()
+                    && s.as_str() != cluster_addr.to_string().as_str()
+            })
             .collect();
+        let already_initialized = raft.is_initialized().await;
 
-        if config.mode == RunMode::Cluster && !other_seeds.is_empty() {
-            let mut joined = false;
-            for seed in other_seeds {
-                if raft
-                    .join_cluster(seed, advertise_cluster_addr.clone(), broker_info.clone(), 5)
-                    .await
-                    .is_ok()
+        if already_initialized {
+            // Restarting an existing persisted Raft node: NEVER call bootstrap_single_node!
+            // Wait briefly for quorum leader election and re-register this broker's live address.
+            for _ in 0..30 {
+                if raft.current_leader_id().await.is_some()
+                    && raft
+                        .propose(MetadataCommand::RegisterBroker(broker_info.clone()))
+                        .await
+                        .is_ok()
                 {
-                    joined = true;
                     break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        } else if config.mode == RunMode::Cluster && !other_seeds.is_empty() {
+            let mut joined = false;
+            let self_in_seeds = config.seed_nodes.iter().any(|s| {
+                s.as_str() == advertise_cluster_addr.as_str()
+                    || s.as_str() == cluster_addr.to_string().as_str()
+            });
+            let is_primary_seed = config.seed_nodes.first().is_some_and(|s| {
+                s.as_str() == advertise_cluster_addr.as_str()
+                    || s.as_str() == cluster_addr.to_string().as_str()
+            });
+            let max_attempts = if is_primary_seed { 2 } else { 8 };
+            'join_retry: for attempt in 0..max_attempts {
+                for seed in &other_seeds {
+                    if raft
+                        .join_cluster(seed, advertise_cluster_addr.clone(), broker_info.clone(), 5)
+                        .await
+                        .is_ok()
+                    {
+                        joined = true;
+                        break 'join_retry;
+                    }
+                }
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
             if !joined {
-                let effective_cid = metadata_cache.load().cluster_id.clone();
-                raft.bootstrap_single_node(advertise_cluster_addr).await?;
-                let _ = raft.propose(MetadataCommand::SetClusterId(effective_cid)).await?;
-                let _ = raft.propose(MetadataCommand::RegisterBroker(broker_info)).await?;
+                if self_in_seeds && is_primary_seed {
+                    let effective_cid = metadata_cache.load().cluster_id.clone();
+                    raft.bootstrap_single_node(advertise_cluster_addr).await?;
+                    let _ = raft.propose(MetadataCommand::SetClusterId(effective_cid)).await?;
+                    let _ = raft.propose(MetadataCommand::RegisterBroker(broker_info)).await?;
+                } else {
+                    let _ = raft.shutdown().await;
+                    return Err(RkError::Consensus(format!(
+                        "node {} failed to join any seed node {:?}; refusing to bootstrap split-brain cluster",
+                        config.node_id, other_seeds
+                    )));
+                }
             }
         } else {
             let effective_cid = metadata_cache.load().cluster_id.clone();
@@ -891,11 +1055,16 @@ impl Broker {
             group_coord.import_all_offsets(loaded);
         }
 
+        let max_conns = config.advanced.max_connections.max(1);
+        let flush_in_flight = Arc::new(AtomicBool::new(false));
+        let compact_in_flight = Arc::new(AtomicBool::new(false));
         let inner = Arc::new(BrokerInner {
             group_coordinator: RwLock::new(group_coord),
             share_coordinator: RwLock::new(ShareGroupCoordinator::default()),
             streams_coordinator: RwLock::new(StreamsGroupCoordinator::default()),
             txn_coordinator: RwLock::new(TransactionCoordinator::new(10_000)),
+            fetch_sessions: RwLock::new(FetchSessionCache::new()),
+            txn_end_locks: DashMap::new(),
             producer_states: DashMap::new(),
             leader_states: DashMap::new(),
             purgatory: Arc::new(Purgatory::new()),
@@ -907,6 +1076,7 @@ impl Broker {
             memory_budget: MemoryBudget::new(mem_budget_bytes),
             kafka_port: kafka_addr.port(),
             max_message_bytes,
+            socket_request_max_bytes,
             clock,
             storage,
             metadata_cache,
@@ -917,37 +1087,79 @@ impl Broker {
             remote_storage,
             offsets_path,
             offsets_persist_lock: Mutex::new(()),
+            sync_coordinators_lock: Mutex::new(()),
             last_synced_meta_version: AtomicU64::new(0),
+            connection_semaphore: Arc::new(Semaphore::new(max_conns)),
+            connection_drained: Arc::new(Notify::new()),
+            flush_in_flight: Arc::clone(&flush_in_flight),
+            compact_in_flight: Arc::clone(&compact_in_flight),
             config,
         });
         inner.sync_coordinators_if_needed();
         inner.recover_all_partition_producer_states();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
 
-        // Spawn Kafka TCP/TLS accept loop
+        // Spawn Kafka TCP/TLS accept loop with max_connections enforcement, TLS timeout & mTLS identity
         let accept_inner = Arc::clone(&inner);
         let mut accept_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
+        background_tasks.push(tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = accept_shutdown.changed() => break,
                     res = kafka_listener.accept() => {
                         match res {
                             Ok((stream, peer)) => {
+                                let Ok(conn_permit) = Arc::clone(&accept_inner.connection_semaphore).try_acquire_owned() else {
+                                    tracing::warn!(peer = %peer, max_connections = accept_inner.config.advanced.max_connections, "rejecting connection: max_connections limit reached");
+                                    drop(stream);
+                                    continue;
+                                };
                                 let _ = stream.set_nodelay(true);
                                 let b = Arc::clone(&accept_inner);
+                                let conn_shutdown = accept_shutdown.clone();
                                 let peer_host = peer.ip().to_string();
                                 tokio::spawn(async move {
+                                    let _permit = conn_permit;
                                     b.metrics.active_connections.fetch_add(1, Ordering::Relaxed);
                                     if let Some(acceptor) = &b.tls_acceptor {
-                                        if let Ok(tls_stream) = acceptor.accept(stream).await {
-                                            let _ = handle_connection(b.clone(), tls_stream, peer_host).await;
+                                        match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                                            Ok(Ok(tls_stream)) => {
+                                                let tls_principal = tls_stream
+                                                    .get_ref()
+                                                    .1
+                                                    .peer_certificates()
+                                                    .and_then(extract_peer_principal);
+                                                let _ = Box::pin(handle_connection(
+                                                    b.clone(),
+                                                    tls_stream,
+                                                    peer_host,
+                                                    tls_principal,
+                                                    conn_shutdown,
+                                                ))
+                                                .await;
+                                            }
+                                            Ok(Err(err)) => {
+                                                tracing::warn!(peer = %peer_host, %err, "TLS handshake failed");
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!(peer = %peer_host, "TLS handshake timed out");
+                                            }
                                         }
                                     } else {
-                                        let _ = handle_connection(b.clone(), stream, peer_host).await;
+                                        let _ = Box::pin(handle_connection(
+                                            b.clone(),
+                                            stream,
+                                            peer_host,
+                                            None,
+                                            conn_shutdown,
+                                        ))
+                                        .await;
                                     }
-                                    b.metrics.active_connections.fetch_sub(1, Ordering::Relaxed);
+                                    if b.metrics.active_connections.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                        b.connection_drained.notify_waiters();
+                                    }
                                 });
                             }
                             Err(err) => {
@@ -958,35 +1170,63 @@ impl Broker {
                     }
                 }
             }
-        });
+        }));
 
         // Spawn multi-node data-plane ReplicaFetcher & ISR monitor
         let repl_inner = Arc::clone(&inner);
         let repl_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
+        background_tasks.push(tokio::spawn(async move {
             run_replication_loop(repl_inner, repl_shutdown).await;
-        });
+        }));
 
-        // Spawn background maintenance loop (periodic flush, retention, consumer session expiry)
+        // Spawn isolated Tiered Storage offload loop so slow S3 I/O never stalls flush/expiry
+        if inner.remote_storage.is_some() {
+            let tier_inner = Arc::clone(&inner);
+            let mut tier_shutdown = shutdown_rx.clone();
+            background_tasks.push(tokio::spawn(async move {
+                let offload_interval = Duration::from_millis(
+                    tier_inner.config.tiered_storage.offload_interval_ms.max(200),
+                );
+                loop {
+                    tokio::select! {
+                        _ = tier_shutdown.changed() => break,
+                        _ = tokio::time::sleep(offload_interval) => {
+                            if let Err(err) = tier_inner.run_tiered_storage_cycle().await {
+                                tracing::warn!("tiered storage cycle failed: {err}");
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        // Spawn background maintenance loop with decoupled wall-clock schedules
         let maint_inner = Arc::clone(&inner);
         let mut maint_shutdown = shutdown_rx;
-        tokio::spawn(async move {
+        background_tasks.push(tokio::spawn(async move {
             let flush_interval = Duration::from_millis(
                 maint_inner.config.advanced.flush_interval_ms.max(50),
             );
-            let flush_in_flight = Arc::new(AtomicBool::new(false));
-            let compact_in_flight = Arc::new(AtomicBool::new(false));
-            let mut ticks = 0u64;
+            let tick_sleep = flush_interval.min(Duration::from_millis(250));
+            let mut last_flush = Instant::now();
+            let mut last_txn_compact = Instant::now();
+            let mut last_expiry_retention = Instant::now();
+            let mut last_gc = Instant::now();
+            let mut last_offsets_backup = Instant::now();
             loop {
                 tokio::select! {
                     _ = maint_shutdown.changed() => break,
-                    _ = tokio::time::sleep(flush_interval) => {
-                        ticks += 1;
+                    _ = tokio::time::sleep(tick_sleep) => {
+                        let now_inst = Instant::now();
+
+                        // 1. Periodic segment fsync + high-watermark persistence
                         if maint_inner.config.advanced.flush_policy == FlushPolicy::Periodic
+                            && now_inst.duration_since(last_flush) >= flush_interval
                             && flush_in_flight
                                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                                 .is_ok()
                         {
+                            last_flush = now_inst;
                             let mut targets = Vec::new();
                             for tp in maint_inner.storage.list_partitions() {
                                 if let Some(l) = maint_inner.storage.get_partition(&tp) {
@@ -1011,7 +1251,7 @@ impl Broker {
                                     for (log, io, paths) in targets {
                                         for path in paths {
                                             if io.exists(&path) && io.sync_file(&path).is_err() {
-                                                log.read().mark_dirty();
+                                                log.read().requeue_failed_flush(path);
                                             }
                                         }
                                         let _ = log.read().persist_high_watermark_if_dirty();
@@ -1019,9 +1259,10 @@ impl Broker {
                                 });
                             }
                         }
-                        // Every ~1 second sync topic generations, abort expired Ongoing txns,
-                        // recover Prepare* txns, and compact sealed segments off-lock.
-                        if ticks.is_multiple_of(10) {
+
+                        // 2. Every ~1 second: sync metadata, abort expired txns, recover Prepare* txns, compact logs
+                        if now_inst.duration_since(last_txn_compact) >= Duration::from_secs(1) {
+                            last_txn_compact = now_inst;
                             maint_inner.sync_coordinators_if_needed();
                             let _ = maint_inner.abort_expired_ongoing_transactions().await;
                             let _ = maint_inner.recover_pending_transactions().await;
@@ -1069,7 +1310,7 @@ impl Broker {
                                         }
                                         let _guard = ResetFlag(flag);
                                         for (tp, log_arc, io, inputs, aborted_txns, del_ret) in jobs {
-                                            let t0 = std::time::Instant::now();
+                                            let t0 = Instant::now();
                                             match prepare_compaction(
                                                 &inputs,
                                                 &aborted_txns,
@@ -1116,23 +1357,30 @@ impl Broker {
                                 }
                             }
                         }
-                        // Tiered storage offload cycle according to configured offload_interval_ms
-                        let offload_ticks =
-                            (maint_inner.config.tiered_storage.offload_interval_ms / 100).max(1);
-                        if maint_inner.remote_storage.is_some()
-                            && ticks.is_multiple_of(offload_ticks)
-                            && let Err(err) = maint_inner.run_tiered_storage_cycle().await
-                        {
-                            tracing::warn!("tiered storage cycle failed: {err}");
-                        }
-                        // Every ~5 seconds check expired Classic & KIP-848 group members & topic-aware retention
-                        if ticks.is_multiple_of(50) {
+
+                        // 3. Every ~5 seconds: expire Classic, KIP-848, Share (members+locks+sessions)
+                        //    & Streams members, plus topic-aware retention enforcement
+                        if now_inst.duration_since(last_expiry_retention) >= Duration::from_secs(5) {
+                            last_expiry_retention = now_inst;
                             let now_ms = maint_inner.clock.now_ms();
                             let meta = maint_inner.metadata_cache.load();
-                            maint_inner
+                            let (_, affected_classic) = maint_inner
                                 .group_coordinator
                                 .write()
-                                .expire_timed_out_members_with_metadata(now_ms, &meta, 45_000);
+                                .expire_timed_out_members_with_metadata_detailed(now_ms, &meta, 45_000);
+                            for gid in affected_classic {
+                                maint_inner.purgatory.notify_group_join(&gid);
+                            }
+                            maint_inner
+                                .share_coordinator
+                                .write()
+                                .expire_timed_out_members_and_locks(now_ms, &meta, 45_000);
+                            maint_inner
+                                .streams_coordinator
+                                .write()
+                                .expire_timed_out_members(now_ms, &meta, 45_000);
+                            maint_inner.fetch_sessions.write().evict_expired(now_ms);
+
                             let global_ret_ms = maint_inner.config.retention_ms().unwrap_or(-1);
                             let global_ret_bytes = maint_inner.config.retention_bytes().unwrap_or(-1);
                             let mut retention_cleaned_partitions = 0usize;
@@ -1190,16 +1438,66 @@ impl Broker {
                                 );
                             }
                         }
+
+                        // 4. Every ~30 seconds: async off-thread local offsets backup snapshot
+                        if maint_inner.offsets_path.is_some()
+                            && now_inst.duration_since(last_offsets_backup) >= Duration::from_secs(30)
+                        {
+                            last_offsets_backup = now_inst;
+                            let b_backup = Arc::clone(&maint_inner);
+                            tokio::task::spawn_blocking(move || b_backup.persist_offsets());
+                        }
+
+                        // 5. Every ~60 seconds: 24/7 TTL GC for PIDs, completed txns, idle groups & Raft metadata
+                        if now_inst.duration_since(last_gc) >= Duration::from_secs(60) {
+                            last_gc = now_inst;
+                            let now_ms = maint_inner.clock.now_ms();
+                            let cutoff_ms = now_ms.saturating_sub(DEFAULT_METADATA_GC_TTL_MS);
+                            for mut entry in maint_inner.producer_states.iter_mut() {
+                                entry.value_mut().expire_producers(cutoff_ms);
+                            }
+                            maint_inner
+                                .txn_coordinator
+                                .write()
+                                .expire_completed_txns(cutoff_ms);
+                            maint_inner
+                                .group_coordinator
+                                .write()
+                                .expire_idle_groups_and_offsets(cutoff_ms);
+                            maint_inner.quotas.expire_stale_windows(now_ms);
+                            // Prune unheld per-txn mutexes for expired transactional IDs
+                            {
+                                let tc = maint_inner.txn_coordinator.read();
+                                maint_inner.txn_end_locks.retain(|tid, lock| {
+                                    tc.describe(tid).is_some() || Arc::strong_count(lock) > 1
+                                });
+                            }
+                            if maint_inner.raft.current_leader_id().await == Some(maint_inner.config.node_id) {
+                                let _ = maint_inner
+                                    .raft
+                                    .propose_if_leader(MetadataCommand::ExpireTransactions { cutoff_ms })
+                                    .await;
+                                let _ = maint_inner
+                                    .raft
+                                    .propose_if_leader(MetadataCommand::ExpireGroupOffsets { cutoff_ms })
+                                    .await;
+                                let _ = maint_inner
+                                    .raft
+                                    .propose_if_leader(MetadataCommand::ExpireDelegationTokens { now_ms })
+                                    .await;
+                            }
+                        }
                     }
                 }
             }
-        });
+        }));
 
         Ok(Self {
             inner,
             kafka_addr,
             cluster_addr,
             shutdown_tx,
+            background_tasks,
             _ephemeral_dir: ephemeral_dir,
         })
     }
@@ -1218,8 +1516,8 @@ impl Broker {
 
     /// Graceful Controlled Shutdown:
     /// 1. Transfers partition leadership to healthy ISR peers (zero downtime rolling upgrade).
-    /// 2. Stops accept & background loops.
-    /// 3. Flushes all partition segments and writes `.rustkafka_cleanshutdown`.
+    /// 2. Stops accept & background loops and drains in-flight client connections & flush/compaction jobs.
+    /// 3. Persists offsets, flushes all partition segments, and writes `.rustkafka_cleanshutdown`.
     /// 4. Shuts down Control Plane Raft node.
     pub async fn shutdown(self) -> RkResult<()> {
         let meta = self.inner.metadata_cache.load();
@@ -1248,7 +1546,36 @@ impl Broker {
         }
 
         let _ = self.shutdown_tx.send(true);
-        self.inner.persist_offsets();
+
+        // Drain background worker loops cleanly
+        let drain_deadline = Instant::now() + Duration::from_secs(3);
+        for handle in self.background_tasks {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                handle.abort();
+            } else if tokio::time::timeout(rem, handle).await.is_err() {
+                // timed out waiting for task
+            }
+        }
+
+        // Wait briefly for active client connections & off-thread flush/compaction jobs to finish
+        while self.inner.metrics.active_connections.load(Ordering::Acquire) > 0
+            || self.inner.flush_in_flight.load(Ordering::Acquire)
+            || self.inner.compact_in_flight.load(Ordering::Acquire)
+        {
+            let rem = drain_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(
+                rem.min(Duration::from_millis(50)),
+                self.inner.connection_drained.notified(),
+            )
+            .await;
+        }
+
+        let inner_for_offsets = Arc::clone(&self.inner);
+        let _ = tokio::task::spawn_blocking(move || inner_for_offsets.persist_offsets()).await;
         self.inner.storage.flush_all_and_mark_clean_shutdown()?;
         let _ = tokio::time::timeout(Duration::from_secs(2), self.inner.raft.shutdown()).await;
         Ok(())
@@ -1257,6 +1584,9 @@ impl Broker {
     /// Simulates an abrupt `SIGKILL` crash without controlled leadership transfer or fencing.
     pub async fn crash_ungracefully(self) {
         let _ = self.shutdown_tx.send(true);
+        for handle in self.background_tasks {
+            handle.abort();
+        }
         let _ = tokio::time::timeout(Duration::from_secs(1), self.inner.raft.shutdown()).await;
     }
 }
@@ -1265,63 +1595,123 @@ async fn handle_connection<S>(
     inner: Arc<BrokerInner>,
     mut stream: S,
     peer_host: String,
+    tls_principal: Option<String>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> RkResult<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let require_auth = inner.config.security.auth != AuthMode::None;
-    let mut conn = ConnectionContext::new(peer_host, require_auth);
+    let mut conn = ConnectionContext::with_tls_principal(peer_host, require_auth, tls_principal);
     let mut read_buf = BytesMut::with_capacity(64 * 1024);
+    let idle_timeout = Duration::from_millis(inner.config.advanced.connections_max_idle_ms.max(1_000));
 
     loop {
+        if *shutdown_rx.borrow() {
+            return Ok(());
+        }
+
+        // Read 4-byte Kafka frame length with idle timeout & graceful shutdown interruption
         while read_buf.len() < 4 {
-            match stream.read_buf(&mut read_buf).await {
-                Ok(0) | Err(_) => return Ok(()),
-                Ok(_) => {}
+            tokio::select! {
+                _ = shutdown_rx.changed() => return Ok(()),
+                res = tokio::time::timeout(idle_timeout, stream.read_buf(&mut read_buf)) => {
+                    match res {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Ok(()),
+                        Ok(Ok(_)) => {}
+                    }
+                }
             }
         }
         let frame_len =
             u32::from_be_bytes([read_buf[0], read_buf[1], read_buf[2], read_buf[3]]) as usize;
-        if frame_len == 0 || frame_len > inner.max_message_bytes.saturating_add(1024 * 1024) {
+        if frame_len == 0 || frame_len > inner.socket_request_max_bytes {
+            tracing::debug!(frame_len, max = inner.socket_request_max_bytes, "closing connection due to invalid frame length");
             break;
         }
 
-        // Backpressure: acquire global memory permit before buffering frame payload in RAM
-        let _permit = inner.memory_budget.acquire(frame_len).await?;
-        let total_needed = 4 + frame_len;
-        if read_buf.len() < total_needed {
-            read_buf.reserve(total_needed - read_buf.len());
-            while read_buf.len() < total_needed {
-                match stream.read_buf(&mut read_buf).await {
-                    Ok(0) | Err(_) => return Ok(()),
-                    Ok(_) => {}
+        // Backpressure: acquire memory permit and read full payload under a strict body timeout
+        // (prevents 4-byte Slowloris from pinning MemoryBudget indefinitely), then release the
+        // permit right after decoding so Purgatory waits never starve global memory!
+        let decode_result = {
+            let _permit = match tokio::time::timeout(
+                FRAME_BODY_READ_TIMEOUT,
+                inner.memory_budget.acquire(frame_len),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                _ => break,
+            };
+            let total_needed = 4 + frame_len;
+            if read_buf.len() < total_needed {
+                let body_deadline = Instant::now() + FRAME_BODY_READ_TIMEOUT;
+                // Reserve incrementally instead of blindly allocating 100MB before receiving bytes
+                let initial_reserve = (total_needed - read_buf.len()).min(256 * 1024);
+                read_buf.reserve(initial_reserve);
+                while read_buf.len() < total_needed {
+                    let rem = body_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(());
+                    }
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => return Ok(()),
+                        res = tokio::time::timeout(rem, stream.read_buf(&mut read_buf)) => {
+                            match res {
+                                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Ok(()),
+                                Ok(Ok(_)) => {}
+                            }
+                        }
+                    }
                 }
             }
-        }
-        read_buf.advance(4);
-        let payload = read_buf.split_to(frame_len).freeze();
+            read_buf.advance(4);
+            let payload = read_buf.split_to(frame_len).freeze();
+            decode_request_frame(payload)
+        };
 
-        match decode_request_frame(payload) {
+        // Enforce SASL session expiration (OIDC JWT `exp` / Kerberos ticket `endtime`)
+        if conn.authenticated && conn.is_session_expired(inner.clock.now_ms()) {
+            tracing::info!(principal = %conn.principal, "closing connection: SASL session expired");
+            break;
+        }
+
+        conn.pending_throttle_ms = 0;
+
+        match decode_result {
             Ok(FrameDecodeResult::UnsupportedApiVersions { correlation_id }) => {
                 let frame = encode_unsupported_api_versions_response(
                     correlation_id,
                     build_api_versions_response(),
                 )?;
-                stream.write_all(&frame).await?;
+                if tokio::time::timeout(RESPONSE_WRITE_TIMEOUT, stream.write_all(&frame))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
             Ok(FrameDecodeResult::Request(req)) => {
                 let api_key = req.api_key;
                 let api_version = req.api_version;
                 let correlation_id = req.correlation_id;
-                match dispatch_request(&inner, &mut conn, *req).await {
+                match Box::pin(dispatch_request(&inner, &mut conn, *req)).await {
                     Ok(Some(resp_body)) => {
                         let chunks = encode_response_frame_vectored(
                             api_key,
                             api_version,
                             correlation_id,
-                            &resp_body,
+                            resp_body.as_ref(),
                         )?;
-                        write_all_vectored(&mut stream, &chunks).await?;
+                        match tokio::time::timeout(
+                            RESPONSE_WRITE_TIMEOUT,
+                            write_all_vectored(&mut stream, &chunks),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            _ => break,
+                        }
                     }
                     Ok(None) => {
                         // Produce with acks=0 sends no response
@@ -1329,6 +1719,17 @@ where
                     Err(e) => {
                         tracing::debug!(?api_key, err = %e, "request failed");
                         break;
+                    }
+                }
+                if conn.close_after_response {
+                    break;
+                }
+                // KIP-219: mute channel for throttle_time_ms after writing response (or acks=0)
+                if conn.pending_throttle_ms > 0 {
+                    let delay = Duration::from_millis(conn.pending_throttle_ms as u64);
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => return Ok(()),
+                        _ = tokio::time::sleep(delay) => {}
                     }
                 }
             }

@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use rand::RngCore;
 use rk_common::{ErrorCode, TopicPartition};
+use rk_config::AuthMode;
 use rk_metadata::{
-    AclBinding, AclFilter, ClientQuotaEntry, DelegationTokenRecord, MetadataApplyResult,
-    MetadataCommand,
+    AclBinding, AclFilter, ClientQuotaEntry, DelegationTokenRecord, MAX_TOPIC_PARTITIONS,
+    MetadataApplyResult, MetadataCommand, is_valid_topic_name,
 };
 use rk_protocol::messages::add_raft_voter_request::AddRaftVoterRequest;
 use rk_protocol::messages::add_raft_voter_response::AddRaftVoterResponse;
@@ -82,6 +83,7 @@ use rk_protocol::messages::list_client_metrics_resources_request::ListClientMetr
 use rk_protocol::messages::list_client_metrics_resources_response::{
     ClientMetricsResource, ListClientMetricsResourcesResponse,
 };
+use rk_protocol::messages::list_partition_reassignments_request::ListPartitionReassignmentsRequest;
 use rk_protocol::messages::list_partition_reassignments_response::{
     ListPartitionReassignmentsResponse, OngoingPartitionReassignment, OngoingTopicReassignment,
 };
@@ -103,8 +105,8 @@ use rk_protocol::messages::update_features_response::{
 };
 use rk_security::{
     OP_ALTER, OP_ALTER_CONFIGS, OP_CREATE, OP_DELETE, OP_DESCRIBE, OP_DESCRIBE_CONFIGS,
-    RESOURCE_CLUSTER, RESOURCE_TOPIC, SaslMechanism, ScramServerSession, authenticate_plain,
-    build_scram_credential_from_salted,
+    RESOURCE_CLUSTER, RESOURCE_GROUP, RESOURCE_TOPIC, SaslMechanism, ScramServerSession,
+    authenticate_plain, build_scram_credential_from_salted, constant_time_token_eq,
 };
 use uuid::Uuid;
 
@@ -129,21 +131,30 @@ pub async fn handle_create_topics(
     let mut results = Vec::with_capacity(req.topics.len());
 
     for t in req.topics {
-        if !cluster_ok {
+        let topic_ok = cluster_ok
+            || inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                &t.name,
+                OP_CREATE,
+                &meta.acls,
+            );
+        if !topic_ok {
             results.push(CreatableTopicResult {
                 name: t.name,
-                error_code: ErrorCode::ClusterAuthorizationFailed.code(),
-                error_message: Some("not authorized to create topics".into()),
+                error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                error_message: Some("not authorized to create topic".into()),
                 ..Default::default()
             });
             continue;
         }
-        let num_partitions = if t.num_partitions <= 0 && t.assignments.is_empty() {
+        let num_partitions = if t.num_partitions == -1 && t.assignments.is_empty() {
             inner.config.defaults.num_partitions
         } else {
             t.num_partitions
         };
-        let rf = if t.replication_factor <= 0 && t.assignments.is_empty() {
+        let rf = if t.replication_factor == -1 && t.assignments.is_empty() {
             inner.config.defaults.replication_factor.min(active_count)
         } else {
             t.replication_factor
@@ -165,20 +176,36 @@ pub async fn handle_create_topics(
         }
 
         if req.validate_only {
-            let err = if t.name.is_empty()
-                || t.name == "."
-                || t.name == ".."
-                || !t.name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            {
+            let err = if !is_valid_topic_name(&t.name) {
                 ErrorCode::InvalidTopicException
             } else if meta.topics.contains_key(&t.name) {
                 ErrorCode::TopicAlreadyExists
-            } else if manual.is_none() && num_partitions <= 0 {
+            } else if manual.is_none()
+                && (num_partitions <= 0 || num_partitions > MAX_TOPIC_PARTITIONS)
+            {
                 ErrorCode::InvalidPartitions
             } else if manual.is_none() && (rf <= 0 || rf > active_count) {
                 ErrorCode::InvalidReplicationFactor
+            } else if let Some(ref m) = manual {
+                if m.is_empty() || m.len() as i32 > MAX_TOPIC_PARTITIONS {
+                    ErrorCode::InvalidReplicaAssignment
+                } else {
+                    let expected_rf = m.values().next().map(Vec::len).unwrap_or(0);
+                    let valid = expected_rf > 0
+                        && m.iter().all(|(&pid, reps)| {
+                            if pid < 0 || reps.len() != expected_rf {
+                                return false;
+                            }
+                            let mut seen = BTreeSet::new();
+                            reps.iter()
+                                .all(|bid| meta.brokers.contains_key(bid) && seen.insert(*bid))
+                        });
+                    if valid {
+                        ErrorCode::None
+                    } else {
+                        ErrorCode::InvalidReplicaAssignment
+                    }
+                }
             } else {
                 ErrorCode::None
             };
@@ -193,6 +220,8 @@ pub async fn handle_create_topics(
         }
 
         let tid = Uuid::new_v4();
+        let is_internal = cluster_ok
+            && matches!(t.name.as_str(), "__consumer_offsets" | "__transaction_state");
         let cmd = MetadataCommand::CreateTopic {
             name: t.name.clone(),
             topic_id: tid,
@@ -200,7 +229,7 @@ pub async fn handle_create_topics(
             replication_factor: rf,
             manual_assignments: manual,
             configs,
-            is_internal: t.name.starts_with("__"),
+            is_internal,
         };
         match inner.raft.propose(cmd).await {
             Ok(MetadataApplyResult::TopicCreated(created_id)) => {
@@ -278,14 +307,30 @@ pub async fn handle_delete_topics(
 
     let mut responses = Vec::with_capacity(targets.len());
     for (opt_name, tid) in targets {
-        let resolved_name = opt_name
-            .clone()
-            .or_else(|| meta.topic_by_id(&tid).map(|t| t.name.clone()));
-        let Some(name) = resolved_name else {
+        let opt_non_empty = opt_name.clone().filter(|s| !s.is_empty());
+        if opt_non_empty.is_none() && tid.is_nil() {
             responses.push(DeletableTopicResult {
                 name: opt_name,
                 topic_id: tid,
-                error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                error_code: ErrorCode::InvalidTopicException.code(),
+                error_message: Some("topic name or non-nil topic_id is required".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        let resolved_name = opt_non_empty
+            .clone()
+            .or_else(|| meta.topic_by_id(&tid).map(|t| t.name.clone()));
+        let Some(name) = resolved_name else {
+            let err = if !tid.is_nil() {
+                ErrorCode::UnknownTopicId
+            } else {
+                ErrorCode::UnknownTopicOrPartition
+            };
+            responses.push(DeletableTopicResult {
+                name: opt_name,
+                topic_id: tid,
+                error_code: err.code(),
                 ..Default::default()
             });
             continue;
@@ -330,6 +375,7 @@ pub async fn handle_delete_topics(
                     let _ = inner.storage.delete_partition(&tp);
                     inner.leader_states.remove(&tp);
                     inner.producer_states.remove(&tp);
+                    inner.purgatory.remove_partition(&tp);
                 }
                 responses.push(DeletableTopicResult {
                     name: Some(name),
@@ -344,6 +390,15 @@ pub async fn handle_delete_topics(
                     topic_id: resolved_id,
                     error_code: code.code(),
                     error_message: Some(msg),
+                    ..Default::default()
+                });
+            }
+            Err(e) => {
+                responses.push(DeletableTopicResult {
+                    name: Some(name),
+                    topic_id: resolved_id,
+                    error_code: e.to_error_code().code(),
+                    error_message: Some(e.to_string()),
                     ..Default::default()
                 });
             }
@@ -410,11 +465,11 @@ pub async fn handle_create_partitions(
                         .next()
                         .map(|p| p.replicas.len())
                         .unwrap_or(1);
-                    if t.count <= current_count {
+                    if t.count <= current_count || t.count > MAX_TOPIC_PARTITIONS {
                         (
                             ErrorCode::InvalidPartitions,
                             Some(format!(
-                                "new partition count {} must exceed current {current_count}",
+                                "new partition count {} must be in ({current_count}, {MAX_TOPIC_PARTITIONS}]",
                                 t.count
                             )),
                         )
@@ -525,32 +580,8 @@ pub fn handle_describe_configs(
     let meta = inner.metadata_cache.load();
     let mut results = Vec::with_capacity(req.resources.len());
     for r in req.resources {
-        let auth_err = match r.resource_type {
-            2 if !inner.authorizer.is_allowed(
-                &conn.principal,
-                &conn.peer_host,
-                RESOURCE_TOPIC,
-                &r.resource_name,
-                OP_DESCRIBE_CONFIGS,
-                &meta.acls,
-            ) =>
-            {
-                Some(ErrorCode::TopicAuthorizationFailed)
-            }
-            4 if !inner.authorizer.is_allowed(
-                &conn.principal,
-                &conn.peer_host,
-                RESOURCE_CLUSTER,
-                "kafka-cluster",
-                OP_DESCRIBE_CONFIGS,
-                &meta.acls,
-            ) =>
-            {
-                Some(ErrorCode::ClusterAuthorizationFailed)
-            }
-            _ => None,
-        };
-        if let Some(ec) = auth_err {
+        if let Some(ec) = check_config_auth(inner, conn, &meta, r.resource_type, &r.resource_name, false)
+        {
             results.push(DescribeConfigsResult {
                 error_code: ec.code(),
                 error_message: Some("not authorized to describe configs".into()),
@@ -560,42 +591,73 @@ pub fn handle_describe_configs(
             });
             continue;
         }
-        let map_opt: Option<&BTreeMap<String, String>> = match r.resource_type {
-            2 => meta.topics.get(&r.resource_name).map(|t| &t.configs),
-            4 => r
-                .resource_name
-                .parse::<i32>()
-                .ok()
-                .and_then(|id| meta.broker_configs.get(&id)),
-            _ => None,
-        };
-        let configs = match map_opt {
-            Some(map) => map
-                .iter()
-                .filter(|(k, _)| {
-                    r.configuration_keys
-                        .as_ref()
-                        .is_none_or(|keys| keys.iter().any(|wanted| wanted == *k))
-                })
-                .map(|(k, v)| DescribeConfigsResourceResult {
-                    name: k.clone(),
-                    value: Some(v.clone()),
-                    read_only: false,
-                    is_default: false,
-                    config_source: 1,
-                    is_sensitive: false,
-                    ..Default::default()
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        let err = if r.resource_type == 2 && !meta.topics.contains_key(&r.resource_name) {
-            ErrorCode::UnknownTopicOrPartition.code()
-        } else {
-            ErrorCode::None.code()
-        };
+        let target_err = validate_config_target(&meta, r.resource_type, &r.resource_name);
+        if target_err != ErrorCode::None.code() {
+            results.push(DescribeConfigsResult {
+                error_code: target_err,
+                resource_type: r.resource_type,
+                resource_name: r.resource_name,
+                ..Default::default()
+            });
+            continue;
+        }
+        let mut entries: BTreeMap<String, (String, i8)> = BTreeMap::new();
+        match r.resource_type {
+            2 => {
+                if let Some(t) = meta.topics.get(&r.resource_name) {
+                    for (k, v) in &t.configs {
+                        entries.insert(k.clone(), (v.clone(), 1));
+                    }
+                }
+            }
+            4 => {
+                for (k, v) in &meta.cluster_broker_configs {
+                    entries.insert(k.clone(), (v.clone(), 2));
+                }
+                if !r.resource_name.is_empty()
+                    && let Ok(id) = r.resource_name.parse::<i32>()
+                    && let Some(map) = meta.broker_configs.get(&id)
+                {
+                    for (k, v) in map {
+                        entries.insert(k.clone(), (v.clone(), 1));
+                    }
+                }
+            }
+            16 => {
+                if let Some(map) = meta.client_metrics_configs.get(&r.resource_name) {
+                    for (k, v) in map {
+                        entries.insert(k.clone(), (v.clone(), 1));
+                    }
+                }
+            }
+            32 => {
+                if let Some(map) = meta.group_configs.get(&r.resource_name) {
+                    for (k, v) in map {
+                        entries.insert(k.clone(), (v.clone(), 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let configs = entries
+            .into_iter()
+            .filter(|(k, _)| {
+                r.configuration_keys
+                    .as_ref()
+                    .is_none_or(|keys| keys.iter().any(|wanted| wanted == k))
+            })
+            .map(|(k, (v, source))| DescribeConfigsResourceResult {
+                name: k,
+                value: Some(v),
+                read_only: false,
+                is_default: false,
+                config_source: source,
+                is_sensitive: false,
+                ..Default::default()
+            })
+            .collect();
         results.push(DescribeConfigsResult {
-            error_code: err,
+            error_code: ErrorCode::None.code(),
             resource_type: r.resource_type,
             resource_name: r.resource_name,
             configs,
@@ -617,11 +679,21 @@ pub async fn handle_alter_configs(
     let meta = inner.metadata_cache.load();
     let mut responses = Vec::with_capacity(req.resources.len());
     for r in req.resources {
-        if let Some(ec) = check_alter_config_auth(inner, conn, &meta, r.resource_type, &r.resource_name)
+        if let Some(ec) = check_config_auth(inner, conn, &meta, r.resource_type, &r.resource_name, true)
         {
             responses.push(AlterConfigsResourceResponse {
                 error_code: ec.code(),
                 error_message: Some("not authorized to alter configs".into()),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name,
+                ..Default::default()
+            });
+            continue;
+        }
+        let target_err = validate_config_target(&meta, r.resource_type, &r.resource_name);
+        if target_err != ErrorCode::None.code() {
+            responses.push(AlterConfigsResourceResponse {
+                error_code: target_err,
                 resource_type: r.resource_type,
                 resource_name: r.resource_name,
                 ..Default::default()
@@ -634,10 +706,17 @@ pub async fn handle_alter_configs(
                 updates.insert(c.name, v);
             }
         }
+        // Apache Kafka AlterConfigs semantics: full replacement (keys omitted from the request are deleted).
+        let existing = existing_configs_for(&meta, r.resource_type, &r.resource_name);
+        let deletes: Vec<String> = existing
+            .keys()
+            .filter(|k| !updates.contains_key(*k))
+            .cloned()
+            .collect();
         let code = if req.validate_only {
-            validate_config_target(&meta, r.resource_type, &r.resource_name)
+            ErrorCode::None.code()
         } else {
-            apply_config_cmd(inner, r.resource_type, &r.resource_name, updates, vec![]).await
+            apply_config_cmd(inner, r.resource_type, &r.resource_name, updates, deletes).await
         };
         responses.push(AlterConfigsResourceResponse {
             error_code: code,
@@ -661,7 +740,7 @@ pub async fn handle_incremental_alter_configs(
     let meta = inner.metadata_cache.load();
     let mut responses = Vec::with_capacity(req.resources.len());
     for r in req.resources {
-        if let Some(ec) = check_alter_config_auth(inner, conn, &meta, r.resource_type, &r.resource_name)
+        if let Some(ec) = check_config_auth(inner, conn, &meta, r.resource_type, &r.resource_name, true)
         {
             responses.push(IncAlterRes {
                 error_code: ec.code(),
@@ -682,21 +761,7 @@ pub async fn handle_incremental_alter_configs(
             });
             continue;
         }
-        let existing: BTreeMap<String, String> = match r.resource_type {
-            2 => meta
-                .topics
-                .get(&r.resource_name)
-                .map(|t| t.configs.clone())
-                .unwrap_or_default(),
-            4 => r
-                .resource_name
-                .parse::<i32>()
-                .ok()
-                .and_then(|id| meta.broker_configs.get(&id))
-                .cloned()
-                .unwrap_or_default(),
-            _ => BTreeMap::new(),
-        };
+        let existing = existing_configs_for(&meta, r.resource_type, &r.resource_name);
 
         let mut working = existing;
         let mut updates = BTreeMap::new();
@@ -797,37 +862,101 @@ pub async fn handle_incremental_alter_configs(
     }
 }
 
-fn check_alter_config_auth(
+fn check_config_auth(
     inner: &BrokerInner,
     conn: &ConnectionContext,
     meta: &rk_metadata::ClusterMetadata,
     resource_type: i8,
     resource_name: &str,
+    is_alter: bool,
 ) -> Option<ErrorCode> {
+    let op = if is_alter {
+        OP_ALTER_CONFIGS
+    } else {
+        OP_DESCRIBE_CONFIGS
+    };
     match resource_type {
-        2 if !inner.authorizer.is_allowed(
-            &conn.principal,
-            &conn.peer_host,
-            RESOURCE_TOPIC,
-            resource_name,
-            OP_ALTER_CONFIGS,
-            &meta.acls,
-        ) =>
-        {
-            Some(ErrorCode::TopicAuthorizationFailed)
+        2 => {
+            if !inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                resource_name,
+                op,
+                &meta.acls,
+            ) {
+                Some(ErrorCode::TopicAuthorizationFailed)
+            } else {
+                None
+            }
         }
-        4 if !inner.authorizer.is_allowed(
-            &conn.principal,
-            &conn.peer_host,
-            RESOURCE_CLUSTER,
-            "kafka-cluster",
-            OP_ALTER_CONFIGS,
-            &meta.acls,
-        ) =>
-        {
-            Some(ErrorCode::ClusterAuthorizationFailed)
+        32 => {
+            if !inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_GROUP,
+                resource_name,
+                op,
+                &meta.acls,
+            ) {
+                Some(ErrorCode::GroupAuthorizationFailed)
+            } else {
+                None
+            }
         }
-        _ => None,
+        // Broker (4), BrokerLogger (8), ClientMetrics (16), and any unknown config resource type
+        // require Cluster-level config permissions so unknown types can never bypass ACL checks.
+        _ => {
+            if !inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_CLUSTER,
+                "kafka-cluster",
+                op,
+                &meta.acls,
+            ) {
+                Some(ErrorCode::ClusterAuthorizationFailed)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn existing_configs_for(
+    meta: &rk_metadata::ClusterMetadata,
+    resource_type: i8,
+    resource_name: &str,
+) -> BTreeMap<String, String> {
+    match resource_type {
+        2 => meta
+            .topics
+            .get(resource_name)
+            .map(|t| t.configs.clone())
+            .unwrap_or_default(),
+        4 => {
+            if resource_name.is_empty() {
+                meta.cluster_broker_configs.clone()
+            } else {
+                resource_name
+                    .parse::<i32>()
+                    .ok()
+                    .and_then(|id| meta.broker_configs.get(&id))
+                    .cloned()
+                    .unwrap_or_default()
+            }
+        }
+        16 => meta
+            .client_metrics_configs
+            .get(resource_name)
+            .cloned()
+            .unwrap_or_default(),
+        32 => meta
+            .group_configs
+            .get(resource_name)
+            .cloned()
+            .unwrap_or_default(),
+        _ => BTreeMap::new(),
     }
 }
 
@@ -851,6 +980,13 @@ fn validate_config_target(
                 ErrorCode::InvalidRequest.code()
             }
         }
+        16 | 32 => {
+            if resource_name.is_empty() {
+                ErrorCode::InvalidRequest.code()
+            } else {
+                ErrorCode::None.code()
+            }
+        }
         _ => ErrorCode::InvalidRequest.code(),
     }
 }
@@ -868,8 +1004,27 @@ async fn apply_config_cmd(
             updates,
             deletes,
         },
-        4 => MetadataCommand::UpdateBrokerConfigs {
-            node_id: resource_name.parse().unwrap_or(inner.config.node_id),
+        4 => {
+            if resource_name.is_empty() {
+                MetadataCommand::UpdateClusterBrokerConfigs { updates, deletes }
+            } else {
+                let Ok(node_id) = resource_name.parse::<i32>() else {
+                    return ErrorCode::InvalidRequest.code();
+                };
+                MetadataCommand::UpdateBrokerConfigs {
+                    node_id,
+                    updates,
+                    deletes,
+                }
+            }
+        }
+        16 => MetadataCommand::UpdateClientMetricsConfigs {
+            resource_name: resource_name.to_string(),
+            updates,
+            deletes,
+        },
+        32 => MetadataCommand::UpdateGroupConfigs {
+            group_id: resource_name.to_string(),
             updates,
             deletes,
         },
@@ -903,40 +1058,56 @@ pub async fn handle_elect_leaders(
             ..Default::default()
         };
     }
+    if req.election_type != 0 && req.election_type != 1 {
+        return ElectLeadersResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::InvalidRequest.code(),
+            ..Default::default()
+        };
+    }
     let preferred_only = req.election_type == 0;
     let allow_unclean = req.election_type == 1;
-    let mut results = Vec::new();
-    if let Some(topics) = req.topic_partitions {
-        for t in topics {
-            let mut pres = Vec::with_capacity(t.partitions.len());
-            for pid in t.partitions {
-                let code = match inner
-                    .raft
-                    .propose(MetadataCommand::ElectLeader {
-                        topic: t.topic.clone(),
-                        partition: pid,
-                        preferred_only,
-                        allow_unclean,
-                    })
-                    .await
-                {
-                    Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
-                    Ok(MetadataApplyResult::Error(c, _)) => c.code(),
-                    Err(e) => e.to_error_code().code(),
-                    _ => ErrorCode::None.code(),
-                };
-                pres.push(ElectPartRes {
-                    partition_id: pid,
-                    error_code: code,
-                    ..Default::default()
-                });
-            }
-            results.push(ReplicaElectionResult {
-                topic: t.topic,
-                partition_result: pres,
+    let targets: Vec<(String, Vec<i32>)> = match req.topic_partitions {
+        Some(topics) => topics
+            .into_iter()
+            .map(|t| (t.topic, t.partitions))
+            .collect(),
+        None => meta
+            .topics
+            .iter()
+            .map(|(name, tm)| (name.clone(), tm.partitions.keys().copied().collect()))
+            .collect(),
+    };
+    let mut results = Vec::with_capacity(targets.len());
+    for (topic, partitions) in targets {
+        let mut pres = Vec::with_capacity(partitions.len());
+        for pid in partitions {
+            let code = match inner
+                .raft
+                .propose(MetadataCommand::ElectLeader {
+                    topic: topic.clone(),
+                    partition: pid,
+                    preferred_only,
+                    allow_unclean,
+                })
+                .await
+            {
+                Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
+                Ok(MetadataApplyResult::Error(c, _)) => c.code(),
+                Err(e) => e.to_error_code().code(),
+                _ => ErrorCode::None.code(),
+            };
+            pres.push(ElectPartRes {
+                partition_id: pid,
+                error_code: code,
                 ..Default::default()
             });
         }
+        results.push(ReplicaElectionResult {
+            topic,
+            partition_result: pres,
+            ..Default::default()
+        });
     }
     ElectLeadersResponse {
         throttle_time_ms: 0,
@@ -1038,6 +1209,7 @@ pub async fn handle_alter_partition_reassignments(
 pub fn handle_list_partition_reassignments(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
+    req: ListPartitionReassignmentsRequest,
 ) -> ListPartitionReassignmentsResponse {
     let meta = inner.metadata_cache.load();
     if !inner.authorizer.is_allowed(
@@ -1055,12 +1227,29 @@ pub fn handle_list_partition_reassignments(
             ..Default::default()
         };
     }
+    let filter: Option<BTreeMap<String, BTreeSet<i32>>> = req.topics.map(|list| {
+        let mut map: BTreeMap<String, BTreeSet<i32>> = BTreeMap::new();
+        for t in list {
+            map.entry(t.name).or_default().extend(t.partition_indexes);
+        }
+        map
+    });
     let mut topics = Vec::new();
     for t in meta.topics.values() {
+        let part_filter = match &filter {
+            None => None,
+            Some(map) => match map.get(&t.name) {
+                Some(pids) => Some(pids),
+                None => continue,
+            },
+        };
         let ongoing: Vec<OngoingPartitionReassignment> = t
             .partitions
             .values()
-            .filter(|p| !p.adding_replicas.is_empty() || !p.removing_replicas.is_empty())
+            .filter(|p| {
+                (!p.adding_replicas.is_empty() || !p.removing_replicas.is_empty())
+                    && part_filter.is_none_or(|pids| pids.contains(&p.partition_id))
+            })
             .map(|p| OngoingPartitionReassignment {
                 partition_index: p.partition_id,
                 replicas: p.replicas.clone(),
@@ -1085,18 +1274,49 @@ pub fn handle_list_partition_reassignments(
     }
 }
 
+fn enabled_sasl_mechanisms(inner: &BrokerInner) -> Vec<String> {
+    let sec = &inner.config.security;
+    if sec.auth == AuthMode::None {
+        return Vec::new();
+    }
+    let meta = inner.metadata_cache.load();
+    let mut mechs = Vec::new();
+    if sec.auth == AuthMode::Plain || !sec.static_users.is_empty() {
+        mechs.push("PLAIN".to_string());
+    }
+    if sec.auth == AuthMode::Scram || !meta.scram_credentials.is_empty() {
+        mechs.push("SCRAM-SHA-256".to_string());
+        mechs.push("SCRAM-SHA-512".to_string());
+    }
+    if sec.auth == AuthMode::Oauth
+        || sec.oauth_shared_secret.is_some()
+        || sec.oauth_jwks_endpoint_url.is_some()
+    {
+        mechs.push("OAUTHBEARER".to_string());
+    }
+    if sec.auth == AuthMode::Gssapi || inner.kerberos_auth.is_some() {
+        mechs.push("GSSAPI".to_string());
+    }
+    mechs
+}
+
 pub fn handle_sasl_handshake(
-    _inner: &Arc<BrokerInner>,
+    inner: &Arc<BrokerInner>,
     conn: &mut ConnectionContext,
     req: SaslHandshakeRequest,
 ) -> SaslHandshakeResponse {
-    let supported = vec![
-        "PLAIN".to_string(),
-        "SCRAM-SHA-256".to_string(),
-        "SCRAM-SHA-512".to_string(),
-        "OAUTHBEARER".to_string(),
-        "GSSAPI".to_string(),
-    ];
+    // Reset any partially completed SASL session state before starting a new handshake.
+    conn.negotiated_mechanism = None;
+    conn.scram_session = None;
+    conn.gssapi_session = None;
+
+    let supported = enabled_sasl_mechanisms(inner);
+    if !supported.iter().any(|m| m == &req.mechanism) {
+        return SaslHandshakeResponse {
+            error_code: ErrorCode::UnsupportedSaslMechanism.code(),
+            mechanisms: supported,
+        };
+    }
     match SaslMechanism::parse(&req.mechanism) {
         Ok(mech) => {
             conn.negotiated_mechanism = Some(mech);
@@ -1118,11 +1338,24 @@ pub async fn handle_sasl_authenticate(
     req: SaslAuthenticateRequest,
 ) -> SaslAuthenticateResponse {
     let Some(mech) = conn.negotiated_mechanism else {
+        conn.close_after_response = true;
         return SaslAuthenticateResponse {
             error_code: ErrorCode::IllegalSaslState.code(),
             error_message: Some("SaslHandshake required before SaslAuthenticate".into()),
             ..Default::default()
         };
+    };
+
+    let fail_auth = |conn: &mut ConnectionContext, code: i16, msg: String| {
+        conn.negotiated_mechanism = None;
+        conn.scram_session = None;
+        conn.gssapi_session = None;
+        conn.close_after_response = true;
+        SaslAuthenticateResponse {
+            error_code: code,
+            error_message: Some(msg),
+            ..Default::default()
+        }
     };
 
     match mech {
@@ -1131,6 +1364,8 @@ pub async fn handle_sasl_authenticate(
                 Ok(principal) => {
                     conn.principal = principal;
                     conn.authenticated = true;
+                    conn.negotiated_mechanism = None;
+                    conn.session_expiry_ms = None;
                     SaslAuthenticateResponse {
                         error_code: ErrorCode::None.code(),
                         auth_bytes: Bytes::new(),
@@ -1138,11 +1373,7 @@ pub async fn handle_sasl_authenticate(
                         ..Default::default()
                     }
                 }
-                Err(e) => SaslAuthenticateResponse {
-                    error_code: e.to_error_code().code(),
-                    error_message: Some(e.to_string()),
-                    ..Default::default()
-                },
+                Err(e) => fail_auth(conn, e.to_error_code().code(), e.to_string()),
             }
         }
         SaslMechanism::ScramSha256 | SaslMechanism::ScramSha512 => {
@@ -1151,6 +1382,8 @@ pub async fn handle_sasl_authenticate(
                     Ok((principal, server_final)) => {
                         conn.principal = principal;
                         conn.authenticated = true;
+                        conn.negotiated_mechanism = None;
+                        conn.session_expiry_ms = None;
                         SaslAuthenticateResponse {
                             error_code: ErrorCode::None.code(),
                             auth_bytes: Bytes::from(server_final),
@@ -1158,11 +1391,7 @@ pub async fn handle_sasl_authenticate(
                             ..Default::default()
                         }
                     }
-                    Err(e) => SaslAuthenticateResponse {
-                        error_code: e.to_error_code().code(),
-                        error_message: Some(e.to_string()),
-                        ..Default::default()
-                    },
+                    Err(e) => fail_auth(conn, e.to_error_code().code(), e.to_string()),
                 }
             } else {
                 let meta = inner.metadata_cache.load();
@@ -1181,57 +1410,54 @@ pub async fn handle_sasl_authenticate(
                             ..Default::default()
                         }
                     }
-                    Err(e) => SaslAuthenticateResponse {
-                        error_code: e.to_error_code().code(),
-                        error_message: Some(e.to_string()),
-                        ..Default::default()
-                    },
+                    Err(e) => fail_auth(conn, e.to_error_code().code(), e.to_string()),
                 }
             }
         }
         SaslMechanism::OAuthBearer => {
+            let now_ms = inner.clock.now_ms();
             match inner
                 .jwks_validator
-                .authenticate(&req.auth_bytes, inner.clock.now_ms())
+                .authenticate_with_expiry(&req.auth_bytes, now_ms)
                 .await
             {
-                Ok(principal) => {
+                Ok((principal, exp_ms)) => {
                     conn.principal = principal;
                     conn.authenticated = true;
+                    conn.negotiated_mechanism = None;
+                    conn.session_expiry_ms = Some(exp_ms);
+                    let lifetime_ms = exp_ms.saturating_sub(now_ms).max(0);
                     SaslAuthenticateResponse {
                         error_code: ErrorCode::None.code(),
                         auth_bytes: Bytes::new(),
-                        session_lifetime_ms: 0,
+                        session_lifetime_ms: lifetime_ms,
                         ..Default::default()
                     }
                 }
-                Err(e) => SaslAuthenticateResponse {
-                    error_code: e.to_error_code().code(),
-                    error_message: Some(e.to_string()),
-                    ..Default::default()
-                },
+                Err(e) => fail_auth(conn, e.to_error_code().code(), e.to_string()),
             }
         }
         SaslMechanism::Gssapi => {
             let Some(krb) = &inner.kerberos_auth else {
-                return SaslAuthenticateResponse {
-                    error_code: ErrorCode::SaslAuthenticationFailed.code(),
-                    error_message: Some(
-                        "Kerberos/GSSAPI is not configured (set security.kerberos_keytab_path)"
-                            .into(),
-                    ),
-                    ..Default::default()
-                };
+                return fail_auth(
+                    conn,
+                    ErrorCode::SaslAuthenticationFailed.code(),
+                    "Kerberos/GSSAPI is not configured (set security.kerberos_keytab_path)".into(),
+                );
             };
             if let Some(mut sess) = conn.gssapi_session.take() {
                 match krb.continue_session(&mut sess, &req.auth_bytes) {
                     Ok((Some(principal), resp_bytes)) => {
+                        let exp_ms = sess.ticket_endtime_ms();
+                        let lifetime_ms = exp_ms.saturating_sub(inner.clock.now_ms()).max(0);
                         conn.principal = principal;
                         conn.authenticated = true;
+                        conn.negotiated_mechanism = None;
+                        conn.session_expiry_ms = Some(exp_ms);
                         SaslAuthenticateResponse {
                             error_code: ErrorCode::None.code(),
                             auth_bytes: Bytes::from(resp_bytes),
-                            session_lifetime_ms: 0,
+                            session_lifetime_ms: lifetime_ms,
                             ..Default::default()
                         }
                     }
@@ -1244,11 +1470,7 @@ pub async fn handle_sasl_authenticate(
                             ..Default::default()
                         }
                     }
-                    Err(e) => SaslAuthenticateResponse {
-                        error_code: e.to_error_code().code(),
-                        error_message: Some(e.to_string()),
-                        ..Default::default()
-                    },
+                    Err(e) => fail_auth(conn, e.to_error_code().code(), e.to_string()),
                 }
             } else {
                 match krb.start_session(&req.auth_bytes, inner.clock.now_ms()) {
@@ -1261,15 +1483,44 @@ pub async fn handle_sasl_authenticate(
                             ..Default::default()
                         }
                     }
-                    Err(e) => SaslAuthenticateResponse {
-                        error_code: e.to_error_code().code(),
-                        error_message: Some(e.to_string()),
-                        ..Default::default()
-                    },
+                    Err(e) => fail_auth(conn, e.to_error_code().code(), e.to_string()),
                 }
             }
         }
     }
+}
+
+fn is_valid_acl_filter(
+    resource_type: i8,
+    pattern_type: i8,
+    operation: i8,
+    permission_type: i8,
+) -> bool {
+    (1..=7).contains(&resource_type)
+        && (1..=4).contains(&pattern_type)
+        && (1..=13).contains(&operation)
+        && (1..=3).contains(&permission_type)
+}
+
+fn is_valid_acl_creation(
+    resource_type: i8,
+    resource_name: &str,
+    pattern_type: i8,
+    principal: &str,
+    host: &str,
+    operation: i8,
+    permission_type: i8,
+) -> bool {
+    let valid_principal = principal
+        .split_once(':')
+        .is_some_and(|(t, n)| !t.is_empty() && !n.is_empty());
+    (2..=7).contains(&resource_type)
+        && !resource_name.is_empty()
+        && matches!(pattern_type, 3 | 4)
+        && valid_principal
+        && !host.is_empty()
+        && (2..=13).contains(&operation)
+        && matches!(permission_type, 2 | 3)
 }
 
 pub fn handle_describe_acls(
@@ -1293,22 +1544,31 @@ pub fn handle_describe_acls(
             ..Default::default()
         };
     }
+    if !is_valid_acl_filter(
+        req.resource_type_filter,
+        req.pattern_type_filter,
+        req.operation,
+        req.permission_type,
+    ) {
+        return DescribeAclsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::InvalidRequest.code(),
+            error_message: Some("invalid ACL filter field value".into()),
+            ..Default::default()
+        };
+    }
+    let filter = AclFilter {
+        resource_type: req.resource_type_filter,
+        resource_name: req.resource_name_filter,
+        pattern_type: req.pattern_type_filter,
+        principal: req.principal_filter,
+        host: req.host_filter,
+        operation: req.operation,
+        permission_type: req.permission_type,
+    };
     let mut grouped: BTreeMap<(i8, String, i8), Vec<AclDescription>> = BTreeMap::new();
     for a in &meta.acls {
-        let matches = (req.resource_type_filter == 1 || a.resource_type == req.resource_type_filter)
-            && req
-                .resource_name_filter
-                .as_ref()
-                .is_none_or(|n| &a.resource_name == n)
-            && (req.pattern_type_filter == 1 || a.pattern_type == req.pattern_type_filter)
-            && req
-                .principal_filter
-                .as_ref()
-                .is_none_or(|p| &a.principal == p)
-            && req.host_filter.as_ref().is_none_or(|h| &a.host == h)
-            && (req.operation == 1 || a.operation == req.operation)
-            && (req.permission_type == 1 || a.permission_type == req.permission_type);
-        if matches {
+        if filter.matches(a) {
             grouped
                 .entry((a.resource_type, a.resource_name.clone(), a.pattern_type))
                 .or_default()
@@ -1370,6 +1630,22 @@ pub async fn handle_create_acls(
     }
     let mut results = Vec::with_capacity(req.creations.len());
     for c in req.creations {
+        if !is_valid_acl_creation(
+            c.resource_type,
+            &c.resource_name,
+            c.resource_pattern_type,
+            &c.principal,
+            &c.host,
+            c.operation,
+            c.permission_type,
+        ) {
+            results.push(AclCreationResult {
+                error_code: ErrorCode::InvalidRequest.code(),
+                error_message: Some("invalid ACL creation binding".into()),
+                ..Default::default()
+            });
+            continue;
+        }
         let cmd = MetadataCommand::CreateAcl(AclBinding {
             resource_type: c.resource_type,
             resource_name: c.resource_name,
@@ -1379,14 +1655,15 @@ pub async fn handle_create_acls(
             operation: c.operation,
             permission_type: c.permission_type,
         });
-        let code = match inner.raft.propose(cmd).await {
-            Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
-            Ok(MetadataApplyResult::Error(e, _)) => e.code(),
-            Err(e) => e.to_error_code().code(),
-            _ => ErrorCode::None.code(),
+        let (code, msg) = match inner.raft.propose(cmd).await {
+            Ok(MetadataApplyResult::Ok) => (ErrorCode::None.code(), None),
+            Ok(MetadataApplyResult::Error(e, m)) => (e.code(), Some(m)),
+            Err(e) => (e.to_error_code().code(), Some(e.to_string())),
+            _ => (ErrorCode::None.code(), None),
         };
         results.push(AclCreationResult {
             error_code: code,
+            error_message: msg,
             ..Default::default()
         });
     }
@@ -1428,6 +1705,19 @@ pub async fn handle_delete_acls(
     }
     let mut filter_results = Vec::with_capacity(req.filters.len());
     for f in req.filters {
+        if !is_valid_acl_filter(
+            f.resource_type_filter,
+            f.pattern_type_filter,
+            f.operation,
+            f.permission_type,
+        ) {
+            filter_results.push(DeleteAclsFilterResult {
+                error_code: ErrorCode::InvalidRequest.code(),
+                error_message: Some("invalid ACL delete filter".into()),
+                ..Default::default()
+            });
+            continue;
+        }
         let cmd = MetadataCommand::DeleteAcls {
             filter: AclFilter {
                 resource_type: f.resource_type_filter,
@@ -1460,9 +1750,24 @@ pub async fn handle_delete_acls(
                     ..Default::default()
                 });
             }
+            Ok(MetadataApplyResult::Error(code, msg)) => {
+                filter_results.push(DeleteAclsFilterResult {
+                    error_code: code.code(),
+                    error_message: Some(msg),
+                    ..Default::default()
+                });
+            }
+            Err(e) => {
+                filter_results.push(DeleteAclsFilterResult {
+                    error_code: e.to_error_code().code(),
+                    error_message: Some(e.to_string()),
+                    ..Default::default()
+                });
+            }
             _ => {
                 filter_results.push(DeleteAclsFilterResult {
-                    error_code: ErrorCode::None.code(),
+                    error_code: ErrorCode::UnknownServerError.code(),
+                    error_message: Some("unexpected metadata result deleting ACLs".into()),
                     ..Default::default()
                 });
             }
@@ -1496,27 +1801,54 @@ pub fn handle_describe_client_quotas(
             ..Default::default()
         };
     }
-    let entries: Vec<DescQuotaEntry> = meta
-        .client_quotas
-        .iter()
-        .filter(|q| {
-            req.components.is_empty()
-                || req.components.iter().any(|c| {
-                    c.entity_type == q.entity_type
-                        && (c.match_type == 2 || c.r#match == q.entity_name)
-                })
-        })
-        .map(|q| DescQuotaEntry {
-            entity: vec![DescQuotaEntity {
-                entity_type: q.entity_type.clone(),
-                entity_name: q.entity_name.clone(),
+    for c in &req.components {
+        if !matches!(c.match_type, 0..=2)
+            || (c.match_type == 0 && c.r#match.is_none())
+            || (c.match_type != 0 && c.r#match.is_some())
+        {
+            return DescribeClientQuotasResponse {
+                throttle_time_ms: 0,
+                error_code: ErrorCode::InvalidRequest.code(),
+                error_message: Some("invalid client quota filter component".into()),
+                entries: None,
                 ..Default::default()
-            }],
-            values: vec![DescQuotaValue {
+            };
+        }
+    }
+    let mut grouped: BTreeMap<(String, Option<String>), Vec<DescQuotaValue>> = BTreeMap::new();
+    for q in &meta.client_quotas {
+        grouped
+            .entry((q.entity_type.clone(), q.entity_name.clone()))
+            .or_default()
+            .push(DescQuotaValue {
                 key: q.key.clone(),
                 value: q.value(),
                 ..Default::default()
+            });
+    }
+    let entries: Vec<DescQuotaEntry> = grouped
+        .into_iter()
+        .filter(|((etype, ename), _)| {
+            if req.strict && req.components.len() != 1 {
+                return false;
+            }
+            req.components.iter().all(|c| {
+                c.entity_type == *etype
+                    && match c.match_type {
+                        0 => c.r#match == *ename,
+                        1 => ename.is_none(),
+                        2 => true,
+                        _ => false,
+                    }
+            })
+        })
+        .map(|((etype, ename), values)| DescQuotaEntry {
+            entity: vec![DescQuotaEntity {
+                entity_type: etype,
+                entity_name: ename,
+                ..Default::default()
             }],
+            values,
             ..Default::default()
         })
         .collect();
@@ -1568,14 +1900,55 @@ pub async fn handle_alter_client_quotas(
     }
     let mut entries = Vec::with_capacity(req.entries.len());
     for e in req.entries {
-        let primary = e.entity.first();
-        let etype = primary
-            .map(|p| p.entity_type.clone())
-            .unwrap_or_else(|| "client-id".into());
-        let ename = primary.and_then(|p| p.entity_name.clone());
+        let entity_resp: Vec<AlterQuotaEntity> = e
+            .entity
+            .iter()
+            .map(|en| AlterQuotaEntity {
+                entity_type: en.entity_type.clone(),
+                entity_name: en.entity_name.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let Some(primary) = e.entity.first() else {
+            entries.push(AlterQuotaEntryResp {
+                error_code: ErrorCode::InvalidRequest.code(),
+                error_message: Some("quota entity cannot be empty".into()),
+                entity: entity_resp,
+                ..Default::default()
+            });
+            continue;
+        };
+        if !matches!(
+            primary.entity_type.as_str(),
+            "user" | "client-id" | "ip" | "group"
+        ) {
+            entries.push(AlterQuotaEntryResp {
+                error_code: ErrorCode::InvalidRequest.code(),
+                error_message: Some(format!("unsupported quota entity type '{}'", primary.entity_type)),
+                entity: entity_resp,
+                ..Default::default()
+            });
+            continue;
+        }
+        let invalid_op = e
+            .ops
+            .iter()
+            .any(|op| op.key.is_empty() || (!op.remove && (!op.value.is_finite() || op.value < 0.0)));
+        if invalid_op {
+            entries.push(AlterQuotaEntryResp {
+                error_code: ErrorCode::InvalidRequest.code(),
+                error_message: Some("invalid client quota operation".into()),
+                entity: entity_resp,
+                ..Default::default()
+            });
+            continue;
+        }
+        let etype = primary.entity_type.clone();
+        let ename = primary.entity_name.clone();
+        let mut entry_err: Option<(i16, Option<String>)> = None;
         if !req.validate_only {
             for op in e.ops {
-                let _ = inner
+                match inner
                     .raft
                     .propose(MetadataCommand::AlterClientQuota {
                         entry: ClientQuotaEntry {
@@ -1586,20 +1959,26 @@ pub async fn handle_alter_client_quotas(
                         },
                         remove: op.remove,
                     })
-                    .await;
+                    .await
+                {
+                    Ok(MetadataApplyResult::Ok) => {}
+                    Ok(MetadataApplyResult::Error(code, msg)) => {
+                        entry_err = Some((code.code(), Some(msg)));
+                        break;
+                    }
+                    Err(err) => {
+                        entry_err = Some((err.to_error_code().code(), Some(err.to_string())));
+                        break;
+                    }
+                    _ => {}
+                }
             }
         }
+        let (code, msg) = entry_err.unwrap_or((ErrorCode::None.code(), None));
         entries.push(AlterQuotaEntryResp {
-            error_code: ErrorCode::None.code(),
-            entity: e
-                .entity
-                .into_iter()
-                .map(|en| AlterQuotaEntity {
-                    entity_type: en.entity_type,
-                    entity_name: en.entity_name,
-                    ..Default::default()
-                })
-                .collect(),
+            error_code: code,
+            error_message: msg,
+            entity: entity_resp,
             ..Default::default()
         });
     }
@@ -1705,42 +2084,101 @@ pub async fn handle_alter_scram(
     }
     let mut results = Vec::new();
     for d in req.deletions {
-        let mech = if d.mechanism == 2 {
-            "SCRAM-SHA-512"
-        } else {
-            "SCRAM-SHA-256"
+        if d.name.is_empty() {
+            results.push(AlterUserScramCredentialsResult {
+                user: d.name,
+                error_code: ErrorCode::UnacceptableCredential.code(),
+                error_message: Some("SCRAM user name cannot be empty".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        let mech = match d.mechanism {
+            1 => "SCRAM-SHA-256",
+            2 => "SCRAM-SHA-512",
+            other => {
+                results.push(AlterUserScramCredentialsResult {
+                    user: d.name,
+                    error_code: ErrorCode::UnsupportedSaslMechanism.code(),
+                    error_message: Some(format!("unsupported SCRAM mechanism code {other}")),
+                    ..Default::default()
+                });
+                continue;
+            }
         };
-        let _ = inner
+        let (code, msg) = match inner
             .raft
             .propose(MetadataCommand::DeleteScram {
                 user: d.name.clone(),
                 mechanism: mech.to_string(),
             })
-            .await;
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) => (ErrorCode::None.code(), None),
+            Ok(MetadataApplyResult::Error(c, m)) => (c.code(), Some(m)),
+            Err(e) => (e.to_error_code().code(), Some(e.to_string())),
+            _ => (ErrorCode::None.code(), None),
+        };
         results.push(AlterUserScramCredentialsResult {
             user: d.name,
-            error_code: ErrorCode::None.code(),
+            error_code: code,
+            error_message: msg,
             ..Default::default()
         });
     }
     for u in req.upsertions {
-        let sha512 = u.mechanism == 2;
+        let (sha512, expected_len) = match u.mechanism {
+            1 => (false, 32usize),
+            2 => (true, 64usize),
+            other => {
+                results.push(AlterUserScramCredentialsResult {
+                    user: u.name,
+                    error_code: ErrorCode::UnsupportedSaslMechanism.code(),
+                    error_message: Some(format!("unsupported SCRAM mechanism code {other}")),
+                    ..Default::default()
+                });
+                continue;
+            }
+        };
+        if u.name.is_empty()
+            || !(4096..=1_000_000).contains(&u.iterations)
+            || u.salt.is_empty()
+            || u.salted_password.len() != expected_len
+        {
+            results.push(AlterUserScramCredentialsResult {
+                user: u.name,
+                error_code: ErrorCode::UnacceptableCredential.code(),
+                error_message: Some(
+                    "invalid SCRAM credential (requires non-empty user/salt, iterations in 4096..=1000000, and exact digest length)"
+                        .into(),
+                ),
+                ..Default::default()
+            });
+            continue;
+        }
         let record = build_scram_credential_from_salted(
             &u.salted_password,
             u.salt.to_vec(),
             u.iterations,
             sha512,
         );
-        let _ = inner
+        let (code, msg) = match inner
             .raft
             .propose(MetadataCommand::UpsertScram {
                 user: u.name.clone(),
                 record,
             })
-            .await;
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) => (ErrorCode::None.code(), None),
+            Ok(MetadataApplyResult::Error(c, m)) => (c.code(), Some(m)),
+            Err(e) => (e.to_error_code().code(), Some(e.to_string())),
+            _ => (ErrorCode::None.code(), None),
+        };
         results.push(AlterUserScramCredentialsResult {
             user: u.name,
-            error_code: ErrorCode::None.code(),
+            error_code: code,
+            error_message: msg,
             ..Default::default()
         });
     }
@@ -1756,11 +2194,31 @@ pub async fn handle_create_delegation_token(
     conn: &ConnectionContext,
     req: CreateDelegationTokenRequest,
 ) -> CreateDelegationTokenResponse {
+    if inner.config.security.acl_enabled && conn.principal == "User:ANONYMOUS" {
+        return CreateDelegationTokenResponse {
+            error_code: ErrorCode::DelegationTokenAuthorizationFailed.code(),
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    }
     let now_ms = inner.clock.now_ms();
-    let max_life = if req.max_lifetime_ms > 0 {
+    let max_life = if req.max_lifetime_ms == -1 {
+        7 * 86_400_000
+    } else if req.max_lifetime_ms > 0 {
         req.max_lifetime_ms
     } else {
-        7 * 86_400_000
+        return CreateDelegationTokenResponse {
+            error_code: ErrorCode::InvalidRequest.code(),
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    };
+    let Some(max_ts) = now_ms.checked_add(max_life) else {
+        return CreateDelegationTokenResponse {
+            error_code: ErrorCode::InvalidRequest.code(),
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
     };
     let token_id = Uuid::new_v4().to_string();
     let mut hmac_bytes = vec![0u8; 32];
@@ -1791,34 +2249,60 @@ pub async fn handle_create_delegation_token(
         }
     }
 
+    let (req_type, req_name) = conn
+        .principal
+        .split_once(':')
+        .map(|(t, n)| (t.to_string(), n.to_string()))
+        .unwrap_or_else(|| ("User".to_string(), conn.principal.clone()));
+
     let record = DelegationTokenRecord {
         token_id: token_id.clone(),
         owner_principal_type: owner_type.clone(),
         owner_principal_name: owner_name.clone(),
+        requester_principal_type: Some(req_type.clone()),
+        requester_principal_name: Some(req_name.clone()),
         renewers: req
             .renewers
             .into_iter()
             .map(|r| (r.principal_type, r.principal_name))
             .collect(),
         issue_timestamp_ms: now_ms,
-        expiry_timestamp_ms: now_ms + max_life,
-        max_timestamp_ms: now_ms + max_life,
+        expiry_timestamp_ms: max_ts,
+        max_timestamp_ms: max_ts,
         hmac: hmac_bytes.clone(),
     };
-    let _ = inner
+    match inner
         .raft
         .propose(MetadataCommand::CreateDelegationToken(record))
-        .await;
+        .await
+    {
+        Ok(MetadataApplyResult::Ok) => {}
+        Ok(MetadataApplyResult::Error(code, _)) => {
+            return CreateDelegationTokenResponse {
+                error_code: code.code(),
+                throttle_time_ms: 0,
+                ..Default::default()
+            };
+        }
+        Err(e) => {
+            return CreateDelegationTokenResponse {
+                error_code: e.to_error_code().code(),
+                throttle_time_ms: 0,
+                ..Default::default()
+            };
+        }
+        _ => {}
+    }
 
     CreateDelegationTokenResponse {
         error_code: ErrorCode::None.code(),
-        principal_type: owner_type.clone(),
-        principal_name: owner_name.clone(),
-        token_requester_principal_type: owner_type,
-        token_requester_principal_name: owner_name,
+        principal_type: owner_type,
+        principal_name: owner_name,
+        token_requester_principal_type: req_type,
+        token_requester_principal_name: req_name,
         issue_timestamp_ms: now_ms,
-        expiry_timestamp_ms: now_ms + max_life,
-        max_timestamp_ms: now_ms + max_life,
+        expiry_timestamp_ms: max_ts,
+        max_timestamp_ms: max_ts,
         token_id,
         hmac: Bytes::from(hmac_bytes),
         throttle_time_ms: 0,
@@ -1835,7 +2319,7 @@ pub async fn handle_renew_delegation_token(
     let found = meta
         .delegation_tokens
         .values()
-        .find(|t| t.hmac.as_slice() == req.hmac.as_ref());
+        .find(|t| constant_time_token_eq(&t.hmac, req.hmac.as_ref()));
     let Some(tok) = found else {
         return RenewDelegationTokenResponse {
             error_code: ErrorCode::DelegationTokenNotFound.code(),
@@ -1867,19 +2351,68 @@ pub async fn handle_renew_delegation_token(
             ..Default::default()
         };
     }
-    let new_exp = (inner.clock.now_ms() + req.renew_period_ms).min(tok.max_timestamp_ms);
-    let _ = inner
+    let now_ms = inner.clock.now_ms();
+    if tok.expiry_timestamp_ms <= now_ms {
+        return RenewDelegationTokenResponse {
+            error_code: ErrorCode::DelegationTokenExpired.code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    }
+    let renew_period = if req.renew_period_ms == -1 {
+        86_400_000
+    } else if req.renew_period_ms > 0 {
+        req.renew_period_ms
+    } else {
+        return RenewDelegationTokenResponse {
+            error_code: ErrorCode::InvalidRequest.code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    };
+    let Some(candidate) = now_ms.checked_add(renew_period) else {
+        return RenewDelegationTokenResponse {
+            error_code: ErrorCode::InvalidRequest.code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    };
+    let new_exp = candidate.min(tok.max_timestamp_ms);
+    match inner
         .raft
         .propose(MetadataCommand::RenewDelegationToken {
             token_id: tok.token_id.clone(),
             new_expiry_ms: new_exp,
         })
-        .await;
-    RenewDelegationTokenResponse {
-        error_code: ErrorCode::None.code(),
-        expiry_timestamp_ms: new_exp,
-        throttle_time_ms: 0,
-        ..Default::default()
+        .await
+    {
+        Ok(MetadataApplyResult::Ok) => RenewDelegationTokenResponse {
+            error_code: ErrorCode::None.code(),
+            expiry_timestamp_ms: new_exp,
+            throttle_time_ms: 0,
+            ..Default::default()
+        },
+        Ok(MetadataApplyResult::Error(code, _)) => RenewDelegationTokenResponse {
+            error_code: code.code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        },
+        Err(e) => RenewDelegationTokenResponse {
+            error_code: e.to_error_code().code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        },
+        _ => RenewDelegationTokenResponse {
+            error_code: ErrorCode::None.code(),
+            expiry_timestamp_ms: new_exp,
+            throttle_time_ms: 0,
+            ..Default::default()
+        },
     }
 }
 
@@ -1892,7 +2425,7 @@ pub async fn handle_expire_delegation_token(
     let found = meta
         .delegation_tokens
         .values()
-        .find(|t| t.hmac.as_slice() == req.hmac.as_ref());
+        .find(|t| constant_time_token_eq(&t.hmac, req.hmac.as_ref()));
     let Some(tok) = found else {
         return ExpireDelegationTokenResponse {
             error_code: ErrorCode::DelegationTokenNotFound.code(),
@@ -1924,17 +2457,83 @@ pub async fn handle_expire_delegation_token(
             ..Default::default()
         };
     }
-    let _ = inner
-        .raft
-        .propose(MetadataCommand::ExpireDelegationToken {
-            token_id: tok.token_id.clone(),
-        })
-        .await;
-    ExpireDelegationTokenResponse {
-        error_code: ErrorCode::None.code(),
-        expiry_timestamp_ms: inner.clock.now_ms(),
-        throttle_time_ms: 0,
-        ..Default::default()
+    let now_ms = inner.clock.now_ms();
+    if req.expiry_time_period_ms <= 0 {
+        match inner
+            .raft
+            .propose(MetadataCommand::ExpireDelegationToken {
+                token_id: tok.token_id.clone(),
+            })
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) => ExpireDelegationTokenResponse {
+                error_code: ErrorCode::None.code(),
+                expiry_timestamp_ms: now_ms,
+                throttle_time_ms: 0,
+                ..Default::default()
+            },
+            Ok(MetadataApplyResult::Error(code, _)) => ExpireDelegationTokenResponse {
+                error_code: code.code(),
+                expiry_timestamp_ms: -1,
+                throttle_time_ms: 0,
+                ..Default::default()
+            },
+            Err(e) => ExpireDelegationTokenResponse {
+                error_code: e.to_error_code().code(),
+                expiry_timestamp_ms: -1,
+                throttle_time_ms: 0,
+                ..Default::default()
+            },
+            _ => ExpireDelegationTokenResponse {
+                error_code: ErrorCode::None.code(),
+                expiry_timestamp_ms: now_ms,
+                throttle_time_ms: 0,
+                ..Default::default()
+            },
+        }
+    } else {
+        let Some(candidate) = now_ms.checked_add(req.expiry_time_period_ms) else {
+            return ExpireDelegationTokenResponse {
+                error_code: ErrorCode::InvalidRequest.code(),
+                expiry_timestamp_ms: -1,
+                throttle_time_ms: 0,
+                ..Default::default()
+            };
+        };
+        let new_exp = candidate.min(tok.expiry_timestamp_ms);
+        match inner
+            .raft
+            .propose(MetadataCommand::RenewDelegationToken {
+                token_id: tok.token_id.clone(),
+                new_expiry_ms: new_exp,
+            })
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) => ExpireDelegationTokenResponse {
+                error_code: ErrorCode::None.code(),
+                expiry_timestamp_ms: new_exp,
+                throttle_time_ms: 0,
+                ..Default::default()
+            },
+            Ok(MetadataApplyResult::Error(code, _)) => ExpireDelegationTokenResponse {
+                error_code: code.code(),
+                expiry_timestamp_ms: -1,
+                throttle_time_ms: 0,
+                ..Default::default()
+            },
+            Err(e) => ExpireDelegationTokenResponse {
+                error_code: e.to_error_code().code(),
+                expiry_timestamp_ms: -1,
+                throttle_time_ms: 0,
+                ..Default::default()
+            },
+            _ => ExpireDelegationTokenResponse {
+                error_code: ErrorCode::None.code(),
+                expiry_timestamp_ms: new_exp,
+                throttle_time_ms: 0,
+                ..Default::default()
+            },
+        }
     }
 }
 
@@ -1974,8 +2573,14 @@ pub fn handle_describe_delegation_token(
         .map(|t| DescribedDelegationToken {
             principal_type: t.owner_principal_type.clone(),
             principal_name: t.owner_principal_name.clone(),
-            token_requester_principal_type: t.owner_principal_type.clone(),
-            token_requester_principal_name: t.owner_principal_name.clone(),
+            token_requester_principal_type: t
+                .requester_principal_type
+                .clone()
+                .unwrap_or_else(|| t.owner_principal_type.clone()),
+            token_requester_principal_name: t
+                .requester_principal_name
+                .clone()
+                .unwrap_or_else(|| t.owner_principal_name.clone()),
             issue_timestamp: t.issue_timestamp_ms,
             expiry_timestamp: t.expiry_timestamp_ms,
             max_timestamp: t.max_timestamp_ms,
@@ -2103,7 +2708,19 @@ pub fn handle_list_client_metrics_resources(
         for gid in meta.group_offsets.keys() {
             group_ids.insert(gid.clone());
         }
+        for gid in meta.share_states.keys() {
+            group_ids.insert(gid.clone());
+        }
+        for gid in meta.streams_groups.keys() {
+            group_ids.insert(gid.clone());
+        }
         for (gid, _, _, _) in inner.group_coordinator.read().list_groups() {
+            group_ids.insert(gid);
+        }
+        for gid in inner.share_coordinator.read().list_group_ids() {
+            group_ids.insert(gid);
+        }
+        for (gid, _) in inner.streams_coordinator.read().list_groups() {
             group_ids.insert(gid);
         }
         for gid in group_ids {
@@ -2147,38 +2764,91 @@ pub async fn handle_update_features(
         };
     }
 
-    let mut results = Vec::with_capacity(req.feature_updates.len());
+    type ValidatedFeatureUpdate = (String, i16, Option<(ErrorCode, String)>);
+    // Pre-validate all feature updates first so v2 atomic batches fail cleanly without partial mutation.
+    let mut validated: Vec<ValidatedFeatureUpdate> =
+        Vec::with_capacity(req.feature_updates.len());
     for upd in req.feature_updates {
         let current = meta.feature_versions.get(&upd.feature).copied().unwrap_or(0);
+        let invalid_upgrade_type = api_version >= 1 && !matches!(upd.upgrade_type, 1..=3);
         let allow_downgrade = if api_version == 0 {
             upd.allow_downgrade
         } else {
             upd.upgrade_type == 2 || upd.upgrade_type == 3
         };
-        if upd.feature.is_empty() {
-            results.push(UpdatableFeatureResult {
-                feature: upd.feature,
-                error_code: ErrorCode::InvalidRequest.code(),
-                error_message: Some("feature name cannot be empty".into()),
-                ..Default::default()
-            });
-            continue;
-        }
-        if upd.max_version_level < current && !allow_downgrade {
-            results.push(UpdatableFeatureResult {
-                feature: upd.feature,
-                error_code: ErrorCode::InvalidUpdateVersion.code(),
-                error_message: Some(format!(
+        let err = if upd.feature.is_empty() {
+            Some((
+                ErrorCode::InvalidRequest,
+                "feature name cannot be empty".into(),
+            ))
+        } else if invalid_upgrade_type {
+            Some((
+                ErrorCode::InvalidRequest,
+                format!("invalid upgrade_type {}", upd.upgrade_type),
+            ))
+        } else if upd.max_version_level < 0 {
+            Some((
+                ErrorCode::InvalidUpdateVersion,
+                format!("negative feature version {}", upd.max_version_level),
+            ))
+        } else if upd.max_version_level < current && !allow_downgrade {
+            Some((
+                ErrorCode::InvalidUpdateVersion,
+                format!(
                     "cannot downgrade feature from {current} to {} without downgrade permission",
                     upd.max_version_level
-                )),
+                ),
+            ))
+        } else {
+            None
+        };
+        validated.push((upd.feature, upd.max_version_level, err));
+    }
+
+    let any_validation_err = validated
+        .iter()
+        .find_map(|(_, _, e)| e.as_ref().map(|(c, m)| (c.code(), Some(m.clone()))));
+    if api_version >= 2 && let Some((top_err, top_msg)) = any_validation_err {
+        let results = validated
+            .into_iter()
+            .map(|(feature, _, err)| match err {
+                Some((c, m)) => UpdatableFeatureResult {
+                    feature,
+                    error_code: c.code(),
+                    error_message: Some(m),
+                    ..Default::default()
+                },
+                None => UpdatableFeatureResult {
+                    feature,
+                    error_code: ErrorCode::None.code(),
+                    error_message: None,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        return UpdateFeaturesResponse {
+            throttle_time_ms: 0,
+            error_code: top_err,
+            error_message: top_msg,
+            results,
+            ..Default::default()
+        };
+    }
+
+    let mut results = Vec::with_capacity(validated.len());
+    for (feature, max_version_level, err) in validated {
+        if let Some((c, m)) = err {
+            results.push(UpdatableFeatureResult {
+                feature,
+                error_code: c.code(),
+                error_message: Some(m),
                 ..Default::default()
             });
             continue;
         }
         if req.validate_only {
             results.push(UpdatableFeatureResult {
-                feature: upd.feature,
+                feature,
                 error_code: ErrorCode::None.code(),
                 error_message: None,
                 ..Default::default()
@@ -2188,25 +2858,31 @@ pub async fn handle_update_features(
         match inner
             .raft
             .propose(MetadataCommand::UpdateFeature {
-                name: upd.feature.clone(),
-                max_version: upd.max_version_level,
+                name: feature.clone(),
+                max_version: max_version_level,
             })
             .await
         {
             Ok(MetadataApplyResult::Ok) => results.push(UpdatableFeatureResult {
-                feature: upd.feature,
+                feature,
                 error_code: ErrorCode::None.code(),
                 error_message: None,
                 ..Default::default()
             }),
             Ok(MetadataApplyResult::Error(code, msg)) => results.push(UpdatableFeatureResult {
-                feature: upd.feature,
+                feature,
                 error_code: code.code(),
                 error_message: Some(msg),
                 ..Default::default()
             }),
+            Err(e) => results.push(UpdatableFeatureResult {
+                feature,
+                error_code: e.to_error_code().code(),
+                error_message: Some(e.to_string()),
+                ..Default::default()
+            }),
             _ => results.push(UpdatableFeatureResult {
-                feature: upd.feature,
+                feature,
                 error_code: ErrorCode::UnknownServerError.code(),
                 error_message: Some("raft proposal failed".into()),
                 ..Default::default()
@@ -2272,6 +2948,12 @@ pub async fn handle_unregister_broker(
             error_message: Some(msg),
             ..Default::default()
         },
+        Err(e) => UnregisterBrokerResponse {
+            throttle_time_ms: 0,
+            error_code: e.to_error_code().code(),
+            error_message: Some(e.to_string()),
+            ..Default::default()
+        },
         _ => UnregisterBrokerResponse {
             throttle_time_ms: 0,
             error_code: ErrorCode::UnknownServerError.code(),
@@ -2281,7 +2963,7 @@ pub async fn handle_unregister_broker(
     }
 }
 
-pub fn handle_alter_replica_log_dirs(
+pub async fn handle_alter_replica_log_dirs(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     req: AlterReplicaLogDirsRequest,
@@ -2297,14 +2979,17 @@ pub fn handle_alter_replica_log_dirs(
         &meta.acls,
     );
 
+    let mut seen: BTreeSet<(String, i32)> = BTreeSet::new();
     let mut by_topic: BTreeMap<String, Vec<AlterReplicaLogDirPartitionResult>> = BTreeMap::new();
     for dir_req in req.dirs {
-        let target_path = Path::new(&dir_req.path);
+        let target_path = PathBuf::from(&dir_req.path);
         for t in dir_req.topics {
             let tmeta = meta.topics.get(&t.name);
             for pid in t.partitions {
                 let code = if !cluster_ok {
                     ErrorCode::ClusterAuthorizationFailed.code()
+                } else if !seen.insert((t.name.clone(), pid)) {
+                    ErrorCode::InvalidRequest.code()
                 } else {
                     match tmeta.and_then(|tm| tm.partitions.get(&pid)) {
                         None => ErrorCode::UnknownTopicOrPartition.code(),
@@ -2312,10 +2997,17 @@ pub fn handle_alter_replica_log_dirs(
                             ErrorCode::NotLeaderOrFollower.code()
                         }
                         Some(_) => {
+                            let storage = inner.storage.clone();
                             let tp = TopicPartition::new(&t.name, pid);
-                            match inner.storage.alter_replica_log_dir(&tp, target_path) {
-                                Ok(()) => ErrorCode::None.code(),
-                                Err(err) => err.to_error_code().code(),
+                            let dest = target_path.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                storage.alter_replica_log_dir(&tp, &dest)
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => ErrorCode::None.code(),
+                                Ok(Err(err)) => err.to_error_code().code(),
+                                Err(_) => ErrorCode::UnknownServerError.code(),
                             }
                         }
                     }
@@ -2473,12 +3165,14 @@ pub async fn handle_unregister_controller(
             ..Default::default()
         };
     }
-    if inner.raft.voter_ids().contains(&req.controller_id) {
+    if inner.raft.current_leader_id().await == Some(req.controller_id)
+        || inner.raft.voter_ids().contains(&req.controller_id)
+    {
         return UnregisterControllerResponse {
             throttle_time_ms: 0,
             error_code: ErrorCode::InvalidRequest.code(),
             error_message: Some(format!(
-                "controller {} is still an active Raft voter; remove voter first",
+                "controller {} is still an active Raft voter/leader; remove voter first",
                 req.controller_id
             )),
             ..Default::default()
@@ -2501,6 +3195,12 @@ pub async fn handle_unregister_controller(
             throttle_time_ms: 0,
             error_code: code.code(),
             error_message: Some(msg),
+            ..Default::default()
+        },
+        Err(e) => UnregisterControllerResponse {
+            throttle_time_ms: 0,
+            error_code: e.to_error_code().code(),
+            error_message: Some(e.to_string()),
             ..Default::default()
         },
         _ => UnregisterControllerResponse {

@@ -369,12 +369,13 @@ fn field_default_expr(field: &FieldSpec) -> String {
     }
 
     if nullable {
-        let null_at_min = field
+        let vers = VersionRange::parse(&field.versions).unwrap_or(VersionRange::NONE);
+        let null_all_versions = field
             .nullable_versions
             .as_deref()
             .and_then(|s| VersionRange::parse(s).ok())
-            .is_some_and(|r| r.contains(0));
-        if null_at_min {
+            .is_some_and(|r| r.contains(0) && r.min <= vers.min && r.max >= vers.max);
+        if null_all_versions {
             return "None".to_string();
         }
         if field_is_array(field).is_some() {
@@ -489,14 +490,14 @@ fn gen_encode_field_value(
             writeln!(out, "{indent}        crate::wire::write_array_null(buf, {compact_expr});").unwrap();
             writeln!(out, "{indent}    }}").unwrap();
             writeln!(out, "{indent}    Some(items) => {{").unwrap();
-            writeln!(out, "{indent}        crate::wire::write_array_len(buf, items.len(), {compact_expr});").unwrap();
+            writeln!(out, "{indent}        crate::wire::write_array_len(buf, items.len(), {compact_expr})?;").unwrap();
             writeln!(out, "{indent}        for item in items {{").unwrap();
             gen_encode_scalar(out, &format!("{indent}            "), "item", elem, compact_expr);
             writeln!(out, "{indent}        }}").unwrap();
             writeln!(out, "{indent}    }}").unwrap();
             writeln!(out, "{indent}}}").unwrap();
         } else {
-            writeln!(out, "{indent}crate::wire::write_array_len(buf, {expr}.len(), {compact_expr});").unwrap();
+            writeln!(out, "{indent}crate::wire::write_array_len(buf, {expr}.len(), {compact_expr})?;").unwrap();
             writeln!(out, "{indent}for item in &{expr} {{").unwrap();
             gen_encode_scalar(out, &format!("{indent}    "), "item", elem, compact_expr);
             writeln!(out, "{indent}}}").unwrap();
@@ -543,8 +544,8 @@ fn gen_encode_scalar(out: &mut String, indent: &str, expr: &str, ty: &str, compa
         "int64" => writeln!(out, "{indent}buf.put_i64(*{expr});").unwrap(),
         "float64" => writeln!(out, "{indent}buf.put_f64(*{expr});").unwrap(),
         "uuid" => writeln!(out, "{indent}buf.put_slice({expr}.as_bytes());").unwrap(),
-        "string" => writeln!(out, "{indent}crate::wire::write_string(buf, {expr}, {compact_expr});").unwrap(),
-        "bytes" | "records" => writeln!(out, "{indent}crate::wire::write_bytes(buf, {expr}, {compact_expr});").unwrap(),
+        "string" => writeln!(out, "{indent}crate::wire::write_string(buf, {expr}, {compact_expr})?;").unwrap(),
+        "bytes" | "records" => writeln!(out, "{indent}crate::wire::write_bytes(buf, {expr}, {compact_expr})?;").unwrap(),
         _ => writeln!(out, "{indent}{expr}.encode(buf, version)?;").unwrap(),
     }
 }
@@ -804,8 +805,16 @@ fn gen_decode_method(out: &mut String, fields: &[FieldSpec], msg_flex: VersionRa
     if !msg_flex.is_empty() {
         writeln!(out, "        if _flexible {{").unwrap();
         writeln!(out, "            let num_tags = crate::wire::read_uvarint(buf)?;").unwrap();
+        writeln!(out, "            if (num_tags as usize) > buf.len() {{").unwrap();
+        writeln!(out, "                return Err(rk_common::RkError::Protocol(format!(\"tagged field count {{num_tags}} exceeds remaining bytes {{}}\", buf.len())));").unwrap();
+        writeln!(out, "            }}").unwrap();
+        writeln!(out, "            let mut prev_tag_id: Option<u32> = None;").unwrap();
         writeln!(out, "            for _ in 0..num_tags {{").unwrap();
         writeln!(out, "                let tag_id = crate::wire::read_uvarint(buf)?;").unwrap();
+        writeln!(out, "                if let Some(prev) = prev_tag_id && tag_id <= prev {{").unwrap();
+        writeln!(out, "                    return Err(rk_common::RkError::Protocol(format!(\"tagged fields out of order or duplicate: {{tag_id}} <= {{prev}}\")));").unwrap();
+        writeln!(out, "                }}").unwrap();
+        writeln!(out, "                prev_tag_id = Some(tag_id);").unwrap();
         writeln!(out, "                let size = crate::wire::read_uvarint(buf)? as usize;").unwrap();
         writeln!(out, "                let mut tbuf = crate::wire::read_exact_bytes(buf, size)?;").unwrap();
         let mut tagged_fields: Vec<&FieldSpec> = fields.iter().filter(|f| f.tag.is_some()).collect();
@@ -844,6 +853,9 @@ fn gen_decode_method(out: &mut String, fields: &[FieldSpec], msg_flex: VersionRa
                 &null_cond,
                 true,
             );
+            writeln!(out, "                        if !buf.is_empty() {{").unwrap();
+            writeln!(out, "                            return Err(rk_common::RkError::Protocol(format!(\"trailing {{}} bytes in tagged field {tag_id}\", buf.len())));").unwrap();
+            writeln!(out, "                        }}").unwrap();
             writeln!(out, "                    }}").unwrap();
         }
         writeln!(out, "                    _ => msg.unknown_tagged_fields.push((tag_id, tbuf)),").unwrap();
@@ -1095,13 +1107,12 @@ pub fn generate_from_specs_dir(specs_dir: &Path, out_file: &Path) -> Result<usiz
         writeln!(out, "    for v in {}..={} {{", valid.min, valid.max).unwrap();
         writeln!(out, "        let orig = messages::{mod_name}::{struct_name}::default();").unwrap();
         writeln!(out, "        let mut buf = crate::wire::EncodeBuf::new();").unwrap();
-        writeln!(out, "        if orig.encode(&mut buf, v).is_ok() {{").unwrap();
-        writeln!(out, "            let mut frozen = buf.freeze();").unwrap();
-        writeln!(out, "            let decoded = messages::{mod_name}::{struct_name}::decode(&mut frozen, v).expect(\"decode {struct_name}\");").unwrap();
-        writeln!(out, "            assert_eq!(frozen.len(), 0, \"trailing bytes for {struct_name} v{{v}}\");").unwrap();
-        writeln!(out, "            assert_eq!(orig, decoded, \"roundtrip mismatch for {struct_name} v{{v}}\");").unwrap();
-        writeln!(out, "            tested += 1;").unwrap();
-        writeln!(out, "        }}").unwrap();
+        writeln!(out, "        orig.encode(&mut buf, v).expect(\"encode {struct_name} v{{v}}\");").unwrap();
+        writeln!(out, "        let mut frozen = buf.freeze();").unwrap();
+        writeln!(out, "        let decoded = messages::{mod_name}::{struct_name}::decode(&mut frozen, v).expect(\"decode {struct_name} v{{v}}\");").unwrap();
+        writeln!(out, "        assert_eq!(frozen.len(), 0, \"trailing bytes for {struct_name} v{{v}}\");").unwrap();
+        writeln!(out, "        assert_eq!(orig, decoded, \"roundtrip mismatch for {struct_name} v{{v}}\");").unwrap();
+        writeln!(out, "        tested += 1;").unwrap();
         writeln!(out, "    }}").unwrap();
     }
     writeln!(out, "    tested").unwrap();

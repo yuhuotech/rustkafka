@@ -2,7 +2,7 @@ pub mod client;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use clap::{Args, Parser, Subcommand};
@@ -23,7 +23,7 @@ use rk_protocol::messages::produce_request::{
 };
 use rk_protocol::{CompressionType, RecordBatchBuilder, RequestBody, ResponseBody};
 
-use crate::client::KafkaWireClient;
+use crate::client::{ClientConnConfig, KafkaWireClient};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -44,6 +44,8 @@ pub enum Commands {
     Topic {
         #[arg(long, default_value = "127.0.0.1:9092", global = true)]
         bootstrap: String,
+        #[command(flatten)]
+        conn: ClientConnConfig,
         #[command(subcommand)]
         action: TopicCmd,
     },
@@ -51,6 +53,8 @@ pub enum Commands {
     Group {
         #[arg(long, default_value = "127.0.0.1:9092", global = true)]
         bootstrap: String,
+        #[command(flatten)]
+        conn: ClientConnConfig,
         #[command(subcommand)]
         action: GroupCmd,
     },
@@ -58,6 +62,8 @@ pub enum Commands {
     Cluster {
         #[arg(long, default_value = "127.0.0.1:9092", global = true)]
         bootstrap: String,
+        #[command(flatten)]
+        conn: ClientConnConfig,
         #[command(subcommand)]
         action: ClusterCmd,
     },
@@ -138,6 +144,8 @@ pub enum ClusterCmd {
 pub struct PerfArgs {
     #[arg(long, default_value = "127.0.0.1:9092")]
     pub bootstrap: String,
+    #[command(flatten)]
+    pub conn: ClientConnConfig,
     #[arg(long, default_value = "rustkafka-perf")]
     pub topic: String,
     #[arg(long, default_value_t = 10_000)]
@@ -215,6 +223,30 @@ async fn wait_for_shutdown_signal() -> RkResult<()> {
     }
 }
 
+fn redact_config_for_display(cfg: &mut Config) {
+    for v in cfg.security.static_users.values_mut() {
+        *v = "***".to_string();
+    }
+    if cfg.security.oauth_shared_secret.is_some() {
+        cfg.security.oauth_shared_secret = Some("***".to_string());
+    }
+    if cfg.security.admin_http_token.is_some() {
+        cfg.security.admin_http_token = Some("***".to_string());
+    }
+    if cfg.security.inter_broker_password.is_some() {
+        cfg.security.inter_broker_password = Some("***".to_string());
+    }
+    if cfg.security.cluster_auth_token.is_some() {
+        cfg.security.cluster_auth_token = Some("***".to_string());
+    }
+    if cfg.tiered_storage.s3_access_key.is_some() {
+        cfg.tiered_storage.s3_access_key = Some("***".to_string());
+    }
+    if cfg.tiered_storage.s3_secret_key.is_some() {
+        cfg.tiered_storage.s3_secret_key = Some("***".to_string());
+    }
+}
+
 pub async fn run_cli(cli: Cli) -> RkResult<String> {
     match cli.command {
         Commands::Start(args) => {
@@ -223,7 +255,13 @@ pub async fn run_cli(cli: Cli) -> RkResult<String> {
             let http_addr = cfg.http_addr.clone();
             let mode = cfg.mode;
             let broker = Broker::start(cfg).await?;
-            let http = AdminHttpServer::start(&http_addr, Arc::clone(broker.inner())).await?;
+            let http = match AdminHttpServer::start(&http_addr, Arc::clone(broker.inner())).await {
+                Ok(srv) => srv,
+                Err(err) => {
+                    let _ = broker.shutdown().await;
+                    return Err(err);
+                }
+            };
             let boot_ms = t0.elapsed().as_millis();
 
             println!("============================================================");
@@ -235,28 +273,42 @@ pub async fn run_cli(cli: Cli) -> RkResult<String> {
 
             wait_for_shutdown_signal().await?;
             println!("\nShutting down gracefully (Controlled Shutdown)...");
-            http.shutdown();
+            http.shutdown_async().await;
             broker.shutdown().await?;
             Ok("stopped".into())
         }
-        Commands::Topic { bootstrap, action } => run_topic_cmd(&bootstrap, action).await,
-        Commands::Group { bootstrap, action } => run_group_cmd(&bootstrap, action).await,
-        Commands::Cluster { bootstrap, action } => run_cluster_cmd(&bootstrap, action).await,
+        Commands::Topic {
+            bootstrap,
+            conn,
+            action,
+        } => run_topic_cmd_with_config(&bootstrap, &conn, action).await,
+        Commands::Group {
+            bootstrap,
+            conn,
+            action,
+        } => run_group_cmd_with_config(&bootstrap, &conn, action).await,
+        Commands::Cluster {
+            bootstrap,
+            conn,
+            action,
+        } => run_cluster_cmd_with_config(&bootstrap, &conn, action).await,
         Commands::Config { config } => {
             let mut cfg = match config {
                 Some(p) => Config::from_file(&p)?,
                 None => Config::standalone(),
             };
             cfg.apply_env_overrides()?;
+            redact_config_for_display(&mut cfg);
             let toml_out = toml::to_string_pretty(&cfg)
                 .map_err(|e| RkError::Config(format!("serialize config: {e}")))?;
             Ok(toml_out)
         }
         Commands::Doctor { config } => {
-            let cfg = match config {
+            let mut cfg = match config {
                 Some(p) => Config::from_file(&p)?,
                 None => Config::standalone(),
             };
+            cfg.apply_env_overrides()?;
             let hw = HardwareProfile::detect();
             let checks = cfg.doctor_checks();
             let mut out = format!(
@@ -265,16 +317,25 @@ pub async fn run_cli(cli: Cli) -> RkResult<String> {
                 hw.cpu_cores,
                 hw.recommended_memory_budget_bytes() / (1024 * 1024)
             );
+            let mut fail_count = 0usize;
             for c in checks {
                 let tag = match c.status {
                     CheckStatus::Ok => "[OK]  ",
                     CheckStatus::Warn => "[WARN]",
-                    CheckStatus::Fail => "[FAIL]",
+                    CheckStatus::Fail => {
+                        fail_count += 1;
+                        "[FAIL]"
+                    }
                 };
                 out.push_str(&format!("{tag} {}: {}\n", c.name, c.detail));
                 if let Some(rec) = c.recommendation {
                     out.push_str(&format!("       -> {rec}\n"));
                 }
+            }
+            if fail_count > 0 {
+                return Err(RkError::Config(format!(
+                    "{out}doctor found {fail_count} failing pre-flight check(s)"
+                )));
             }
             Ok(out)
         }
@@ -283,7 +344,15 @@ pub async fn run_cli(cli: Cli) -> RkResult<String> {
 }
 
 pub async fn run_topic_cmd(bootstrap: &str, action: TopicCmd) -> RkResult<String> {
-    let mut cli = KafkaWireClient::connect(bootstrap).await?;
+    run_topic_cmd_with_config(bootstrap, &ClientConnConfig::default(), action).await
+}
+
+pub async fn run_topic_cmd_with_config(
+    bootstrap: &str,
+    conn: &ClientConnConfig,
+    action: TopicCmd,
+) -> RkResult<String> {
+    let mut cli = KafkaWireClient::connect_with_config(bootstrap, conn).await?;
     match action {
         TopicCmd::List => {
             let ResponseBody::Metadata(meta) = cli
@@ -329,7 +398,9 @@ pub async fn run_topic_cmd(bootstrap: &str, action: TopicCmd) -> RkResult<String
             else {
                 return Err(RkError::Protocol("unexpected CreateTopics response".into()));
             };
-            let r = &res.topics[0];
+            let r = res.topics.first().ok_or_else(|| {
+                RkError::Protocol("broker returned empty CreateTopics response".into())
+            })?;
             if r.error_code != 0 {
                 return Err(RkError::kafka(
                     ErrorCode::from_code(r.error_code),
@@ -391,7 +462,9 @@ pub async fn run_topic_cmd(bootstrap: &str, action: TopicCmd) -> RkResult<String
             else {
                 return Err(RkError::Protocol("unexpected DeleteTopics response".into()));
             };
-            let r = &res.responses[0];
+            let r = res.responses.first().ok_or_else(|| {
+                RkError::Protocol("broker returned empty DeleteTopics response".into())
+            })?;
             if r.error_code != 0 {
                 return Err(RkError::kafka(
                     ErrorCode::from_code(r.error_code),
@@ -404,7 +477,15 @@ pub async fn run_topic_cmd(bootstrap: &str, action: TopicCmd) -> RkResult<String
 }
 
 pub async fn run_group_cmd(bootstrap: &str, action: GroupCmd) -> RkResult<String> {
-    let mut cli = KafkaWireClient::connect(bootstrap).await?;
+    run_group_cmd_with_config(bootstrap, &ClientConnConfig::default(), action).await
+}
+
+pub async fn run_group_cmd_with_config(
+    bootstrap: &str,
+    conn: &ClientConnConfig,
+    action: GroupCmd,
+) -> RkResult<String> {
+    let mut cli = KafkaWireClient::connect_with_config(bootstrap, conn).await?;
     match action {
         GroupCmd::List => {
             let ResponseBody::ListGroups(res) = cli
@@ -413,6 +494,12 @@ pub async fn run_group_cmd(bootstrap: &str, action: GroupCmd) -> RkResult<String
             else {
                 return Err(RkError::Protocol("unexpected ListGroups response".into()));
             };
+            if res.error_code != 0 {
+                return Err(RkError::kafka(
+                    ErrorCode::from_code(res.error_code),
+                    "ListGroups failed",
+                ));
+            }
             let lines: Vec<String> = res
                 .groups
                 .into_iter()
@@ -433,7 +520,17 @@ pub async fn run_group_cmd(bootstrap: &str, action: GroupCmd) -> RkResult<String
             else {
                 return Err(RkError::Protocol("unexpected DescribeGroups response".into()));
             };
-            let g = &res.groups[0];
+            let g = res.groups.first().ok_or_else(|| {
+                RkError::Protocol("broker returned empty DescribeGroups response".into())
+            })?;
+            if g.error_code != 0 {
+                return Err(RkError::kafka(
+                    ErrorCode::from_code(g.error_code),
+                    g.error_message
+                        .clone()
+                        .unwrap_or_else(|| format!("DescribeGroups failed for '{}'", g.group_id)),
+                ));
+            }
             Ok(format!(
                 "Group: {} state={} protocol={} members={}",
                 g.group_id,
@@ -455,9 +552,12 @@ pub async fn run_group_cmd(bootstrap: &str, action: GroupCmd) -> RkResult<String
             else {
                 return Err(RkError::Protocol("unexpected DeleteGroups response".into()));
             };
-            if res.results[0].error_code != 0 {
+            let r = res.results.first().ok_or_else(|| {
+                RkError::Protocol("broker returned empty DeleteGroups response".into())
+            })?;
+            if r.error_code != 0 {
                 return Err(RkError::kafka(
-                    ErrorCode::from_code(res.results[0].error_code),
+                    ErrorCode::from_code(r.error_code),
                     group_id,
                 ));
             }
@@ -467,7 +567,15 @@ pub async fn run_group_cmd(bootstrap: &str, action: GroupCmd) -> RkResult<String
 }
 
 pub async fn run_cluster_cmd(bootstrap: &str, action: ClusterCmd) -> RkResult<String> {
-    let mut cli = KafkaWireClient::connect(bootstrap).await?;
+    run_cluster_cmd_with_config(bootstrap, &ClientConnConfig::default(), action).await
+}
+
+pub async fn run_cluster_cmd_with_config(
+    bootstrap: &str,
+    conn: &ClientConnConfig,
+    action: ClusterCmd,
+) -> RkResult<String> {
+    let mut cli = KafkaWireClient::connect_with_config(bootstrap, conn).await?;
     match action {
         ClusterCmd::Info => {
             let ResponseBody::DescribeCluster(res) = cli
@@ -479,6 +587,13 @@ pub async fn run_cluster_cmd(bootstrap: &str, action: ClusterCmd) -> RkResult<St
             else {
                 return Err(RkError::Protocol("unexpected DescribeCluster response".into()));
             };
+            if res.error_code != 0 {
+                return Err(RkError::kafka(
+                    ErrorCode::from_code(res.error_code),
+                    res.error_message
+                        .unwrap_or_else(|| "DescribeCluster failed".into()),
+                ));
+            }
             let mut out = format!(
                 "Cluster: {} (controller_id={})\n",
                 res.cluster_id, res.controller_id
@@ -504,7 +619,28 @@ pub async fn run_cluster_cmd(bootstrap: &str, action: ClusterCmd) -> RkResult<St
             else {
                 return Err(RkError::Protocol("unexpected DescribeQuorum response".into()));
             };
-            let p = &res.topics[0].partitions[0];
+            if res.error_code != 0 {
+                return Err(RkError::kafka(
+                    ErrorCode::from_code(res.error_code),
+                    res.error_message
+                        .unwrap_or_else(|| "DescribeQuorum failed".into()),
+                ));
+            }
+            let p = res
+                .topics
+                .first()
+                .and_then(|t| t.partitions.first())
+                .ok_or_else(|| {
+                    RkError::Protocol("broker returned empty DescribeQuorum partitions".into())
+                })?;
+            if p.error_code != 0 {
+                return Err(RkError::kafka(
+                    ErrorCode::from_code(p.error_code),
+                    p.error_message
+                        .clone()
+                        .unwrap_or_else(|| "DescribeQuorum partition error".into()),
+                ));
+            }
             let voters: Vec<i32> = p.current_voters.iter().map(|v| v.replica_id).collect();
             Ok(format!(
                 "Controller Quorum: leader={} hw={} voters={:?}",
@@ -515,11 +651,14 @@ pub async fn run_cluster_cmd(bootstrap: &str, action: ClusterCmd) -> RkResult<St
 }
 
 pub async fn run_perf_benchmark(args: PerfArgs) -> RkResult<String> {
+    if args.records == 0 {
+        return Err(RkError::Config("--records must be > 0".into()));
+    }
     let codec = CompressionType::from_name(&args.compression)?;
-    let mut cli = KafkaWireClient::connect(&args.bootstrap).await?;
+    let mut cli = KafkaWireClient::connect_with_config(&args.bootstrap, &args.conn).await?;
 
-    // Ensure topic exists
-    let _ = cli
+    // Ensure topic exists (ignore TopicAlreadyExists; surface auth or broker errors)
+    let create_res = cli
         .send(
             7,
             &RequestBody::CreateTopics(CreateTopicsRequest {
@@ -533,7 +672,19 @@ pub async fn run_perf_benchmark(args: PerfArgs) -> RkResult<String> {
                 ..Default::default()
             }),
         )
-        .await;
+        .await?;
+    if let ResponseBody::CreateTopics(ct) = create_res
+        && let Some(t) = ct.topics.first()
+        && t.error_code != ErrorCode::None.code()
+        && t.error_code != ErrorCode::TopicAlreadyExists.code()
+    {
+        return Err(RkError::kafka(
+            ErrorCode::from_code(t.error_code),
+            t.error_message
+                .clone()
+                .unwrap_or_else(|| "perf CreateTopics failed".into()),
+        ));
+    }
 
     let payload = Bytes::from(vec![b'x'; args.record_size]);
     let batch_size = args.batch_size.max(1);
@@ -543,7 +694,11 @@ pub async fn run_perf_benchmark(args: PerfArgs) -> RkResult<String> {
 
     while sent < args.records {
         let count = (args.records - sent).min(batch_size);
-        let mut builder = RecordBatchBuilder::new(0, 1_700_000_000_000);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut builder = RecordBatchBuilder::new(0, now_ms);
         builder.compression = codec;
         for _ in 0..count {
             builder.push_record(None, Some(payload.clone()));
@@ -572,10 +727,17 @@ pub async fn run_perf_benchmark(args: PerfArgs) -> RkResult<String> {
         else {
             return Err(RkError::Protocol("unexpected Produce response".into()));
         };
-        if resp.responses[0].partition_responses[0].error_code != 0 {
+        let pres = resp
+            .responses
+            .first()
+            .and_then(|t| t.partition_responses.first())
+            .ok_or_else(|| RkError::Protocol("broker returned empty Produce response".into()))?;
+        if pres.error_code != 0 {
             return Err(RkError::kafka(
-                ErrorCode::from_code(resp.responses[0].partition_responses[0].error_code),
-                "perf produce failed",
+                ErrorCode::from_code(pres.error_code),
+                pres.error_message
+                    .clone()
+                    .unwrap_or_else(|| "perf produce failed".into()),
             ));
         }
         latencies_us.push(t0.elapsed().as_micros() as u64);
@@ -585,7 +747,7 @@ pub async fn run_perf_benchmark(args: PerfArgs) -> RkResult<String> {
     let elapsed = total_start.elapsed().as_secs_f64().max(0.0001);
     latencies_us.sort_unstable();
     let p50 = latencies_us[latencies_us.len() / 2] as f64 / 1000.0;
-    let p99 = latencies_us[(latencies_us.len() * 99) / 100] as f64 / 1000.0;
+    let p99 = latencies_us[((latencies_us.len() - 1) * 99) / 100] as f64 / 1000.0;
     let msgs_sec = args.records as f64 / elapsed;
     let mb_sec = ((args.records * args.record_size) as f64 / (1024.0 * 1024.0)) / elapsed;
 
@@ -649,6 +811,7 @@ mod tests {
         // Built-in perf benchmark
         let perf = run_perf_benchmark(PerfArgs {
             bootstrap: addr.clone(),
+            conn: ClientConnConfig::default(),
             topic: "cli-demo".into(),
             records: 500,
             record_size: 128,
@@ -658,6 +821,21 @@ mod tests {
         .await
         .unwrap();
         assert!(perf.contains("Produced 500 records"));
+
+        // --records 0 must return Config error instead of panicking
+        assert!(
+            run_perf_benchmark(PerfArgs {
+                bootstrap: addr.clone(),
+                conn: ClientConnConfig::default(),
+                topic: "cli-demo".into(),
+                records: 0,
+                record_size: 128,
+                batch_size: 50,
+                compression: "none".into(),
+            })
+            .await
+            .is_err()
+        );
 
         assert!(
             run_topic_cmd(&addr, TopicCmd::Delete { name: "cli-demo".into() })
@@ -696,6 +874,61 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_connects_over_tls_with_sasl_plain_and_redacts_config_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert_p = dir.path().join("server.crt");
+        let key_p = dir.path().join("server.key");
+        std::fs::write(&cert_p, ck.cert.pem()).unwrap();
+        std::fs::write(&key_p, ck.key_pair.serialize_pem()).unwrap();
+
+        let mut cfg = Config::ephemeral();
+        cfg.security.tls = true;
+        cfg.security.cert_path = Some(cert_p.clone());
+        cfg.security.key_path = Some(key_p.clone());
+        cfg.security.auth = rk_config::AuthMode::Plain;
+        cfg.security.static_users.insert("admin".into(), "topsecret".into());
+        cfg.security.admin_http_token = Some("tok-secret".into());
+        let broker = Broker::start(cfg).await.unwrap();
+        let addr = broker.kafka_addr().to_string();
+
+        let conn = ClientConnConfig {
+            tls: true,
+            ca_cert: Some(cert_p.clone()),
+            client_cert: None,
+            client_key: None,
+            tls_server_name: Some("localhost".into()),
+            sasl_mechanism: Some("PLAIN".into()),
+            sasl_username: Some("admin".into()),
+            sasl_password: Some("topsecret".into()),
+        };
+        let info = run_cluster_cmd_with_config(&addr, &conn, ClusterCmd::Info)
+            .await
+            .unwrap();
+        assert!(info.contains("broker=1"), "got: {info}");
+
+        // Config command redacts secrets
+        let cfg_file = dir.path().join("sec.toml");
+        std::fs::write(
+            &cfg_file,
+            "advertise_host = \"127.0.0.1\"\n[security]\nadmin_http_token = \"plain-secret-val\"\n[security.static_users]\nadmin = \"super-pass\"\n",
+        )
+        .unwrap();
+        let shown = run_cli(Cli {
+            command: Commands::Config {
+                config: Some(cfg_file),
+            },
+        })
+        .await
+        .unwrap();
+        assert!(!shown.contains("plain-secret-val"));
+        assert!(!shown.contains("super-pass"));
+        assert!(shown.contains("***"));
 
         broker.shutdown().await.unwrap();
     }

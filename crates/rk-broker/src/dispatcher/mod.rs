@@ -10,8 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rk_common::{ErrorCode, RkResult};
-use rk_metadata::MetadataCommand;
-use rk_protocol::messages::api_versions_response::{ApiVersion, ApiVersionsResponse};
+use rk_metadata::{MetadataCommand, is_valid_topic_name};
+use rk_protocol::messages::api_versions_response::{
+    ApiVersion, ApiVersionsResponse, FinalizedFeatureKey, SupportedFeatureKey,
+};
 use rk_protocol::messages::describe_cluster_response::{
     DescribeClusterBroker, DescribeClusterResponse,
 };
@@ -24,8 +26,8 @@ use rk_protocol::messages::describe_quorum_response::{
 };
 use rk_protocol::messages::describe_topic_partitions_request::DescribeTopicPartitionsRequest;
 use rk_protocol::messages::describe_topic_partitions_response::{
-    DescribeTopicPartitionsResponse, DescribeTopicPartitionsResponsePartition,
-    DescribeTopicPartitionsResponseTopic,
+    Cursor as DescribeTopicCursor, DescribeTopicPartitionsResponse,
+    DescribeTopicPartitionsResponsePartition, DescribeTopicPartitionsResponseTopic,
 };
 use rk_protocol::messages::metadata_request::MetadataRequest;
 use rk_protocol::messages::metadata_response::{
@@ -37,6 +39,18 @@ use uuid::Uuid;
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
+
+/// Verifies this broker is currently the active Control Plane Raft Leader (authoritative Coordinator).
+/// On a single-node broker this is always `Ok(())`; in a multi-node cluster, stale/follower nodes
+/// return `NotCoordinator (16)` (or `CoordinatorNotAvailable (15)` during election) so clients
+/// re-discover the live Coordinator via `FindCoordinator`.
+pub(crate) async fn ensure_is_coordinator(inner: &BrokerInner) -> Result<(), ErrorCode> {
+    match inner.raft.current_leader_id().await {
+        Some(leader_id) if leader_id == inner.config.node_id => Ok(()),
+        Some(_) => Err(ErrorCode::NotCoordinator),
+        None => Err(ErrorCode::CoordinatorNotAvailable),
+    }
+}
 
 /// Complete list of Kafka API Keys implemented end-to-end by RustKafka.
 pub const SUPPORTED_APIS: &[ApiKey] = &[
@@ -140,11 +154,57 @@ pub fn build_api_versions_response() -> ApiVersionsResponse {
     }
 }
 
+fn handle_api_versions(
+    inner: &Arc<BrokerInner>,
+    api_version: i16,
+    req: rk_protocol::messages::api_versions_request::ApiVersionsRequest,
+) -> ApiVersionsResponse {
+    let meta = inner.metadata_cache.load();
+    // KIP-1242 (ApiVersions v5+): validate optional cluster_id / node_id and signal RebootstrapRequired on mismatch
+    if api_version >= 5 {
+        let cluster_mismatch = req
+            .cluster_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .is_some_and(|cid| cid != meta.cluster_id);
+        let node_mismatch = req.node_id >= 0 && req.node_id != inner.config.node_id;
+        if cluster_mismatch || node_mismatch {
+            return ApiVersionsResponse {
+                error_code: ErrorCode::RebootstrapRequired.code(),
+                ..Default::default()
+            };
+        }
+    }
+    let mut resp = build_api_versions_response();
+    resp.finalized_features_epoch = meta.metadata_version as i64;
+    resp.supported_features = meta
+        .feature_versions
+        .iter()
+        .map(|(name, &level)| SupportedFeatureKey {
+            name: name.clone(),
+            min_version: 0,
+            max_version: level.max(1),
+            ..Default::default()
+        })
+        .collect();
+    resp.finalized_features = meta
+        .feature_versions
+        .iter()
+        .map(|(name, &level)| FinalizedFeatureKey {
+            name: name.clone(),
+            min_version_level: level,
+            max_version_level: level,
+            ..Default::default()
+        })
+        .collect();
+    resp
+}
+
 pub async fn dispatch_request(
     inner: &Arc<BrokerInner>,
     conn: &mut ConnectionContext,
     req: DecodedRequest,
-) -> RkResult<Option<ResponseBody>> {
+) -> RkResult<Option<Box<ResponseBody>>> {
     let start = std::time::Instant::now();
     inner.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
@@ -167,17 +227,18 @@ pub async fn dispatch_request(
     let mut excluded_wait = std::time::Duration::ZERO;
 
     let res = match req.body {
-        RequestBody::ApiVersions(_) => Ok(Some(ResponseBody::ApiVersions(
-            build_api_versions_response(),
+        // Metadata & Cluster
+        RequestBody::ApiVersions(r) => Ok(Some(ResponseBody::ApiVersions(
+            handle_api_versions(inner, api_version, r),
         ))),
         RequestBody::Metadata(m) => Ok(Some(ResponseBody::Metadata(
-            handle_metadata(inner, conn, m).await,
+            Box::pin(handle_metadata(inner, conn, api_version, m)).await,
         ))),
         RequestBody::DescribeCluster(r) => Ok(Some(ResponseBody::DescribeCluster(
-            handle_describe_cluster(inner, conn, r).await,
+            Box::pin(handle_describe_cluster(inner, conn, r)).await,
         ))),
         RequestBody::DescribeQuorum(_) => Ok(Some(ResponseBody::DescribeQuorum(
-            handle_describe_quorum(inner, conn).await,
+            Box::pin(handle_describe_quorum(inner, conn)).await,
         ))),
         RequestBody::DescribeLogDirs(r) => Ok(Some(ResponseBody::DescribeLogDirs(
             handle_describe_log_dirs(inner, conn, r),
@@ -188,11 +249,12 @@ pub async fn dispatch_request(
 
         // Data Plane
         RequestBody::Produce(p) => {
-            data::handle_produce(inner, conn, client_id.as_deref(), api_version, p).await
+            Box::pin(data::handle_produce(inner, conn, client_id.as_deref(), api_version, p)).await
         }
         RequestBody::Fetch(f) => {
             let (resp, wait) =
-                data::handle_fetch(inner, conn, client_id.as_deref(), api_version, f).await;
+                Box::pin(data::handle_fetch(inner, conn, client_id.as_deref(), api_version, f))
+                    .await;
             excluded_wait = wait;
             Ok(Some(ResponseBody::Fetch(resp)))
         }
@@ -208,13 +270,20 @@ pub async fn dispatch_request(
 
         // Consumer Groups (Classic + KIP-848)
         RequestBody::FindCoordinator(r) => Ok(Some(ResponseBody::FindCoordinator(
-            groups::handle_find_coordinator(inner, r).await,
+            Box::pin(groups::handle_find_coordinator(inner, conn, r)).await,
         ))),
         RequestBody::JoinGroup(r) => Ok(Some(ResponseBody::JoinGroup(
-            groups::handle_join_group(inner, conn, client_id.as_deref(), api_version, r).await,
+            Box::pin(groups::handle_join_group(
+                inner,
+                conn,
+                client_id.as_deref(),
+                api_version,
+                r,
+            ))
+            .await,
         ))),
         RequestBody::SyncGroup(r) => Ok(Some(ResponseBody::SyncGroup(
-            groups::handle_sync_group(inner, conn, r).await,
+            Box::pin(groups::handle_sync_group(inner, conn, r)).await,
         ))),
         RequestBody::Heartbeat(r) => Ok(Some(ResponseBody::Heartbeat(
             groups::handle_heartbeat(inner, conn, r),
@@ -223,7 +292,7 @@ pub async fn dispatch_request(
             groups::handle_leave_group(inner, conn, r),
         ))),
         RequestBody::OffsetCommit(r) => Ok(Some(ResponseBody::OffsetCommit(
-            groups::handle_offset_commit(inner, conn, api_version, r).await,
+            Box::pin(groups::handle_offset_commit(inner, conn, api_version, r)).await,
         ))),
         RequestBody::OffsetFetch(r) => Ok(Some(ResponseBody::OffsetFetch(
             groups::handle_offset_fetch(inner, conn, api_version, r),
@@ -253,10 +322,10 @@ pub async fn dispatch_request(
             share::handle_share_group_describe(inner, conn, r),
         ))),
         RequestBody::ShareFetch(r) => Ok(Some(ResponseBody::ShareFetch(
-            share::handle_share_fetch(inner, conn, api_version, r).await,
+            Box::pin(share::handle_share_fetch(inner, conn, api_version, r)).await,
         ))),
         RequestBody::ShareAcknowledge(r) => Ok(Some(ResponseBody::ShareAcknowledge(
-            share::handle_share_acknowledge(inner, conn, r).await,
+            Box::pin(share::handle_share_acknowledge(inner, conn, api_version, r)).await,
         ))),
         RequestBody::InitializeShareGroupState(r) => Ok(Some(
             ResponseBody::InitializeShareGroupState(
@@ -313,10 +382,10 @@ pub async fn dispatch_request(
             txn::handle_add_offsets_to_txn(inner, conn, api_version, r).await,
         ))),
         RequestBody::TxnOffsetCommit(r) => Ok(Some(ResponseBody::TxnOffsetCommit(
-            txn::handle_txn_offset_commit(inner, conn, api_version, r).await,
+            Box::pin(txn::handle_txn_offset_commit(inner, conn, api_version, r)).await,
         ))),
         RequestBody::EndTxn(r) => Ok(Some(ResponseBody::EndTxn(
-            txn::handle_end_txn(inner, conn, api_version, r).await,
+            Box::pin(txn::handle_end_txn(inner, conn, api_version, r)).await,
         ))),
         RequestBody::WriteTxnMarkers(r) => Ok(Some(ResponseBody::WriteTxnMarkers(
             txn::handle_write_txn_markers(inner, conn, r).await,
@@ -333,43 +402,43 @@ pub async fn dispatch_request(
 
         // Admin, Configs, Security, ACLs, Quotas, SCRAM, Tokens
         RequestBody::CreateTopics(r) => Ok(Some(ResponseBody::CreateTopics(
-            admin::handle_create_topics(inner, conn, r).await,
+            Box::pin(admin::handle_create_topics(inner, conn, r)).await,
         ))),
         RequestBody::DeleteTopics(r) => Ok(Some(ResponseBody::DeleteTopics(
-            admin::handle_delete_topics(inner, conn, r).await,
+            Box::pin(admin::handle_delete_topics(inner, conn, r)).await,
         ))),
         RequestBody::CreatePartitions(r) => Ok(Some(ResponseBody::CreatePartitions(
-            admin::handle_create_partitions(inner, conn, r).await,
+            Box::pin(admin::handle_create_partitions(inner, conn, r)).await,
         ))),
         RequestBody::DescribeConfigs(r) => Ok(Some(ResponseBody::DescribeConfigs(
             admin::handle_describe_configs(inner, conn, r),
         ))),
         RequestBody::AlterConfigs(r) => Ok(Some(ResponseBody::AlterConfigs(
-            admin::handle_alter_configs(inner, conn, r).await,
+            Box::pin(admin::handle_alter_configs(inner, conn, r)).await,
         ))),
         RequestBody::IncrementalAlterConfigs(r) => Ok(Some(
             ResponseBody::IncrementalAlterConfigs(
-                admin::handle_incremental_alter_configs(inner, conn, r).await,
+                Box::pin(admin::handle_incremental_alter_configs(inner, conn, r)).await,
             ),
         )),
         RequestBody::ElectLeaders(r) => Ok(Some(ResponseBody::ElectLeaders(
-            admin::handle_elect_leaders(inner, conn, r).await,
+            Box::pin(admin::handle_elect_leaders(inner, conn, r)).await,
         ))),
         RequestBody::AlterPartitionReassignments(r) => Ok(Some(
             ResponseBody::AlterPartitionReassignments(
-                admin::handle_alter_partition_reassignments(inner, conn, r).await,
+                Box::pin(admin::handle_alter_partition_reassignments(inner, conn, r)).await,
             ),
         )),
-        RequestBody::ListPartitionReassignments(_) => Ok(Some(
+        RequestBody::ListPartitionReassignments(r) => Ok(Some(
             ResponseBody::ListPartitionReassignments(
-                admin::handle_list_partition_reassignments(inner, conn),
+                admin::handle_list_partition_reassignments(inner, conn, r),
             ),
         )),
         RequestBody::SaslHandshake(r) => Ok(Some(ResponseBody::SaslHandshake(
             admin::handle_sasl_handshake(inner, conn, r),
         ))),
         RequestBody::SaslAuthenticate(r) => Ok(Some(ResponseBody::SaslAuthenticate(
-            admin::handle_sasl_authenticate(inner, conn, r).await,
+            Box::pin(admin::handle_sasl_authenticate(inner, conn, r)).await,
         ))),
         RequestBody::DescribeAcls(r) => Ok(Some(ResponseBody::DescribeAcls(
             admin::handle_describe_acls(inner, conn, r),
@@ -420,7 +489,7 @@ pub async fn dispatch_request(
             admin::handle_unregister_broker(inner, conn, r).await,
         ))),
         RequestBody::AlterReplicaLogDirs(r) => Ok(Some(ResponseBody::AlterReplicaLogDirs(
-            admin::handle_alter_replica_log_dirs(inner, conn, r),
+            Box::pin(admin::handle_alter_replica_log_dirs(inner, conn, r)).await,
         ))),
         RequestBody::AddRaftVoter(r) => Ok(Some(ResponseBody::AddRaftVoter(
             admin::handle_add_raft_voter(inner, conn, r).await,
@@ -455,15 +524,16 @@ pub async fn dispatch_request(
             .request_errors_total
             .fetch_add(1, Ordering::Relaxed);
     }
-    res
+    res.map(|opt| opt.map(Box::new))
 }
 
 async fn handle_metadata(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
+    api_version: i16,
     req: MetadataRequest,
 ) -> MetadataResponse {
-    // Auto-create requested topics when enabled
+    // Auto-create requested topics when enabled (only for valid topic names)
     if req.allow_auto_topic_creation
         && inner.config.defaults.auto_create_topics
         && let Some(topics) = &req.topics
@@ -481,7 +551,7 @@ async fn handle_metadata(
         let rf = inner.config.defaults.replication_factor.min(active_count);
         for t in topics {
             if let Some(name) = &t.name
-                && !name.is_empty()
+                && is_valid_topic_name(name)
                 && !meta.topics.contains_key(name)
             {
                 let topic_create_ok = cluster_create_ok
@@ -532,15 +602,27 @@ async fn handle_metadata(
         })
         .collect();
 
-    let requested: Vec<(Option<String>, Uuid)> = match req.topics {
-        None => meta
-            .topics
-            .values()
-            .filter(|t| !t.is_internal)
-            .map(|t| (Some(t.name.clone()), t.topic_id))
-            .collect(),
-        Some(list) if list.is_empty() => Vec::new(),
-        Some(list) => list.into_iter().map(|t| (t.name, t.topic_id)).collect(),
+    // Per Kafka spec: v0 treats an empty array as "all topics"; v1+ uses null for "all topics"
+    // and empty array for "no topics".
+    let (all_topics_query, requested): (bool, Vec<(Option<String>, Uuid)>) = match req.topics {
+        None => (
+            true,
+            meta.topics
+                .values()
+                .filter(|t| !t.is_internal)
+                .map(|t| (Some(t.name.clone()), t.topic_id))
+                .collect(),
+        ),
+        Some(list) if list.is_empty() && api_version == 0 => (
+            true,
+            meta.topics
+                .values()
+                .filter(|t| !t.is_internal)
+                .map(|t| (Some(t.name.clone()), t.topic_id))
+                .collect(),
+        ),
+        Some(list) if list.is_empty() => (false, Vec::new()),
+        Some(list) => (false, list.into_iter().map(|t| (t.name, t.topic_id)).collect()),
     };
 
     let mut topic_responses = Vec::with_capacity(requested.len());
@@ -563,12 +645,15 @@ async fn handle_metadata(
                     OP_DESCRIBE,
                     &meta.acls,
                 ) {
-                    topic_responses.push(MetadataResponseTopic {
-                        error_code: ErrorCode::TopicAuthorizationFailed.code(),
-                        name: Some(tmeta.name.clone()),
-                        topic_id: tmeta.topic_id,
-                        ..Default::default()
-                    });
+                    // For "all topics" queries, silently omit unauthorized topics instead of leaking names
+                    if !all_topics_query {
+                        topic_responses.push(MetadataResponseTopic {
+                            error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                            name: Some(tmeta.name.clone()),
+                            topic_id: tmeta.topic_id,
+                            ..Default::default()
+                        });
+                    }
                     continue;
                 }
                 let partitions = tmeta
@@ -602,12 +687,20 @@ async fn handle_metadata(
             None => {
                 let err = if !tid.is_nil() {
                     ErrorCode::UnknownTopicId
+                } else if opt_name.as_deref().is_some_and(|n| !is_valid_topic_name(n)) {
+                    ErrorCode::InvalidTopicException
                 } else {
                     ErrorCode::UnknownTopicOrPartition
                 };
+                // MetadataResponseTopic.name is nullable only in v12+; avoid wire encode error on v0-v11
+                let safe_name = if api_version < 12 {
+                    Some(opt_name.unwrap_or_default())
+                } else {
+                    opt_name
+                };
                 topic_responses.push(MetadataResponseTopic {
                     error_code: err.code(),
-                    name: opt_name,
+                    name: safe_name,
                     topic_id: tid,
                     ..Default::default()
                 });
@@ -631,6 +724,13 @@ async fn handle_describe_cluster(
     conn: &ConnectionContext,
     req: rk_protocol::messages::describe_cluster_request::DescribeClusterRequest,
 ) -> DescribeClusterResponse {
+    if !matches!(req.endpoint_type, 0..=2) {
+        return DescribeClusterResponse {
+            error_code: ErrorCode::UnsupportedEndpointType.code(),
+            error_message: Some(format!("unsupported endpoint_type {}", req.endpoint_type)),
+            ..Default::default()
+        };
+    }
     let meta = inner.metadata_cache.load();
     if !inner.authorizer.is_allowed(
         &conn.principal,
@@ -790,10 +890,9 @@ fn handle_describe_log_dirs(
     let all_tps = inner.storage.list_partitions();
     for tp in all_tps {
         if let Some(filter) = &req.topics
-            && !filter.iter().any(|f| {
-                f.topic == tp.topic
-                    && (f.partitions.is_empty() || f.partitions.contains(&tp.partition))
-            })
+            && !filter
+                .iter()
+                .any(|f| f.topic == tp.topic && f.partitions.contains(&tp.partition))
         {
             continue;
         }
@@ -860,14 +959,33 @@ fn handle_describe_topic_partitions(
     req: DescribeTopicPartitionsRequest,
 ) -> DescribeTopicPartitionsResponse {
     let meta = inner.metadata_cache.load();
-    let names: Vec<String> = if req.topics.is_empty() {
+    let all_topics_query = req.topics.is_empty();
+    let mut names: Vec<String> = if all_topics_query {
         meta.topics.keys().cloned().collect()
     } else {
         req.topics.into_iter().map(|t| t.name).collect()
     };
+    names.sort();
+    names.dedup();
 
-    let mut topics = Vec::with_capacity(names.len());
-    for name in names {
+    let limit = if req.response_partition_limit > 0 {
+        req.response_partition_limit as usize
+    } else {
+        usize::MAX
+    };
+    let cursor_topic = req.cursor.as_ref().map(|c| c.topic_name.clone());
+    let cursor_part = req.cursor.as_ref().map(|c| c.partition_index).unwrap_or(0);
+
+    let mut topics = Vec::new();
+    let mut returned_partitions = 0usize;
+    let mut next_cursor: Option<DescribeTopicCursor> = None;
+
+    'outer: for name in names {
+        if let Some(ref ct) = cursor_topic
+            && name < *ct
+        {
+            continue;
+        }
         if !inner.authorizer.is_allowed(
             &conn.principal,
             &conn.peer_host,
@@ -876,19 +994,50 @@ fn handle_describe_topic_partitions(
             OP_DESCRIBE,
             &meta.acls,
         ) {
-            topics.push(DescribeTopicPartitionsResponseTopic {
-                error_code: ErrorCode::TopicAuthorizationFailed.code(),
-                name: Some(name),
-                ..Default::default()
-            });
+            if !all_topics_query {
+                topics.push(DescribeTopicPartitionsResponseTopic {
+                    error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                    name: Some(name),
+                    ..Default::default()
+                });
+            }
             continue;
         }
         if let Some(tmeta) = meta.topics.get(&name) {
-            let partitions = tmeta
-                .partitions
-                .values()
-                .map(|p| DescribeTopicPartitionsResponsePartition {
-                    error_code: ErrorCode::None.code(),
+            let min_pid = if cursor_topic.as_deref() == Some(name.as_str()) {
+                cursor_part
+            } else {
+                0
+            };
+            let mut partitions = Vec::new();
+            for (&pid, p) in &tmeta.partitions {
+                if pid < min_pid {
+                    continue;
+                }
+                if returned_partitions >= limit {
+                    next_cursor = Some(DescribeTopicCursor {
+                        topic_name: name.clone(),
+                        partition_index: pid,
+                        ..Default::default()
+                    });
+                    if !partitions.is_empty() {
+                        topics.push(DescribeTopicPartitionsResponseTopic {
+                            error_code: ErrorCode::None.code(),
+                            name: Some(tmeta.name.clone()),
+                            topic_id: tmeta.topic_id,
+                            is_internal: tmeta.is_internal,
+                            partitions,
+                            ..Default::default()
+                        });
+                    }
+                    break 'outer;
+                }
+                partitions.push(DescribeTopicPartitionsResponsePartition {
+                    error_code: if p.leader >= 0 {
+                        ErrorCode::None.code()
+                    } else {
+                        ErrorCode::LeaderNotAvailable.code()
+                    },
                     partition_index: p.partition_id,
                     leader_id: p.leader,
                     leader_epoch: p.leader_epoch,
@@ -898,8 +1047,9 @@ fn handle_describe_topic_partitions(
                     last_known_elr: Some(p.last_known_elr.clone()),
                     offline_replicas: p.offline_replicas.clone(),
                     ..Default::default()
-                })
-                .collect();
+                });
+                returned_partitions += 1;
+            }
             topics.push(DescribeTopicPartitionsResponseTopic {
                 error_code: ErrorCode::None.code(),
                 name: Some(tmeta.name.clone()),
@@ -908,7 +1058,7 @@ fn handle_describe_topic_partitions(
                 partitions,
                 ..Default::default()
             });
-        } else {
+        } else if !all_topics_query {
             topics.push(DescribeTopicPartitionsResponseTopic {
                 error_code: ErrorCode::UnknownTopicOrPartition.code(),
                 name: Some(name),
@@ -920,7 +1070,7 @@ fn handle_describe_topic_partitions(
     DescribeTopicPartitionsResponse {
         throttle_time_ms: 0,
         topics,
-        next_cursor: None,
+        next_cursor,
         ..Default::default()
     }
 }

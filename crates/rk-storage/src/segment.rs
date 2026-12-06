@@ -55,6 +55,7 @@ impl Segment {
         let (log_path, index_path, timeindex_path, txnindex_path) = Self::paths(dir, base_offset);
         if !io.exists(&log_path) {
             io.append_vectored(&log_path, &[])?;
+            io.sync_dir(dir)?;
         }
         Ok(Self {
             base_offset,
@@ -69,6 +70,100 @@ impl Segment {
             time_index: TimeIndex::new(base_offset),
             txn_index: TxnIndex::default(),
             bytes_since_last_index: INDEX_INTERVAL_BYTES,
+        })
+    }
+
+    /// Fast-path open for a sealed segment after a clean shutdown: loads existing `.index`/`.timeindex`
+    /// and scans only the tail after the last indexed offset instead of reading the entire `.log` into RAM.
+    /// Falls back transparently to full recovery if indexes are missing or inconsistent.
+    pub fn open_sealed_clean(
+        dir: &Path,
+        base_offset: Offset,
+        io: &dyn StorageIo,
+    ) -> RkResult<Self> {
+        let (log_path, index_path, timeindex_path, txnindex_path) = Self::paths(dir, base_offset);
+        let size_bytes = io.file_len(&log_path)?;
+        if size_bytes == 0 {
+            let txn_index = TxnIndex::load(&txnindex_path, io)?;
+            return Ok(Self {
+                base_offset,
+                next_offset: base_offset,
+                size_bytes: 0,
+                max_timestamp: -1,
+                log_path,
+                index_path,
+                timeindex_path,
+                txnindex_path,
+                offset_index: OffsetIndex::new(base_offset),
+                time_index: TimeIndex::new(base_offset),
+                txn_index,
+                bytes_since_last_index: INDEX_INTERVAL_BYTES,
+            });
+        }
+        if !io.exists(&index_path) || !io.exists(&timeindex_path) {
+            return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+        }
+        let Ok(offset_index) = OffsetIndex::load(base_offset, &index_path, io) else {
+            return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+        };
+        let Ok(time_index) = TimeIndex::load(base_offset, &timeindex_path, io) else {
+            return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+        };
+        let tail_pos = offset_index
+            .last_entry()
+            .map(|e| u64::from(e.position))
+            .unwrap_or(0);
+        if tail_pos >= size_bytes {
+            return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+        }
+        let mut next_offset = base_offset;
+        let mut max_timestamp = time_index.max_timestamp().map(|(ts, _)| ts).unwrap_or(-1);
+        let mut pos = tail_pos;
+        let mut header_buf;
+        while pos < size_bytes {
+            let rem = (size_bytes - pos) as usize;
+            if rem < RECORD_BATCH_HEADER_LEN {
+                return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+            }
+            header_buf = io.read_at(&log_path, pos, RECORD_BATCH_HEADER_LEN)?;
+            if header_buf.len() < RECORD_BATCH_HEADER_LEN {
+                return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+            }
+            let batch_len = i32::from_be_bytes([
+                header_buf[8],
+                header_buf[9],
+                header_buf[10],
+                header_buf[11],
+            ]);
+            if batch_len < (RECORD_BATCH_HEADER_LEN as i32 - 12) {
+                return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+            }
+            let frame_len = 12 + batch_len as usize;
+            if pos + frame_len as u64 > size_bytes {
+                return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+            }
+            let full = io.read_at(&log_path, pos, frame_len)?;
+            let Ok(hdr) = parse_batch_header(&full) else {
+                return Self::open_and_recover_with_policy(dir, base_offset, io, false);
+            };
+            next_offset = hdr.next_offset();
+            max_timestamp = max_timestamp.max(hdr.max_timestamp);
+            pos += frame_len as u64;
+        }
+        let txn_index = TxnIndex::load(&txnindex_path, io)?;
+        Ok(Self {
+            base_offset,
+            next_offset,
+            size_bytes,
+            max_timestamp,
+            log_path,
+            index_path,
+            timeindex_path,
+            txnindex_path,
+            offset_index,
+            time_index,
+            txn_index,
+            bytes_since_last_index: size_bytes.saturating_sub(tail_pos),
         })
     }
 
@@ -184,6 +279,24 @@ impl Segment {
         if batches.is_empty() {
             return Ok(());
         }
+        // Pre-validate 32-bit sparse index bounds BEFORE mutating the `.log` file so an overflow
+        // never leaves unindexed or partially written bytes on disk.
+        let mut check_pos = self.size_bytes;
+        for (hdr, raw) in batches {
+            if hdr.base_offset < self.base_offset {
+                return Err(RkError::CorruptData("offset below segment base_offset".into()));
+            }
+            if u32::try_from(hdr.base_offset - self.base_offset).is_err() {
+                return Err(RkError::CorruptData("relative offset overflow".into()));
+            }
+            if u32::try_from(check_pos).is_err() {
+                return Err(RkError::CorruptData("segment position > 4GB".into()));
+            }
+            check_pos = check_pos
+                .checked_add(raw.len() as u64)
+                .ok_or_else(|| RkError::CorruptData("segment size overflow".into()))?;
+        }
+
         let pre_size = self.size_bytes;
         let append_res = if batches.len() == 1 {
             io.append_vectored(&self.log_path, &[batches[0].1.as_ref()])
@@ -194,12 +307,9 @@ impl Segment {
         let start_pos = match append_res {
             Ok(pos) => pos,
             Err(e) => {
-                // Roll back any partial bytes on ENOSPC (StorageFull) to protect existing committed data
-                if let RkError::Io(ref ioe) = e
-                    && ioe.kind() == std::io::ErrorKind::StorageFull
-                {
-                    let _ = io.truncate(&self.log_path, pre_size);
-                }
+                // Roll back any partial bytes on ANY write failure (ENOSPC, EIO, torn write)
+                // so subsequent appends never land after a corrupted partial frame.
+                let _ = io.truncate(&self.log_path, pre_size);
                 return Err(e);
             }
         };
@@ -233,10 +343,10 @@ impl Segment {
         self.size_bytes = pos;
 
         if !idx_bytes.is_empty() {
-            let _ = io.append_vectored(&self.index_path, &[&idx_bytes]);
+            io.append_vectored(&self.index_path, &[&idx_bytes])?;
         }
         if !tidx_bytes.is_empty() {
-            let _ = io.append_vectored(&self.timeindex_path, &[&tidx_bytes]);
+            io.append_vectored(&self.timeindex_path, &[&tidx_bytes])?;
         }
         Ok(())
     }
@@ -378,35 +488,147 @@ impl Segment {
         if self.size_bytes == 0 || self.max_timestamp < target_ts {
             return Ok(None);
         }
-        let start_offset = self
-            .time_index
-            .lookup(target_ts)
-            .map(|(_, off)| off)
-            .unwrap_or(self.base_offset);
-        let scan_pos = self.offset_index.lookup(start_offset);
-        let raw = io.read_at(&self.log_path, scan_pos, (self.size_bytes - scan_pos) as usize)?;
-        let mut cursor = 0usize;
-        while cursor + RECORD_BATCH_HEADER_LEN <= raw.len() {
-            let hdr = parse_batch_header(&raw[cursor..])?;
-            let frame_len = hdr.total_frame_len();
-            if hdr.max_timestamp >= target_ts {
-                if cursor + frame_len <= raw.len()
-                    && let Ok((bhdr, records)) =
-                        rk_protocol::decode_batch_records(&raw[cursor..cursor + frame_len])
-                    && let Some(rec) = records
-                        .iter()
-                        .find(|r| bhdr.base_timestamp + r.timestamp_delta >= target_ts)
-                {
-                    return Ok(Some((
-                        bhdr.base_timestamp + rec.timestamp_delta,
-                        bhdr.base_offset + i64::from(rec.offset_delta),
-                    )));
-                }
-                return Ok(Some((hdr.max_timestamp, hdr.base_offset)));
+        // Start at the floor indexed offset so sparse unindexed batches before the ceiling
+        // entry are scanned and never skipped.
+        let start_offset = self.time_index.lookup_floor(target_ts);
+        let mut pos = self.offset_index.lookup(start_offset);
+        const CHUNK_SIZE: usize = 64 * 1024;
+
+        while pos + RECORD_BATCH_HEADER_LEN as u64 <= self.size_bytes {
+            let window = ((self.size_bytes - pos) as usize).min(CHUNK_SIZE);
+            let raw = io.read_at(&self.log_path, pos, window)?;
+            if raw.len() < RECORD_BATCH_HEADER_LEN {
+                break;
             }
-            cursor += frame_len;
+            let mut cursor = 0usize;
+            while cursor + RECORD_BATCH_HEADER_LEN <= raw.len() {
+                let batch_len = i32::from_be_bytes([
+                    raw[cursor + 8],
+                    raw[cursor + 9],
+                    raw[cursor + 10],
+                    raw[cursor + 11],
+                ]);
+                if batch_len < (RECORD_BATCH_HEADER_LEN as i32 - 12) {
+                    return Err(RkError::CorruptData("invalid batch length during timestamp scan".into()));
+                }
+                let frame_len = 12 + batch_len as usize;
+                let frame_owned;
+                let frame_slice: &[u8] = if cursor + frame_len <= raw.len() {
+                    &raw[cursor..cursor + frame_len]
+                } else if cursor == 0 {
+                    // Single batch larger than CHUNK_SIZE: read this exact frame
+                    if pos + frame_len as u64 > self.size_bytes {
+                        return Ok(None);
+                    }
+                    frame_owned = io.read_at(&self.log_path, pos, frame_len)?;
+                    &frame_owned
+                } else {
+                    // Re-align outer read window on this batch boundary
+                    break;
+                };
+                let hdr = parse_batch_header_unchecked(frame_slice)?;
+                if !hdr.is_control() && hdr.max_timestamp >= target_ts {
+                    if hdr.is_log_append_time() {
+                        return Ok(Some((hdr.max_timestamp, hdr.base_offset)));
+                    }
+                    if let Ok((bhdr, records)) = rk_protocol::decode_batch_records(frame_slice)
+                        && let Some(rec) = records
+                            .iter()
+                            .find(|r| bhdr.base_timestamp.saturating_add(r.timestamp_delta) >= target_ts)
+                    {
+                        return Ok(Some((
+                            bhdr.base_timestamp.saturating_add(rec.timestamp_delta),
+                            bhdr.base_offset.saturating_add(i64::from(rec.offset_delta)),
+                        )));
+                    }
+                    return Ok(Some((hdr.max_timestamp, hdr.base_offset)));
+                }
+                cursor += frame_len;
+            }
+            if cursor == 0 {
+                break;
+            }
+            pos += cursor as u64;
         }
         Ok(None)
+    }
+
+    /// Streams through the segment to find the first record achieving the maximum timestamp
+    /// strictly below `upper_offset` (for KIP-734 `ListOffsets(-3)` `MAX_TIMESTAMP`).
+    pub fn find_max_timestamp(
+        &self,
+        upper_offset: Offset,
+        io: &dyn StorageIo,
+    ) -> RkResult<Option<(TimestampMs, Offset)>> {
+        if self.size_bytes == 0 || self.base_offset >= upper_offset {
+            return Ok(None);
+        }
+        let mut pos = 0u64;
+        let mut best: Option<(TimestampMs, Offset)> = None;
+        const CHUNK_SIZE: usize = 64 * 1024;
+
+        while pos + RECORD_BATCH_HEADER_LEN as u64 <= self.size_bytes {
+            let window = ((self.size_bytes - pos) as usize).min(CHUNK_SIZE);
+            let raw = io.read_at(&self.log_path, pos, window)?;
+            if raw.len() < RECORD_BATCH_HEADER_LEN {
+                break;
+            }
+            let mut cursor = 0usize;
+            while cursor + RECORD_BATCH_HEADER_LEN <= raw.len() {
+                let batch_len = i32::from_be_bytes([
+                    raw[cursor + 8],
+                    raw[cursor + 9],
+                    raw[cursor + 10],
+                    raw[cursor + 11],
+                ]);
+                if batch_len < (RECORD_BATCH_HEADER_LEN as i32 - 12) {
+                    return Err(RkError::CorruptData("invalid batch length during max_timestamp scan".into()));
+                }
+                let frame_len = 12 + batch_len as usize;
+                let frame_owned;
+                let frame_slice: &[u8] = if cursor + frame_len <= raw.len() {
+                    &raw[cursor..cursor + frame_len]
+                } else if cursor == 0 {
+                    if pos + frame_len as u64 > self.size_bytes {
+                        return Ok(best);
+                    }
+                    frame_owned = io.read_at(&self.log_path, pos, frame_len)?;
+                    &frame_owned
+                } else {
+                    break;
+                };
+                let hdr = parse_batch_header_unchecked(frame_slice)?;
+                if hdr.base_offset >= upper_offset {
+                    return Ok(best);
+                }
+                if !hdr.is_control()
+                    && best.is_none_or(|(best_ts, _)| hdr.max_timestamp > best_ts)
+                {
+                    if hdr.is_log_append_time() {
+                        best = Some((hdr.max_timestamp, hdr.base_offset));
+                    } else if let Ok((bhdr, records)) = rk_protocol::decode_batch_records(frame_slice) {
+                        for rec in records {
+                            let off = bhdr.base_offset.saturating_add(i64::from(rec.offset_delta));
+                            if off >= upper_offset {
+                                break;
+                            }
+                            let ts = bhdr.base_timestamp.saturating_add(rec.timestamp_delta);
+                            if best.is_none_or(|(best_ts, _)| ts > best_ts) {
+                                best = Some((ts, off));
+                            }
+                        }
+                    } else {
+                        best = Some((hdr.max_timestamp, hdr.base_offset));
+                    }
+                }
+                cursor += frame_len;
+            }
+            if cursor == 0 {
+                break;
+            }
+            pos += cursor as u64;
+        }
+        Ok(best)
     }
 
     pub fn record_aborted_txn(&mut self, txn: AbortedTxn, io: &dyn StorageIo) -> RkResult<()> {
@@ -417,27 +639,64 @@ impl Segment {
         if target_offset >= self.next_offset {
             return Ok(());
         }
-        let raw = io.read_all(&self.log_path)?;
-        let mut cursor = 0usize;
+        // Stream-scan to find exact truncation byte boundary and recompute max_timestamp without
+        // loading the entire segment into RAM at once.
+        let mut pos = 0u64;
         let mut new_next = self.base_offset;
         let mut new_max_ts = -1_i64;
-        while cursor + RECORD_BATCH_HEADER_LEN <= raw.len() {
-            let hdr = parse_batch_header(&raw[cursor..])?;
-            if hdr.base_offset >= target_offset {
+        const CHUNK_SIZE: usize = 64 * 1024;
+        'scan: while pos + RECORD_BATCH_HEADER_LEN as u64 <= self.size_bytes {
+            let window = ((self.size_bytes - pos) as usize).min(CHUNK_SIZE);
+            let raw = io.read_at(&self.log_path, pos, window)?;
+            if raw.len() < RECORD_BATCH_HEADER_LEN {
                 break;
             }
-            cursor += hdr.total_frame_len();
-            new_next = hdr.next_offset();
-            new_max_ts = new_max_ts.max(hdr.max_timestamp);
+            let mut cursor = 0usize;
+            while cursor + RECORD_BATCH_HEADER_LEN <= raw.len() {
+                let batch_len = i32::from_be_bytes([
+                    raw[cursor + 8],
+                    raw[cursor + 9],
+                    raw[cursor + 10],
+                    raw[cursor + 11],
+                ]);
+                if batch_len < (RECORD_BATCH_HEADER_LEN as i32 - 12) {
+                    return Err(RkError::CorruptData("invalid batch length during truncate".into()));
+                }
+                let frame_len = 12 + batch_len as usize;
+                let frame_owned;
+                let frame_slice: &[u8] = if cursor + frame_len <= raw.len() {
+                    &raw[cursor..cursor + frame_len]
+                } else if cursor == 0 {
+                    if pos + frame_len as u64 > self.size_bytes {
+                        break 'scan;
+                    }
+                    frame_owned = io.read_at(&self.log_path, pos, frame_len)?;
+                    &frame_owned
+                } else {
+                    break;
+                };
+                let hdr = parse_batch_header(frame_slice)?;
+                if hdr.base_offset >= target_offset {
+                    pos += cursor as u64;
+                    break 'scan;
+                }
+                cursor += frame_len;
+                new_next = hdr.next_offset();
+                new_max_ts = new_max_ts.max(hdr.max_timestamp);
+            }
+            if cursor == 0 {
+                break;
+            }
+            pos += cursor as u64;
         }
-        io.truncate(&self.log_path, cursor as u64)?;
-        self.size_bytes = cursor as u64;
+        io.truncate(&self.log_path, pos)?;
+        self.size_bytes = pos;
         self.next_offset = new_next;
         self.max_timestamp = new_max_ts;
         self.offset_index.truncate_to(target_offset);
         self.time_index.truncate_to(target_offset);
-        io.write_all_overwrite(&self.index_path, &self.offset_index.encode_all())?;
-        io.write_all_overwrite(&self.timeindex_path, &self.time_index.encode_all())?;
+        io.write_atomic_durable(&self.index_path, &self.offset_index.encode_all())?;
+        io.write_atomic_durable(&self.timeindex_path, &self.time_index.encode_all())?;
         self.txn_index
             .truncate_to(target_offset, &self.txnindex_path, io)?;
         Ok(())
@@ -461,6 +720,13 @@ impl Segment {
     }
 
     pub fn sync(&self, io: &dyn StorageIo) -> RkResult<()> {
-        io.sync_file(&self.log_path)
+        io.sync_file(&self.log_path)?;
+        if io.exists(&self.index_path) {
+            io.sync_file(&self.index_path)?;
+        }
+        if io.exists(&self.timeindex_path) {
+            io.sync_file(&self.timeindex_path)?;
+        }
+        Ok(())
     }
 }

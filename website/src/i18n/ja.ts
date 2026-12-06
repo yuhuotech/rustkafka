@@ -18,7 +18,7 @@ export const ja: Dictionary = {
     themeLight: 'ライトモードへ切替',
   },
   hero: {
-    badge: 'v0.1.7 リリース · 100% Safe Rust · Apache-2.0',
+    badge: 'v0.1.8 リリース · 100% Safe Rust · Apache-2.0',
     headlineLine1: 'Kafka プロトコル完全互換。',
     headlineAccent: 'JVM 不要、3 ms 起動。',
     subtitle:
@@ -148,10 +148,10 @@ export const ja: Dictionary = {
       cli:
         '10 ms 起動のネイティブ CLI で環境診断、トピック・消費グループ運用、Quorum 確認、負荷試験を完結。',
     },
-    binariesTitle: 'クロスプラットフォーム公式バイナリ（v0.1.7）',
+    binariesTitle: 'クロスプラットフォーム公式バイナリ（v0.1.8）',
     binariesSub:
       'Linux glibc、完全静的リンクの Linux musl（Alpine/scratch 向け）、macOS、Windows 用アーカイブを SHA256SUMS 付きで配布。',
-    downloadBtn: 'v0.1.7 をダウンロード',
+    downloadBtn: 'v0.1.8 をダウンロード',
   },
   console: {
     eyebrow: '内蔵 Web 管理コンソール',
@@ -310,10 +310,10 @@ export const ja: Dictionary = {
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + リモート JWKS & aud 検証', status: 'PASS' },
       { name: 'Kafka 4.4.0 KafkaShareConsumer', detail: 'KIP-932 v2 取得/ACK + Share Offsets 管理 API (90–92)', status: 'PASS' },
     ],
-    maturityTitle: '透明性のある開発状況（v0.1.7）',
+    maturityTitle: '透明性のある開発状況（v0.1.8）',
     maturityDesc: '実測検証レポートおよび初回・再監査の是正結果をオープンに公開しています。',
     maturityDone:
-      'v0.1.7 完了項目：監査・再監査の全 P0/P1 是正、Kafka 4.4.0 標準リスナー 77/77 API 完全整合および公式 kafka-clients 4.4.0 実測合格（8/8 クライアント群・95 テスト全合格）、Blue-Green 移行/検証/ロールバック CLI と RPO=0 演習、3 ノード RF=3 acks=all 二重 SIGKILL 障害復旧ハーネスおよびローカル演習。',
+      'v0.1.8 完了項目：本番長期稼働・Kafka 3.9〜4.4.0 互換性のゼロトラスト全面監査および全件是正（全 28 件の P0 および全 P1/P2 強化を完了：デッドロック/Slowloris/展開爆弾/ストレージ・JBOD 耐久性/OpenRaft WAL/ISR・KIP-101/KIP-227/KIP-848/KIP-932/KIP-1071/認証・ACL・クォータ/Web コンソール XSS/CLI TLS+SASL/CI・運用スクリプト）、8/8 クライアント群・115 テスト全合格、セキュリティ/永続化・Blue-Green RPO=0 ロールバック・3 ノード RF=3 二重 SIGKILL 演習合格。',
     maturityNext:
       '残る物理環境サインオフ項目：独立した 3 物理 Linux 障害ドメイン環境での同梱ハーネス（--mode external --duration-secs 259200）による 24〜72 時間耐久・実電源断検証（OpenRaft は Apache KRaft Quorum へ混在参加しないため移行は Blue-Green 方式を採用）。',
     readReview: '本番導入レビューを読む',
@@ -321,7 +321,7 @@ export const ja: Dictionary = {
   footer: {
     ctaTitle: '3 ミリ秒で、JVM レスのストリーミングを開始。',
     ctaSub: 'Linux / macOS / Windows 向け静的バイナリをダウンロードするか、Cargo でソースからビルドできます。',
-    ctaDownload: 'v0.1.7 をダウンロード',
+    ctaDownload: 'v0.1.8 をダウンロード',
     ctaStar: 'GitHub で見る',
     tagline: '100% Safe Rust 製の Kafka 互換分散イベントストリーミング基盤。JVM 不要・単一バイナリ・Web コンソール内蔵。',
     docsHeading: 'ドキュメント',
@@ -330,7 +330,7 @@ export const ja: Dictionary = {
     linkOps: 'デプロイ & HA ガイド',
     linkTesting: 'テスト & ベンチマーク報告',
     linkReview: '本番導入レビュー',
-    linkReleases: 'GitHub Releases (v0.1.7)',
+    linkReleases: 'GitHub Releases (v0.1.8)',
     linkIssues: 'Issues & ディスカッション',
     linkLicense: 'Apache-2.0 ライセンス',
     copyright: 'RustKafka · Apache License 2.0 オープンソース',

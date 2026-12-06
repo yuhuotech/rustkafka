@@ -165,6 +165,8 @@ mod tests {
                 client_host: "127.0.0.1".into(),
                 rebalance_timeout_ms: 10_000,
                 subscribed_topic_names: Some(vec!["events".into()]),
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: Some("uniform".into()),
                 now_ms: 1000,
             },
@@ -185,6 +187,8 @@ mod tests {
                 client_host: "127.0.0.1".into(),
                 rebalance_timeout_ms: 10_000,
                 subscribed_topic_names: Some(vec!["events".into()]),
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: Some("uniform".into()),
                 now_ms: 1100,
             },
@@ -206,6 +210,8 @@ mod tests {
                 client_host: "127.0.0.1".into(),
                 rebalance_timeout_ms: 10_000,
                 subscribed_topic_names: None,
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: None,
                 now_ms: 1200,
             },
@@ -358,6 +364,8 @@ mod tests {
                 client_host: "127.0.0.1".into(),
                 rebalance_timeout_ms: 10_000,
                 subscribed_topic_names: Some(vec!["logs".into()]),
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: Some("range".into()),
                 now_ms: 1000,
             },
@@ -375,6 +383,8 @@ mod tests {
                 client_host: "127.0.0.1".into(),
                 rebalance_timeout_ms: 10_000,
                 subscribed_topic_names: None,
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: Some("range".into()),
                 now_ms: 1100,
             },
@@ -394,6 +404,8 @@ mod tests {
                 client_host: "127.0.0.1".into(),
                 rebalance_timeout_ms: 10_000,
                 subscribed_topic_names: Some(vec!["logs".into()]),
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: Some("custom-bad".into()),
                 now_ms: 1200,
             },
@@ -610,6 +622,8 @@ mod tests {
                 rack_id: None,
                 rebalance_timeout_ms: 2000,
                 subscribed_topic_names: Some(vec!["events".into()]),
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: Some("uniform".into()),
                 client_id: "c1".into(),
                 client_host: "127.0.0.1".into(),
@@ -627,6 +641,8 @@ mod tests {
                 rack_id: None,
                 rebalance_timeout_ms: 2000,
                 subscribed_topic_names: Some(vec!["events".into()]),
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: Some("uniform".into()),
                 client_id: "c2".into(),
                 client_host: "127.0.0.1".into(),
@@ -645,6 +661,8 @@ mod tests {
                 rack_id: None,
                 rebalance_timeout_ms: 2000,
                 subscribed_topic_names: None,
+                subscribed_topic_regex: None,
+                owned_partitions: None,
                 server_assignor: Some("uniform".into()),
                 client_id: "c2".into(),
                 client_host: "127.0.0.1".into(),
@@ -668,5 +686,267 @@ mod tests {
             .map(Vec::len)
             .sum();
         assert_eq!(k2_parts, 4);
+    }
+
+    #[test]
+    fn enterprise_coordinator_regressions_p0_20_21_22_23() {
+        let mut meta = ClusterMetadata::new("ent-coord");
+        meta.apply(MetadataCommand::RegisterBroker(BrokerInfo {
+            node_id: 1,
+            host: "127.0.0.1".into(),
+            port: 9092,
+            cluster_addr: "127.0.0.1:9093".into(),
+            rack: None,
+            epoch: 1,
+            fenced: false,
+            last_heartbeat_ms: 1000,
+        }));
+        let tid = Uuid::new_v4();
+        meta.apply(MetadataCommand::CreateTopic {
+            name: "orders-01".into(),
+            topic_id: tid,
+            num_partitions: 2,
+            replication_factor: 1,
+            manual_assignments: None,
+            configs: BTreeMap::new(),
+            is_internal: false,
+        });
+
+        // P0-21: KIP-848 group retains committed offsets across restart / sync_replicated_offsets
+        let mut gc = GroupCoordinator::new(1000, 60_000);
+        let tp = TopicPartition::new("orders-01", 0);
+        let mut rep_offsets = BTreeMap::new();
+        rep_offsets.insert(
+            "g-kip848".to_string(),
+            BTreeMap::from([(
+                "orders-01".to_string(),
+                BTreeMap::from([(
+                    0,
+                    rk_metadata::ReplicatedOffsetRecord {
+                        offset: 77,
+                        leader_epoch: 0,
+                        metadata: None,
+                        commit_timestamp_ms: 1000,
+                    },
+                )]),
+            )]),
+        );
+        gc.sync_replicated_offsets(&rep_offsets);
+        // Member rejoins under KIP-848 with regex subscription after restart
+        let hb = gc.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "g-kip848".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: Some("static-1".into()),
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: None,
+                subscribed_topic_regex: Some("^orders-[0-9]{2}$".into()),
+                owned_partitions: None,
+                server_assignor: Some("uniform".into()),
+                now_ms: 2000,
+            },
+            &meta,
+        );
+        assert_eq!(hb.error_code, ErrorCode::None);
+        assert_eq!(hb.assignment.as_ref().unwrap()[&tid], vec![0, 1]);
+        assert_eq!(gc.fetch_offsets("g-kip848", Some(std::slice::from_ref(&tp)))[&tp].offset, 77);
+        assert_eq!(gc.list_groups().len(), 1, "must not duplicate KIP-848 group in list_groups");
+
+        // Invalid regex returns InvalidRegularExpression
+        let bad_re = gc.kip848_heartbeat(
+            Kip848HeartbeatInput {
+                group_id: "g-bad-re".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                rebalance_timeout_ms: 10_000,
+                subscribed_topic_names: None,
+                subscribed_topic_regex: Some("[unclosed".into()),
+                owned_partitions: None,
+                server_assignor: None,
+                now_ms: 2000,
+            },
+            &meta,
+        );
+        assert_eq!(bad_re.error_code, ErrorCode::InvalidRegularExpression);
+
+        // P0-22: ShareGroup member join does NOT fence existing member, and huge ACK span is rejected
+        let mut sc = ShareGroupCoordinator::new(1000, 3);
+        let s1 = sc.heartbeat(
+            ShareHeartbeatInput {
+                group_id: "sg1".into(),
+                member_id: "sm1".into(),
+                member_epoch: 0,
+                rack_id: None,
+                subscribed_topic_names: Some(vec!["orders-01".into()]),
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1000,
+            },
+            &meta,
+        );
+        let s2 = sc.heartbeat(
+            ShareHeartbeatInput {
+                group_id: "sg1".into(),
+                member_id: "sm2".into(),
+                member_epoch: 0,
+                rack_id: None,
+                subscribed_topic_names: Some(vec!["orders-01".into()]),
+                client_id: "c2".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1010,
+            },
+            &meta,
+        );
+        assert_eq!(s1.member_epoch, 1);
+        assert_eq!(s2.member_epoch, 2);
+        // s1 heartbeating with its previous epoch=1 MUST succeed and advance to epoch=2!
+        let s1_next = sc.heartbeat(
+            ShareHeartbeatInput {
+                group_id: "sg1".into(),
+                member_id: "sm1".into(),
+                member_epoch: 1,
+                rack_id: None,
+                subscribed_topic_names: None,
+                client_id: "c1".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1050,
+            },
+            &meta,
+        );
+        assert_eq!(s1_next.error_code, ErrorCode::None);
+        assert_eq!(s1_next.member_epoch, 2);
+        // Huge Gap ACK span rejected without OOM
+        sc.acquire_records("sg1", "sm1", &tp, 0, 5, 2, 1100);
+        assert_eq!(
+            sc.acknowledge(
+                "sg1",
+                "sm1",
+                &tp,
+                &[ShareAckBatch {
+                    first_offset: 0,
+                    last_offset: 10_000_000_000,
+                    ack_types: vec![0],
+                }],
+                1110,
+            ),
+            ErrorCode::InvalidRequest
+        );
+
+        // P0-23: StreamsGroup rejects stale member_epoch and expires dead members
+        let mut stc = StreamsGroupCoordinator::default();
+        let topo = StreamsTopology {
+            epoch: 1,
+            subtopologies: vec![StreamsSubtopology {
+                subtopology_id: "sub-0".into(),
+                source_topics: vec!["orders-01".into()],
+                source_topic_regex: vec![],
+                state_changelog_topics: vec![],
+                repartition_sink_topics: vec![],
+                repartition_source_topics: vec![],
+            }],
+        };
+        let st1 = stc.heartbeat(
+            StreamsHeartbeatInput {
+                group_id: "stg1".into(),
+                member_id: "stm1".into(),
+                member_epoch: 0,
+                endpoint_information_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                rebalance_timeout_ms: 2000,
+                topology: Some(topo.clone()),
+                process_id: None,
+                user_endpoint: None,
+                client_tags: None,
+                task_offsets: None,
+                task_end_offsets: None,
+                owned_active_tasks: None,
+                shutdown_application: false,
+                client_id: "st-c1".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1000,
+            },
+            &meta,
+        );
+        assert_eq!(st1.error_code, ErrorCode::None);
+        assert_eq!(st1.member_epoch, 1);
+        // Join second member -> group_epoch=2; stm1 sending stale epoch=0 must fail FencedMemberEpoch
+        let _st2 = stc.heartbeat(
+            StreamsHeartbeatInput {
+                group_id: "stg1".into(),
+                member_id: "stm2".into(),
+                member_epoch: 0,
+                endpoint_information_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                rebalance_timeout_ms: 2000,
+                topology: Some(topo),
+                process_id: None,
+                user_endpoint: None,
+                client_tags: None,
+                task_offsets: None,
+                task_end_offsets: None,
+                owned_active_tasks: None,
+                shutdown_application: false,
+                client_id: "st-c2".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1100,
+            },
+            &meta,
+        );
+        let stale_st = stc.heartbeat(
+            StreamsHeartbeatInput {
+                group_id: "stg1".into(),
+                member_id: "stm2".into(),
+                member_epoch: 1, // behind stm2's current epoch 2
+                endpoint_information_epoch: 0,
+                instance_id: None,
+                rack_id: None,
+                rebalance_timeout_ms: 2000,
+                topology: None,
+                process_id: None,
+                user_endpoint: None,
+                client_tags: None,
+                task_offsets: None,
+                task_end_offsets: None,
+                owned_active_tasks: None,
+                shutdown_application: false,
+                client_id: "st-c2".into(),
+                client_host: "127.0.0.1".into(),
+                now_ms: 1200,
+            },
+            &meta,
+        );
+        assert_eq!(stale_st.error_code, ErrorCode::FencedMemberEpoch);
+        assert_eq!(stc.expire_timed_out_members(10_000, &meta, 5000), 2);
+        assert!(stc.describe_group("stg1").unwrap().members.is_empty());
+
+        // P0-20: KIP-890 EndTxn v5 retry with prior epoch succeeds idempotently & stale marker doesn't close newer epoch
+        let mut psm = ProducerStateManager::new();
+        psm.record_batch(55, 2, 0, 10, 10, 1000, true);
+        assert!(psm.validate_batch_with_mode(55, 2, 1, 0, false).is_err());
+        assert_eq!(psm.complete_txn_with_epoch(55, 1), None, "stale marker epoch=1 must not close epoch=2 txn");
+        assert_eq!(psm.compute_lso(100), 10);
+
+        let mut tc = TransactionCoordinator::new(100);
+        let (pid, ep) = tc.init_producer_id(Some("tx-v5"), 10_000, -1, -1, 1000).unwrap();
+        tc.verify_or_implicitly_add_partition(Some("tx-v5"), pid, ep, &tp, 1010).unwrap();
+        let plan = tc.prepare_end_txn("tx-v5", pid, ep, true, 1020).unwrap();
+        assert!(plan.newly_prepared && !plan.already_completed);
+        assert!(tc.complete_end_txn_checked("tx-v5", pid, ep, true, 1030));
+        let (new_pid, new_ep) = tc.bump_epoch_for_end_txn_v5_with_pid("tx-v5", None, true, 1030).unwrap();
+        assert_eq!((new_pid, new_ep), (pid, ep + 1));
+        // Duplicate EndTxn v5 retry with old epoch=0 returns idempotent already_completed with new_ep!
+        let retry = tc.prepare_end_txn("tx-v5", pid, ep, true, 1040).unwrap();
+        assert!(retry.already_completed);
+        assert_eq!(retry.producer_epoch, new_ep);
     }
 }

@@ -1,7 +1,9 @@
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -10,9 +12,13 @@ use rk_common::{ErrorCode, RkError, RkResult};
 use rk_config::{TieredBackendKind, TieredStorageConfig};
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+
+const MAX_S3_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+const S3_REQUEST_TIMEOUT_SECS: u64 = 60;
+const S3_MAX_ATTEMPTS: u32 = 3;
 
 type HmacSha256 = Hmac<Sha256>;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -71,40 +77,97 @@ impl LocalDirRemoteStorage {
         Ok(Self { root })
     }
 
-    fn object_path(&self, key: &str) -> PathBuf {
-        self.root.join(key.trim_start_matches('/'))
+    fn object_path(&self, key: &str) -> RkResult<PathBuf> {
+        let rel = Path::new(key.trim_start_matches('/'));
+        let mut clean = PathBuf::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(part) => clean.push(part),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(RkError::kafka(
+                        ErrorCode::InvalidRequest,
+                        format!("invalid tiered storage object key (path traversal): '{key}'"),
+                    ));
+                }
+            }
+        }
+        if clean.as_os_str().is_empty() {
+            return Err(RkError::kafka(
+                ErrorCode::InvalidRequest,
+                "empty tiered storage object key",
+            ));
+        }
+        Ok(self.root.join(clean))
     }
 }
 
 impl RemoteStorageManager for LocalDirRemoteStorage {
     fn upload_segment<'a>(&'a self, object_key: &'a str, data: Bytes) -> BoxFuture<'a, RkResult<()>> {
+        static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         Box::pin(async move {
-            let path = self.object_path(object_key);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, &data)?;
-            std::fs::rename(&tmp, &path)?;
-            Ok(())
+            let path = self.object_path(object_key)?;
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            tokio::task::spawn_blocking(move || -> RkResult<()> {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut tmp_name = path
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_default();
+                tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+                let tmp = path.with_file_name(tmp_name);
+                let write_res: std::io::Result<()> = (|| {
+                    let mut f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&tmp)?;
+                    f.write_all(&data)?;
+                    f.sync_all()?;
+                    drop(f);
+                    std::fs::rename(&tmp, &path)?;
+                    #[cfg(unix)]
+                    if let Some(parent) = path.parent() {
+                        std::fs::File::open(parent)?.sync_all()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err.into());
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| RkError::Internal(format!("local tiered upload task failed: {e}")))?
         })
     }
 
     fn fetch_segment<'a>(&'a self, object_key: &'a str) -> BoxFuture<'a, RkResult<Bytes>> {
         Box::pin(async move {
-            let path = self.object_path(object_key);
-            let bytes = std::fs::read(&path)?;
-            Ok(Bytes::from(bytes))
+            let path = self.object_path(object_key)?;
+            tokio::task::spawn_blocking(move || -> RkResult<Bytes> {
+                let bytes = std::fs::read(&path)?;
+                Ok(Bytes::from(bytes))
+            })
+            .await
+            .map_err(|e| RkError::Internal(format!("local tiered fetch task failed: {e}")))?
         })
     }
 
     fn delete_segment<'a>(&'a self, object_key: &'a str) -> BoxFuture<'a, RkResult<()>> {
         Box::pin(async move {
-            let path = self.object_path(object_key);
-            if path.exists() {
-                std::fs::remove_file(&path)?;
-            }
-            Ok(())
+            let path = self.object_path(object_key)?;
+            tokio::task::spawn_blocking(move || -> RkResult<()> {
+                if path.exists() {
+                    std::fs::remove_file(&path)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| RkError::Internal(format!("local tiered delete task failed: {e}")))?
         })
     }
 
@@ -114,7 +177,7 @@ impl RemoteStorageManager for LocalDirRemoteStorage {
 }
 
 /// Zero-heavy-dependency native AWS S3 / MinIO / OSS HTTP+TLS client using AWS Signature Version 4.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3RemoteStorage {
     is_https: bool,
     host: String,
@@ -124,7 +187,91 @@ pub struct S3RemoteStorage {
     region: String,
     access_key: String,
     secret_key: String,
-    ca_cert_path: Option<PathBuf>,
+    session_token: Option<String>,
+    tls_connector: Option<TlsConnector>,
+}
+
+impl std::fmt::Debug for S3RemoteStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3RemoteStorage")
+            .field("is_https", &self.is_https)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
+fn parse_endpoint_host_port(host_port: &str, default_port: u16, endpoint: &str) -> RkResult<(String, u16)> {
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6, rest)) = after_bracket.split_once(']') else {
+            return Err(RkError::Config(format!("malformed IPv6 S3 endpoint '{endpoint}'")));
+        };
+        if rest.is_empty() {
+            return Ok((ipv6.to_string(), default_port));
+        }
+        if let Some(port_str) = rest.strip_prefix(':') {
+            let port: u16 = port_str
+                .parse()
+                .map_err(|_| RkError::Config(format!("invalid S3 port in '{endpoint}'")))?;
+            return Ok((ipv6.to_string(), port));
+        }
+        return Err(RkError::Config(format!("invalid IPv6 S3 endpoint '{endpoint}'")));
+    }
+    if let Some((h, p)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+    {
+        let port: u16 = p
+            .parse()
+            .map_err(|_| RkError::Config(format!("invalid S3 port in '{endpoint}'")))?;
+        return Ok((h.to_string(), port));
+    }
+    Ok((host_port.to_string(), default_port))
+}
+
+fn build_s3_tls_connector(ca_cert_path: Option<&Path>) -> RkResult<TlsConnector> {
+    let mut roots = rustls::RootCertStore::empty();
+    let mut candidates = vec![
+        PathBuf::from("/etc/ssl/cert.pem"),
+        PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+        PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"),
+        PathBuf::from("/etc/ssl/ca-bundle.pem"),
+    ];
+    if let Some(custom) = ca_cert_path {
+        candidates.push(custom.to_path_buf());
+    }
+    for p in candidates {
+        if let Ok(file) = std::fs::File::open(&p) {
+            let mut reader = std::io::BufReader::new(file);
+            for cert in rustls_pemfile::certs(&mut reader).flatten() {
+                let _ = roots.add(cert);
+            }
+        }
+    }
+    let tls_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(tls_cfg)))
+}
+
+async fn read_bounded_http_response<R: AsyncRead + Unpin>(reader: &mut R) -> RkResult<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if raw.len().saturating_add(n) > MAX_S3_RESPONSE_BYTES {
+            return Err(RkError::kafka(
+                ErrorCode::KafkaStorageError,
+                format!("S3 HTTP response exceeded limit of {MAX_S3_RESPONSE_BYTES} bytes"),
+            ));
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    Ok(raw)
 }
 
 impl S3RemoteStorage {
@@ -146,24 +293,27 @@ impl S3RemoteStorage {
             )));
         };
         let host_port = rest.split('/').next().unwrap_or(rest);
-        let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
-            let port: u16 = p
-                .parse()
-                .map_err(|_| RkError::Config(format!("invalid S3 port in '{endpoint}'")))?;
-            (h.to_string(), port)
+        let default_port = if is_https { 443 } else { 80 };
+        let (host, port) = parse_endpoint_host_port(host_port, default_port, &endpoint)?;
+        let tls_connector = if is_https {
+            Some(build_s3_tls_connector(ca_cert_path.as_deref())?)
         } else {
-            (host_port.to_string(), if is_https { 443 } else { 80 })
+            None
         };
+        let session_token = std::env::var("AWS_SESSION_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty());
         Ok(Self {
             is_https,
             host,
             port,
-            host_header: host_port.to_string(),
+            host_header: host_port.to_ascii_lowercase(),
             bucket,
             region,
             access_key,
             secret_key,
-            ca_cert_path,
+            session_token,
+            tls_connector,
         })
     }
 
@@ -172,7 +322,7 @@ impl S3RemoteStorage {
         format!("/{}/{}", self.bucket, clean)
     }
 
-    async fn signed_request(
+    async fn signed_request_once(
         &self,
         method: &str,
         object_key: &str,
@@ -181,7 +331,7 @@ impl S3RemoteStorage {
         let uri = self.canonical_uri(object_key);
         let payload_hash = hex_lower(&Sha256::digest(body));
         let (amz_date, date_stamp) = current_amz_timestamps();
-        let auth_header = compute_sigv4_authorization(
+        let auth_header = compute_sigv4_authorization_with_token(
             method,
             &uri,
             &self.host_header,
@@ -191,70 +341,88 @@ impl S3RemoteStorage {
             &self.region,
             &self.access_key,
             &self.secret_key,
+            self.session_token.as_deref(),
         );
 
-        let mut req_head = format!(
+        let token_hdr = self
+            .session_token
+            .as_deref()
+            .map(|t| format!("x-amz-security-token: {t}\r\n"))
+            .unwrap_or_default();
+        let req_head = format!(
             "{method} {uri} HTTP/1.1\r\n\
              Host: {}\r\n\
              Content-Length: {}\r\n\
              x-amz-content-sha256: {payload_hash}\r\n\
              x-amz-date: {amz_date}\r\n\
+             {token_hdr}\
              Authorization: {auth_header}\r\n\
              Connection: close\r\n\r\n",
             self.host_header,
             body.len()
         );
-        let mut req_bytes = req_head.into_bytes();
-        req_bytes.extend_from_slice(body);
-        req_head = String::new();
-        let _ = req_head;
 
         let io_fut = async {
             let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
-            let mut raw = Vec::new();
-            if self.is_https {
-                let mut roots = rustls::RootCertStore::empty();
-                let candidates: Vec<PathBuf> = self
-                    .ca_cert_path
-                    .clone()
-                    .map(|p| vec![p])
-                    .unwrap_or_else(|| {
-                        vec![
-                            PathBuf::from("/etc/ssl/cert.pem"),
-                            PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
-                        ]
-                    });
-                for p in candidates {
-                    if let Ok(file) = std::fs::File::open(&p) {
-                        let mut reader = std::io::BufReader::new(file);
-                        for cert in rustls_pemfile::certs(&mut reader).flatten() {
-                            let _ = roots.add(cert);
-                        }
-                    }
-                }
-                let tls_cfg = rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                let connector = TlsConnector::from(Arc::new(tls_cfg));
+            let raw = if let Some(connector) = &self.tls_connector {
                 let sni = ServerName::try_from(self.host.clone()).map_err(|e| {
                     RkError::kafka(ErrorCode::KafkaStorageError, format!("invalid S3 TLS host: {e}"))
                 })?;
                 let mut tls = connector.connect(sni, tcp).await?;
-                tls.write_all(&req_bytes).await?;
+                tls.write_all(req_head.as_bytes()).await?;
+                if !body.is_empty() {
+                    tls.write_all(body).await?;
+                }
                 tls.flush().await?;
-                tls.read_to_end(&mut raw).await?;
+                read_bounded_http_response(&mut tls).await?
             } else {
                 let mut tcp = tcp;
-                tcp.write_all(&req_bytes).await?;
+                tcp.write_all(req_head.as_bytes()).await?;
+                if !body.is_empty() {
+                    tcp.write_all(body).await?;
+                }
                 tcp.flush().await?;
-                tcp.read_to_end(&mut raw).await?;
-            }
+                read_bounded_http_response(&mut tcp).await?
+            };
             parse_s3_http_response(&raw)
         };
 
-        tokio::time::timeout(Duration::from_secs(15), io_fut)
+        tokio::time::timeout(Duration::from_secs(S3_REQUEST_TIMEOUT_SECS), io_fut)
             .await
             .map_err(|_| RkError::Timeout(format!("S3 {method} {uri} timed out")))?
+    }
+
+    async fn signed_request(
+        &self,
+        method: &str,
+        object_key: &str,
+        body: &[u8],
+    ) -> RkResult<(u16, Bytes)> {
+        let mut last_err = None;
+        for attempt in 0..S3_MAX_ATTEMPTS {
+            match self.signed_request_once(method, object_key, body).await {
+                Ok((status, _resp_body))
+                    if (status == 429 || status >= 500) && attempt + 1 < S3_MAX_ATTEMPTS =>
+                {
+                    let backoff = Duration::from_millis(100u64 << attempt);
+                    tokio::time::sleep(backoff).await;
+                    last_err = Some(RkError::kafka(
+                        ErrorCode::KafkaStorageError,
+                        format!("S3 {method} {object_key} transient HTTP {status}"),
+                    ));
+                }
+                Ok(res) => return Ok(res),
+                Err(err) if attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let backoff = Duration::from_millis(100u64 << attempt);
+                    tokio::time::sleep(backoff).await;
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            RkError::kafka(ErrorCode::KafkaStorageError, "S3 request retries exhausted")
+        }))
     }
 }
 
@@ -316,10 +484,49 @@ pub fn compute_sigv4_authorization(
     access_key: &str,
     secret_key: &str,
 ) -> String {
-    let canonical_headers = format!(
-        "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
-    );
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    compute_sigv4_authorization_with_token(
+        method,
+        canonical_uri,
+        host,
+        payload_hash,
+        amz_date,
+        date_stamp,
+        region,
+        access_key,
+        secret_key,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_sigv4_authorization_with_token(
+    method: &str,
+    canonical_uri: &str,
+    host: &str,
+    payload_hash: &str,
+    amz_date: &str,
+    date_stamp: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+) -> String {
+    let host_lower = host.trim().to_ascii_lowercase();
+    let (canonical_headers, signed_headers) = if let Some(tok) = session_token {
+        (
+            format!(
+                "host:{host_lower}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\nx-amz-security-token:{tok}\n"
+            ),
+            "host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
+        )
+    } else {
+        (
+            format!(
+                "host:{host_lower}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+            ),
+            "host;x-amz-content-sha256;x-amz-date",
+        )
+    };
     let canonical_request = format!(
         "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
@@ -407,6 +614,17 @@ fn parse_s3_http_response(raw: &[u8]) -> RkResult<(u16, Bytes)> {
         let low = l.to_ascii_lowercase();
         low.starts_with("transfer-encoding:") && low.contains("chunked")
     });
+    let expected_content_len: Option<usize> = headers_str
+        .lines()
+        .skip(1)
+        .find_map(|l| {
+            let (name, val) = l.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        });
     let body_slice = &raw[header_end + 4..];
     if is_chunked {
         let mut data = body_slice;
@@ -426,19 +644,45 @@ fn parse_s3_http_response(raw: &[u8]) -> RkResult<(u16, Bytes)> {
             })?;
             data = &data[crlf + 2..];
             if len == 0 {
+                if !data.starts_with(b"\r\n") {
+                    return Err(RkError::kafka(
+                        ErrorCode::KafkaStorageError,
+                        "truncated S3 chunked terminator",
+                    ));
+                }
                 break;
             }
-            if data.len() < len + 2 {
+            let needed = len.checked_add(2).ok_or_else(|| {
+                RkError::kafka(ErrorCode::KafkaStorageError, "S3 chunk length overflow")
+            })?;
+            if data.len() < needed || &data[len..needed] != b"\r\n" {
                 return Err(RkError::kafka(
                     ErrorCode::KafkaStorageError,
                     "truncated S3 chunk body",
                 ));
             }
+            if out.len().saturating_add(len) > MAX_S3_RESPONSE_BYTES {
+                return Err(RkError::kafka(
+                    ErrorCode::KafkaStorageError,
+                    "S3 chunked response exceeded size limit",
+                ));
+            }
             out.extend_from_slice(&data[..len]);
-            data = &data[len + 2..];
+            data = &data[needed..];
         }
         Ok((status, Bytes::from(out)))
     } else {
+        if let Some(expected) = expected_content_len
+            && body_slice.len() != expected
+        {
+            return Err(RkError::kafka(
+                ErrorCode::KafkaStorageError,
+                format!(
+                    "truncated or mismatched S3 HTTP body: expected Content-Length {expected}, got {}",
+                    body_slice.len()
+                ),
+            ));
+        }
         Ok((status, Bytes::copy_from_slice(body_slice)))
     }
 }

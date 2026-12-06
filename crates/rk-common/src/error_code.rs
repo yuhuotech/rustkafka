@@ -326,6 +326,10 @@ impl ErrorCode {
                 | Self::UnknownTopicId
                 | Self::InconsistentTopicId
                 | Self::FetchSessionTopicIdError
+                | Self::ShareSessionNotFound
+                | Self::InvalidShareSessionEpoch
+                | Self::RebootstrapRequired
+                | Self::ShareSessionLimitReached
         )
     }
 }

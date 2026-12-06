@@ -15,6 +15,16 @@ use uuid::Uuid;
 pub const DEFAULT_SHARE_RECORD_LOCK_MS: i64 = 30_000;
 /// Default maximum delivery attempts before a record transitions to Archived.
 pub const DEFAULT_SHARE_MAX_DELIVERY_COUNT: i16 = 5;
+/// Maximum concurrent in-flight acquired record locks per share partition (prevents OOM).
+pub const MAX_SHARE_RECORD_LOCKS: usize = 2_000;
+/// Maximum record offsets allowed in a single ACK or state write batch span.
+pub const MAX_SHARE_BATCH_SPAN: u64 = 10_000;
+/// Maximum concurrent ShareSessions tracked per broker.
+pub const MAX_SHARE_SESSIONS: usize = 4_096;
+
+fn next_positive_i32(v: i32) -> i32 {
+    if !(0..i32::MAX).contains(&v) { 1 } else { v + 1 }
+}
 
 /// KIP-932 / KIP-1222 record-level acknowledgement type codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +130,7 @@ impl SharePartitionState {
                 let dc = *delivery_count;
                 if dc >= max_dc {
                     *state = ShareRecordState::Archived;
+                    self.delivery_complete_count = self.delivery_complete_count.saturating_add(1);
                 } else {
                     *state = ShareRecordState::Available;
                 }
@@ -145,6 +156,7 @@ impl SharePartitionState {
             {
                 if *delivery_count >= max_dc {
                     *state = ShareRecordState::Archived;
+                    self.delivery_complete_count = self.delivery_complete_count.saturating_add(1);
                 } else {
                     *state = ShareRecordState::Available;
                 }
@@ -179,7 +191,19 @@ impl SharePartitionState {
             self.next_acquire_offset = log_start_offset;
         }
 
-        let lock_deadline = now_ms + self.lock_duration_ms;
+        // Cap total active in-flight acquired locks per partition to prevent OOM
+        let currently_acquired = self
+            .records
+            .values()
+            .filter(|st| matches!(st, ShareRecordState::Acquired { .. }))
+            .count();
+        let remaining_lock_budget = MAX_SHARE_RECORD_LOCKS.saturating_sub(currently_acquired);
+        let limit = max_records.min(remaining_lock_budget);
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        let lock_deadline = now_ms.saturating_add(self.lock_duration_ms);
         let mut acquired_offsets: Vec<(Offset, i16)> = Vec::new();
 
         // 1. Re-acquire any Available records inside the active window (released or lock-expired)
@@ -187,11 +211,11 @@ impl SharePartitionState {
             .records
             .iter()
             .filter_map(|(&off, st)| matches!(st, ShareRecordState::Available).then_some(off))
-            .take(max_records)
+            .take(limit)
             .collect();
 
         for off in available_keys {
-            let dc = self.delivery_counts.get(&off).copied().unwrap_or(0) + 1;
+            let dc = self.delivery_counts.get(&off).copied().unwrap_or(0).saturating_add(1);
             self.delivery_counts.insert(off, dc);
             self.records.insert(
                 off,
@@ -205,7 +229,7 @@ impl SharePartitionState {
         }
 
         // 2. Acquire fresh never-delivered offsets up to high_watermark
-        while acquired_offsets.len() < max_records && self.next_acquire_offset < high_watermark {
+        while acquired_offsets.len() < limit && self.next_acquire_offset < high_watermark {
             let off = self.next_acquire_offset;
             self.next_acquire_offset += 1;
             let dc = 1i16;
@@ -224,7 +248,8 @@ impl SharePartitionState {
         compress_acquired_ranges(acquired_offsets)
     }
 
-    /// Applies record-level acknowledgements (`Accept`, `Release`, `Reject`, `Gap`).
+    /// Applies record-level acknowledgements (`Accept`, `Release`, `Reject`, `Renew`, `Gap`)
+    /// atomically (validates all batches and bounds BEFORE mutating any record state).
     pub fn acknowledge(
         &mut self,
         member_id: &str,
@@ -232,18 +257,35 @@ impl SharePartitionState {
         now_ms: TimestampMs,
     ) -> ErrorCode {
         self.expire_locks(now_ms);
+        let mut total_ops = 0u64;
+        // Pass 1: strict bounded validation before mutating any state
         for batch in batches {
-            if batch.last_offset < batch.first_offset || batch.ack_types.is_empty() {
+            if batch.first_offset < 0 || batch.last_offset < batch.first_offset || batch.ack_types.is_empty() {
                 return ErrorCode::InvalidRequest;
             }
-            let count = (batch.last_offset - batch.first_offset + 1) as usize;
+            let Some(diff) = batch.last_offset.checked_sub(batch.first_offset) else {
+                return ErrorCode::InvalidRequest;
+            };
+            let Some(count_u64) = (diff as u64).checked_add(1) else {
+                return ErrorCode::InvalidRequest;
+            };
+            if count_u64 > MAX_SHARE_BATCH_SPAN {
+                return ErrorCode::InvalidRequest;
+            }
+            total_ops = total_ops.saturating_add(count_u64);
+            if total_ops > (MAX_SHARE_RECORD_LOCKS as u64) * 2 {
+                return ErrorCode::InvalidRequest;
+            }
+            let count = count_u64 as usize;
             let single_type = batch.ack_types.len() == 1;
             if !single_type && batch.ack_types.len() != count {
                 return ErrorCode::InvalidRequest;
             }
 
             for idx in 0..count {
-                let off = batch.first_offset + idx as i64;
+                let Some(off) = batch.first_offset.checked_add(idx as i64) else {
+                    return ErrorCode::InvalidRequest;
+                };
                 let raw_ack = if single_type {
                     batch.ack_types[0]
                 } else {
@@ -253,42 +295,75 @@ impl SharePartitionState {
                     return ErrorCode::InvalidRequest;
                 };
                 if ack_type == ShareAckType::Gap {
-                    self.records.insert(off, ShareRecordState::Archived);
                     continue;
                 }
-                match self.records.get_mut(&off) {
+                match self.records.get(&off) {
                     Some(ShareRecordState::Acquired {
-                        member_id: holder,
-                        lock_deadline_ms,
-                        delivery_count,
-                    }) if holder == member_id => {
-                        let dc = *delivery_count;
-                        match ack_type {
-                            ShareAckType::Accept => {
-                                self.records.insert(off, ShareRecordState::Acknowledged);
-                                self.delivery_complete_count =
-                                    self.delivery_complete_count.saturating_add(1);
-                            }
-                            ShareAckType::Release => {
-                                if dc >= self.max_delivery_count {
-                                    self.records.insert(off, ShareRecordState::Archived);
-                                    self.delivery_complete_count =
-                                        self.delivery_complete_count.saturating_add(1);
-                                } else {
-                                    self.records.insert(off, ShareRecordState::Available);
-                                }
-                            }
-                            ShareAckType::Reject | ShareAckType::Gap => {
+                        member_id: holder, ..
+                    }) if holder == member_id => {}
+                    _ => return ErrorCode::InvalidRecordState,
+                }
+            }
+        }
+
+        // Pass 2: apply validated state transitions atomically
+        for batch in batches {
+            let count = (batch.last_offset - batch.first_offset + 1) as usize;
+            let single_type = batch.ack_types.len() == 1;
+            for idx in 0..count {
+                let off = batch.first_offset + idx as i64;
+                let raw_ack = if single_type {
+                    batch.ack_types[0]
+                } else {
+                    batch.ack_types[idx]
+                };
+                let ack_type = ShareAckType::from_i8(raw_ack).unwrap();
+                if ack_type == ShareAckType::Gap {
+                    // Never resurrect compacted/completed offsets below start_offset
+                    if off >= self.start_offset && off < self.next_acquire_offset {
+                        let was_terminal = matches!(
+                            self.records.get(&off),
+                            Some(ShareRecordState::Acknowledged | ShareRecordState::Archived)
+                        );
+                        self.records.insert(off, ShareRecordState::Archived);
+                        if !was_terminal {
+                            self.delivery_complete_count =
+                                self.delivery_complete_count.saturating_add(1);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(ShareRecordState::Acquired {
+                    lock_deadline_ms,
+                    delivery_count,
+                    ..
+                }) = self.records.get_mut(&off)
+                {
+                    let dc = *delivery_count;
+                    match ack_type {
+                        ShareAckType::Accept => {
+                            self.records.insert(off, ShareRecordState::Acknowledged);
+                            self.delivery_complete_count =
+                                self.delivery_complete_count.saturating_add(1);
+                        }
+                        ShareAckType::Release => {
+                            if dc >= self.max_delivery_count {
                                 self.records.insert(off, ShareRecordState::Archived);
                                 self.delivery_complete_count =
                                     self.delivery_complete_count.saturating_add(1);
-                            }
-                            ShareAckType::Renew => {
-                                *lock_deadline_ms = now_ms + self.lock_duration_ms;
+                            } else {
+                                self.records.insert(off, ShareRecordState::Available);
                             }
                         }
+                        ShareAckType::Reject | ShareAckType::Gap => {
+                            self.records.insert(off, ShareRecordState::Archived);
+                            self.delivery_complete_count =
+                                self.delivery_complete_count.saturating_add(1);
+                        }
+                        ShareAckType::Renew => {
+                            *lock_deadline_ms = now_ms.saturating_add(self.lock_duration_ms);
+                        }
                     }
-                    _ => return ErrorCode::InvalidRecordState,
                 }
             }
         }
@@ -298,17 +373,19 @@ impl SharePartitionState {
 
     fn advance_start_offset(&mut self) {
         while let Some((&off, state)) = self.records.first_key_value() {
-            if off != self.start_offset {
-                if off > self.start_offset {
-                    self.start_offset = off;
-                }
-                break;
+            if off < self.start_offset {
+                self.records.pop_first();
+                self.delivery_counts.remove(&off);
+                continue;
+            }
+            if off > self.start_offset {
+                self.start_offset = off;
             }
             match state {
                 ShareRecordState::Acknowledged | ShareRecordState::Archived => {
                     self.records.pop_first();
                     self.delivery_counts.remove(&off);
-                    self.start_offset += 1;
+                    self.start_offset = off.saturating_add(1);
                 }
                 ShareRecordState::Available | ShareRecordState::Acquired { .. } => break,
             }
@@ -384,6 +461,9 @@ impl ShareGroup {
 
     /// Under KIP-932, all subscribed partitions are shared across members so multiple
     /// consumers can concurrently acquire records from the same partition.
+    /// IMPORTANT: Never overwrite existing members' `member_epoch` here; each member advances
+    /// its own `member_epoch` upon its next `ShareGroupHeartbeat` so joining/leaving one member
+    /// never fences all other healthy members.
     fn recompute_assignments(&mut self, meta: &ClusterMetadata) {
         self.assignment_epoch = self.group_epoch;
         for m in self.members.values_mut() {
@@ -397,7 +477,6 @@ impl ShareGroup {
                 }
             }
             m.assigned = assigned;
-            m.member_epoch = self.group_epoch;
         }
     }
 }
@@ -427,6 +506,7 @@ pub struct ShareHeartbeatOutput {
 struct ShareSession {
     epoch: i32,
     partitions: BTreeSet<(TopicId, PartitionId)>,
+    last_access_ms: TimestampMs,
 }
 
 /// Complete KIP-932 Share Group Coordinator & Share Partition State Manager.
@@ -468,15 +548,12 @@ impl ShareGroupCoordinator {
                 assignment: None,
             };
         }
-        let group = self
-            .groups
-            .entry(input.group_id.clone())
-            .or_insert_with(|| ShareGroup::new(input.group_id.clone()));
-
-        // Leave group (-1)
+        // Leave group (-1) without creating a ghost group if absent
         if input.member_epoch == -1 {
-            if group.members.remove(&input.member_id).is_some() {
-                group.group_epoch += 1;
+            if let Some(group) = self.groups.get_mut(&input.group_id)
+                && group.members.remove(&input.member_id).is_some()
+            {
+                group.group_epoch = next_positive_i32(group.group_epoch);
                 for pstate in group.partitions.values_mut() {
                     pstate.release_member_locks(&input.member_id);
                 }
@@ -493,6 +570,11 @@ impl ShareGroupCoordinator {
             };
         }
 
+        let group = self
+            .groups
+            .entry(input.group_id.clone())
+            .or_insert_with(|| ShareGroup::new(input.group_id.clone()));
+
         // Join (epoch == 0)
         if input.member_epoch == 0 {
             let member_id = if input.member_id.is_empty() {
@@ -500,7 +582,7 @@ impl ShareGroupCoordinator {
             } else {
                 input.member_id
             };
-            group.group_epoch += 1;
+            group.group_epoch = next_positive_i32(group.group_epoch);
             let subs: BTreeSet<String> = input
                 .subscribed_topic_names
                 .unwrap_or_default()
@@ -554,11 +636,14 @@ impl ShareGroupCoordinator {
             let new_subs: BTreeSet<String> = subs.into_iter().collect();
             if new_subs != member.subscribed_topics {
                 member.subscribed_topics = new_subs;
-                group.group_epoch += 1;
+                group.group_epoch = next_positive_i32(group.group_epoch);
                 group.recompute_assignments(meta);
             }
         }
-        let m = &group.members[&input.member_id];
+        // Advance this member's tracked epoch to the group's current epoch upon its own heartbeat
+        let target_epoch = group.group_epoch;
+        let m = group.members.get_mut(&input.member_id).unwrap();
+        m.member_epoch = target_epoch;
         ShareHeartbeatOutput {
             error_code: ErrorCode::None,
             member_id: Some(m.member_id.clone()),
@@ -576,6 +661,70 @@ impl ShareGroupCoordinator {
         self.groups.keys().cloned().collect()
     }
 
+    pub fn delete_group(&mut self, group_id: &str) -> ErrorCode {
+        let Some(g) = self.groups.get(group_id) else {
+            return ErrorCode::GroupIdNotFound;
+        };
+        if !g.members.is_empty() {
+            return ErrorCode::NonEmptyGroup;
+        }
+        self.groups.remove(group_id);
+        self.sessions.retain(|(gid, _), _| gid != group_id);
+        ErrorCode::None
+    }
+
+    /// Background 24/7 sweep: expires timed-out share members, idle sessions, and expired acquisition locks.
+    pub fn expire_timed_out_members_and_locks(
+        &mut self,
+        now_ms: TimestampMs,
+        meta: &ClusterMetadata,
+        session_timeout_ms: i64,
+    ) -> usize {
+        let timeout = session_timeout_ms.max(1_000);
+        let mut total = 0usize;
+        for (gid, group) in &mut self.groups {
+            let dead: Vec<String> = group
+                .members
+                .iter()
+                .filter(|(_, m)| now_ms.saturating_sub(m.last_heartbeat_ms) > timeout)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for mid in &dead {
+                group.members.remove(mid);
+                for pstate in group.partitions.values_mut() {
+                    pstate.release_member_locks(mid);
+                }
+                self.sessions.remove(&(gid.clone(), mid.clone()));
+            }
+            if !dead.is_empty() {
+                group.group_epoch = next_positive_i32(group.group_epoch);
+                group.recompute_assignments(meta);
+                total += dead.len();
+            }
+            for pstate in group.partitions.values_mut() {
+                total += pstate.expire_locks(now_ms);
+            }
+        }
+        // Evict stale share sessions whose member disappeared or went idle past 2x timeout
+        let session_idle_limit = timeout.saturating_mul(2);
+        let stale_sessions: Vec<(String, String)> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| now_ms.saturating_sub(s.last_access_ms) > session_idle_limit)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale_sessions {
+            self.sessions.remove(&key);
+            if let Some(group) = self.groups.get_mut(&key.0) {
+                for pstate in group.partitions.values_mut() {
+                    pstate.release_member_locks(&key.1);
+                }
+            }
+            total += 1;
+        }
+        total
+    }
+
     /// Validates & advances a ShareSession epoch (`0` opens, `-1` closes, `>=1` increments).
     pub fn validate_session(
         &mut self,
@@ -585,8 +734,30 @@ impl ShareGroupCoordinator {
         add_partitions: &[(TopicId, PartitionId)],
         forget_partitions: &[(TopicId, PartitionId)],
     ) -> Result<Vec<(TopicId, PartitionId)>, ErrorCode> {
+        self.validate_session_at(
+            group_id,
+            member_id,
+            requested_epoch,
+            add_partitions,
+            forget_partitions,
+            0,
+        )
+    }
+
+    pub fn validate_session_at(
+        &mut self,
+        group_id: &str,
+        member_id: &str,
+        requested_epoch: i32,
+        add_partitions: &[(TopicId, PartitionId)],
+        forget_partitions: &[(TopicId, PartitionId)],
+        now_ms: TimestampMs,
+    ) -> Result<Vec<(TopicId, PartitionId)>, ErrorCode> {
         let key = (group_id.to_string(), member_id.to_string());
         if requested_epoch == 0 {
+            if !self.sessions.contains_key(&key) && self.sessions.len() >= MAX_SHARE_SESSIONS {
+                return Err(ErrorCode::ShareSessionLimitReached);
+            }
             let mut parts = BTreeSet::new();
             for &tp in add_partitions {
                 parts.insert(tp);
@@ -600,6 +771,7 @@ impl ShareGroupCoordinator {
                 ShareSession {
                     epoch: 1,
                     partitions: parts,
+                    last_access_ms: now_ms,
                 },
             );
             return Ok(out);
@@ -621,7 +793,8 @@ impl ShareGroupCoordinator {
         if requested_epoch != sess.epoch {
             return Err(ErrorCode::InvalidShareSessionEpoch);
         }
-        sess.epoch = sess.epoch.saturating_add(1);
+        sess.epoch = next_positive_i32(sess.epoch);
+        sess.last_access_ms = now_ms;
         for &tp in add_partitions {
             sess.partitions.insert(tp);
         }
@@ -629,6 +802,23 @@ impl ShareGroupCoordinator {
             sess.partitions.remove(&tp);
         }
         Ok(sess.partitions.iter().copied().collect())
+    }
+
+    /// Releases all in-flight acquisition locks held by `member_id` in `group_id` on `tp`
+    /// (e.g. if reading log records failed after acquiring locks).
+    pub fn release_partition_member_locks(
+        &mut self,
+        group_id: &str,
+        member_id: &str,
+        tp: &TopicPartition,
+    ) {
+        if let Some(pstate) = self
+            .groups
+            .get_mut(group_id)
+            .and_then(|g| g.partitions.get_mut(tp))
+        {
+            pstate.release_member_locks(member_id);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -733,7 +923,8 @@ impl ShareGroupCoordinator {
                                 .values()
                                 .any(|st| matches!(st, ShareRecordState::Acquired { .. }));
                             !has_live_locks
-                                && (rep.start_offset > existing.start_offset
+                                && (rep.state_epoch > existing.state_epoch
+                                    || rep.start_offset > existing.start_offset
                                     || rep.next_acquire_offset > existing.next_acquire_offset)
                         }
                     };
@@ -767,6 +958,41 @@ impl ShareGroupCoordinator {
                 }
             }
         }
+        // Reconcile deletions replicated via Raft (without wiping active partitions with live locks)
+        for (gid, group) in &mut self.groups {
+            let rep_topics = share_states.get(gid);
+            group.partitions.retain(|tp, st| {
+                let exists_in_raft = rep_topics
+                    .and_then(|t| t.get(&tp.topic))
+                    .is_some_and(|p| p.contains_key(&tp.partition));
+                if exists_in_raft {
+                    return true;
+                }
+                st.records
+                    .values()
+                    .any(|r| matches!(r, ShareRecordState::Acquired { .. }))
+            });
+        }
+        self.groups
+            .retain(|gid, g| !g.members.is_empty() || !g.partitions.is_empty() || share_states.contains_key(gid));
+    }
+
+    /// Atomic KIP-932 `AlterShareGroupOffsets` helper verifying group is empty and bumping `state_epoch`
+    /// under a single coordinator write lock (eliminating TOCTOU races).
+    pub fn alter_partition_offset(
+        &mut self,
+        group_id: &str,
+        tp: &TopicPartition,
+        start_offset: Offset,
+    ) -> ErrorCode {
+        if !self.is_group_empty(group_id) {
+            return ErrorCode::NonEmptyGroup;
+        }
+        let next_epoch = self
+            .read_partition_state(group_id, tp)
+            .map(|s| next_positive_i32(s.state_epoch))
+            .unwrap_or(1);
+        self.initialize_partition_state(group_id, tp, next_epoch, start_offset)
     }
 
     pub fn initialize_partition_state(
@@ -802,6 +1028,27 @@ impl ShareGroupCoordinator {
         delivery_complete_count: i32,
         batches: &[(Offset, Offset, i8, i16)],
     ) -> ErrorCode {
+        // Validate all batches and enforce bounded spans BEFORE mutating state
+        let mut total_ops = 0u64;
+        for &(first, last, _, _) in batches {
+            if first < 0 || last < first {
+                return ErrorCode::InvalidRequest;
+            }
+            let Some(diff) = last.checked_sub(first) else {
+                return ErrorCode::InvalidRequest;
+            };
+            let Some(count) = (diff as u64).checked_add(1) else {
+                return ErrorCode::InvalidRequest;
+            };
+            if count > MAX_SHARE_BATCH_SPAN {
+                return ErrorCode::InvalidRequest;
+            }
+            total_ops = total_ops.saturating_add(count);
+            if total_ops > (MAX_SHARE_RECORD_LOCKS as u64) * 4 {
+                return ErrorCode::InvalidRequest;
+            }
+        }
+
         let lock_ms = self.record_lock_duration_ms;
         let max_dc = self.max_delivery_count;
         let group = self
@@ -828,9 +1075,6 @@ impl ShareGroupCoordinator {
             entry.delivery_complete_count = delivery_complete_count;
         }
         for &(first, last, state_code, dc) in batches {
-            if last < first {
-                return ErrorCode::InvalidRequest;
-            }
             let st = match state_code {
                 0 => ShareRecordState::Available,
                 2 => ShareRecordState::Acknowledged,
@@ -842,8 +1086,8 @@ impl ShareGroupCoordinator {
                 if dc > 0 {
                     entry.delivery_counts.insert(off, dc);
                 }
-                if off + 1 > entry.next_acquire_offset {
-                    entry.next_acquire_offset = off + 1;
+                if off.saturating_add(1) > entry.next_acquire_offset {
+                    entry.next_acquire_offset = off.saturating_add(1);
                 }
             }
         }

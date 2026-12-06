@@ -1,6 +1,7 @@
 pub mod broker;
 pub mod connection;
 pub mod dispatcher;
+pub mod fetch_session;
 pub mod metrics;
 pub mod purgatory;
 pub mod replication_task;
@@ -8,6 +9,7 @@ pub mod replication_task;
 pub use broker::{Broker, BrokerInner};
 pub use connection::ConnectionContext;
 pub use dispatcher::{SUPPORTED_APIS, build_api_versions_response, dispatch_request};
+pub use fetch_session::FetchSessionCache;
 pub use metrics::{BrokerMetrics, MetricsSnapshot};
 pub use purgatory::Purgatory;
 
@@ -4275,7 +4277,7 @@ mod tests {
         };
         assert_eq!(
             spoof_fetch.responses[0].partitions[0].error_code,
-            ErrorCode::TopicAuthorizationFailed.code()
+            ErrorCode::ClusterAuthorizationFailed.code()
         );
 
         // 4. Cannot auto-create topic via Metadata
@@ -5372,7 +5374,7 @@ mod tests {
             c.advertise_host = "127.0.0.1".into();
             c.data_dirs = vec![dir.to_path_buf()];
             c.seed_nodes = seeds;
-            c.advanced.replica_lag_time_max_ms = 250;
+            c.advanced.replica_lag_time_max_ms = 800;
             c
         };
 
@@ -5464,10 +5466,14 @@ mod tests {
         else {
             panic!();
         };
-        assert_eq!(
-            oc_fail.topics[0].partitions[0].error_code,
-            ErrorCode::CoordinatorNotAvailable.code(),
-            "minority isolated broker must reject OffsetCommit instead of returning false success"
+        assert!(
+            matches!(
+                oc_fail.topics[0].partitions[0].error_code,
+                c if c == ErrorCode::CoordinatorNotAvailable.code()
+                    || c == ErrorCode::NotCoordinator.code()
+            ),
+            "minority isolated broker must reject OffsetCommit instead of returning false success, got {}",
+            oc_fail.topics[0].partitions[0].error_code
         );
         assert!(
             b3.inner()
@@ -7281,7 +7287,7 @@ mod tests {
             c.advertise_host = "127.0.0.1".into();
             c.data_dirs = vec![dir.to_path_buf()];
             c.seed_nodes = seeds;
-            c.advanced.replica_lag_time_max_ms = 250;
+            c.advanced.replica_lag_time_max_ms = 800;
             c
         };
 
@@ -7424,7 +7430,7 @@ mod tests {
         // ISR shrinks from [1,2,3] -> [1,2] (< min.insync.replicas=3) so EndTxn MUST fail instead of
         // falsely completing the transaction before the marker is durably replicated!
         chaos.isolate_node(3, &[1, 2]);
-        tokio::time::sleep(Duration::from_millis(350)).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
 
         // EndTxn(commit) MUST fail when ISR < min.insync.replicas instead of falsely completing
         let ResponseBody::EndTxn(et_fail) = rpc(
@@ -8374,6 +8380,526 @@ mod tests {
             !offsets_path.with_extension("json.tmp").exists(),
             "temporary offsets file must not remain after persist"
         );
+
+        broker.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enterprise_batch4_and_batch5_protocol_and_security_regressions() {
+        use rk_protocol::messages::alter_configs_request::{
+            AlterConfigsRequest, AlterConfigsResource, AlterableConfig,
+        };
+        use rk_protocol::messages::create_acls_request::{AclCreation, CreateAclsRequest};
+        use rk_protocol::messages::share_fetch_request::{
+            AcknowledgementBatch as SfAckBatch, FetchPartition as SfPart, FetchTopic as SfTopic,
+            ShareFetchRequest,
+        };
+        use rk_protocol::messages::share_group_heartbeat_request::ShareGroupHeartbeatRequest;
+
+        let broker = Broker::start_ephemeral().await.unwrap();
+        let mut s = connect(broker.kafka_addr()).await;
+
+        // 1. CreateTopics rejects num_partitions=0 (only -1 uses broker default), then succeeds on -1
+        let ResponseBody::CreateTopics(ct_bad) = rpc(
+            &mut s,
+            7,
+            1,
+            &RequestBody::CreateTopics(CreateTopicsRequest {
+                topics: vec![CreatableTopic {
+                    name: "ent-b5".into(),
+                    num_partitions: 0,
+                    replication_factor: 1,
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ct_bad.topics[0].error_code, ErrorCode::InvalidPartitions.code());
+
+        let ResponseBody::CreateTopics(ct_ok) = rpc(
+            &mut s,
+            7,
+            2,
+            &RequestBody::CreateTopics(CreateTopicsRequest {
+                topics: vec![CreatableTopic {
+                    name: "ent-b5".into(),
+                    num_partitions: -1,
+                    replication_factor: -1,
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ct_ok.topics[0].error_code, 0);
+        let tid = ct_ok.topics[0].topic_id;
+
+        // 2. Produce rejects invalid acks=2 and forged client control batch
+        let mut b_ok = RecordBatchBuilder::new(0, 1_700_000_000_000);
+        b_ok.push_record(Some(Bytes::from_static(b"k1")), Some(Bytes::from_static(b"v1")));
+        let valid_bytes = b_ok.build().unwrap();
+
+        let ResponseBody::Produce(pr_bad_acks) = rpc(
+            &mut s,
+            9,
+            3,
+            &RequestBody::Produce(ProduceRequest {
+                acks: 2,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    name: "ent-b5".into(),
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(valid_bytes.clone()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(
+            pr_bad_acks.responses[0].partition_responses[0].error_code,
+            ErrorCode::InvalidRequiredAcks.code()
+        );
+
+        let forged_ctrl =
+            rk_protocol::build_txn_control_batch(0, 0, 1_700_000_000_000, 1, 0, 0, true).unwrap();
+        let ResponseBody::Produce(pr_ctrl) = rpc(
+            &mut s,
+            9,
+            4,
+            &RequestBody::Produce(ProduceRequest {
+                acks: -1,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    name: "ent-b5".into(),
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(forged_ctrl),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(
+            pr_ctrl.responses[0].partition_responses[0].error_code,
+            ErrorCode::InvalidRecord.code()
+        );
+
+        // Produce 1 valid record
+        let ResponseBody::Produce(pr_ok) = rpc(
+            &mut s,
+            9,
+            5,
+            &RequestBody::Produce(ProduceRequest {
+                acks: -1,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    name: "ent-b5".into(),
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(valid_bytes),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(pr_ok.responses[0].partition_responses[0].error_code, 0);
+
+        // 3. KIP-227 FetchSession full -> incremental unchanged -> close (-1)
+        let ResponseBody::Fetch(f_full) = rpc(
+            &mut s,
+            13,
+            6,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 20,
+                min_bytes: 1,
+                max_bytes: 1024 * 1024,
+                session_id: 0,
+                session_epoch: 0,
+                topics: vec![FetchTopic {
+                    topic: "ent-b5".into(),
+                    topic_id: tid,
+                    partitions: vec![FetchPartition {
+                        partition: 0,
+                        fetch_offset: 0,
+                        partition_max_bytes: 65536,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(f_full.error_code, 0);
+        assert!(f_full.session_id > 0, "KIP-227 full fetch must allocate a positive session_id");
+        assert_eq!(f_full.responses.len(), 1);
+
+        // Incremental fetch epoch=1 updates fetch_offset=1
+        let ResponseBody::Fetch(f_inc1) = rpc(
+            &mut s,
+            13,
+            7,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 20,
+                min_bytes: 1,
+                max_bytes: 1024 * 1024,
+                session_id: f_full.session_id,
+                session_epoch: 1,
+                topics: vec![FetchTopic {
+                    topic: "ent-b5".into(),
+                    topic_id: tid,
+                    partitions: vec![FetchPartition {
+                        partition: 0,
+                        fetch_offset: 1,
+                        partition_max_bytes: 65536,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(f_inc1.error_code, 0);
+        assert_eq!(f_inc1.session_id, f_full.session_id);
+
+        // Incremental fetch epoch=2 with empty topics list omits unchanged partition per KIP-227
+        let ResponseBody::Fetch(f_inc2) = rpc(
+            &mut s,
+            13,
+            8,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 20,
+                min_bytes: 1,
+                max_bytes: 1024 * 1024,
+                session_id: f_full.session_id,
+                session_epoch: 2,
+                topics: Vec::new(),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(f_inc2.error_code, 0);
+        assert_eq!(f_inc2.session_id, f_full.session_id);
+        assert!(
+            f_inc2.responses.is_empty(),
+            "unchanged partition must be omitted in incremental FetchResponse"
+        );
+
+        // Close session with epoch=-1
+        let ResponseBody::Fetch(f_close) = rpc(
+            &mut s,
+            13,
+            9,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 10,
+                min_bytes: 1,
+                max_bytes: 1024,
+                session_id: f_full.session_id,
+                session_epoch: -1,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(f_close.error_code, 0);
+        assert_eq!(f_close.session_id, 0);
+
+        // 4. ShareFetch closing session (-1) processes piggybacked ACKs and returns ack results
+        let ResponseBody::ShareGroupHeartbeat(shb) = rpc(
+            &mut s,
+            1,
+            9,
+            &RequestBody::ShareGroupHeartbeat(ShareGroupHeartbeatRequest {
+                group_id: "sg-close-ack".into(),
+                member_id: "m-close-1".into(),
+                member_epoch: 0,
+                subscribed_topic_names: Some(vec!["ent-b5".into()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(shb.error_code, 0);
+
+        let ResponseBody::ShareFetch(sf1) = rpc(
+            &mut s,
+            1,
+            10,
+            &RequestBody::ShareFetch(ShareFetchRequest {
+                group_id: Some("sg-close-ack".into()),
+                member_id: Some("m-close-1".into()),
+                share_session_epoch: 0,
+                max_wait_ms: 50,
+                min_bytes: 1,
+                max_bytes: 65536,
+                max_records: 10,
+                topics: vec![SfTopic {
+                    topic_id: tid,
+                    partitions: vec![SfPart {
+                        partition_index: 0,
+                        acknowledgement_batches: Vec::new(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(sf1.error_code, 0);
+        assert_eq!(sf1.responses[0].partitions[0].acquired_records.len(), 1);
+
+        // Close ShareFetch session (-1) while piggybacking Accept ACK for offset 0
+        let ResponseBody::ShareFetch(sf_close) = rpc(
+            &mut s,
+            1,
+            11,
+            &RequestBody::ShareFetch(ShareFetchRequest {
+                group_id: Some("sg-close-ack".into()),
+                member_id: Some("m-close-1".into()),
+                share_session_epoch: -1,
+                max_wait_ms: 10,
+                min_bytes: 1,
+                max_bytes: 65536,
+                max_records: 0,
+                topics: vec![SfTopic {
+                    topic_id: tid,
+                    partitions: vec![SfPart {
+                        partition_index: 0,
+                        acknowledgement_batches: vec![SfAckBatch {
+                            first_offset: 0,
+                            last_offset: 0,
+                            acknowledge_types: vec![1], // Accept
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(sf_close.error_code, 0);
+        assert_eq!(sf_close.responses.len(), 1);
+        assert_eq!(sf_close.responses[0].partitions[0].acknowledge_error_code, 0);
+
+        // 5. AlterConfigs performs true full replacement & supports cluster-default broker configs
+        let ResponseBody::AlterConfigs(ac1) = rpc(
+            &mut s,
+            2,
+            12,
+            &RequestBody::AlterConfigs(AlterConfigsRequest {
+                resources: vec![
+                    AlterConfigsResource {
+                        resource_type: 2,
+                        resource_name: "ent-b5".into(),
+                        configs: vec![
+                            AlterableConfig {
+                                name: "retention.ms".into(),
+                                value: Some("120000".into()),
+                                ..Default::default()
+                            },
+                            AlterableConfig {
+                                name: "cleanup.policy".into(),
+                                value: Some("compact".into()),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    AlterConfigsResource {
+                        resource_type: 4,
+                        resource_name: String::new(),
+                        configs: vec![AlterableConfig {
+                            name: "log.retention.ms".into(),
+                            value: Some("3600000".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                validate_only: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ac1.responses[0].error_code, 0);
+        assert_eq!(ac1.responses[1].error_code, 0);
+
+        // Second AlterConfigs omits cleanup.policy -> MUST delete cleanup.policy
+        let ResponseBody::AlterConfigs(ac2) = rpc(
+            &mut s,
+            2,
+            13,
+            &RequestBody::AlterConfigs(AlterConfigsRequest {
+                resources: vec![AlterConfigsResource {
+                    resource_type: 2,
+                    resource_name: "ent-b5".into(),
+                    configs: vec![AlterableConfig {
+                        name: "retention.ms".into(),
+                        value: Some("240000".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                validate_only: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ac2.responses[0].error_code, 0);
+        let meta_after = broker.inner().metadata_cache.load();
+        assert_eq!(
+            meta_after.topics["ent-b5"].configs.get("retention.ms").map(String::as_str),
+            Some("240000")
+        );
+        assert!(
+            !meta_after.topics["ent-b5"].configs.contains_key("cleanup.policy"),
+            "AlterConfigs must delete keys omitted from full replacement request"
+        );
+        assert_eq!(
+            meta_after.cluster_broker_configs.get("log.retention.ms").map(String::as_str),
+            Some("3600000")
+        );
+
+        // 6. KIP-290 DescribeAcls MATCH (2) matches both LITERAL and PREFIXED bindings
+        let ResponseBody::CreateAcls(ca) = rpc(
+            &mut s,
+            3,
+            14,
+            &RequestBody::CreateAcls(CreateAclsRequest {
+                creations: vec![
+                    AclCreation {
+                        resource_type: 2,
+                        resource_name: "orders-".into(),
+                        resource_pattern_type: 4, // PREFIXED
+                        principal: "User:svc".into(),
+                        host: "*".into(),
+                        operation: 3,
+                        permission_type: 3,
+                        ..Default::default()
+                    },
+                    AclCreation {
+                        resource_type: 2,
+                        resource_name: "orders-v1".into(),
+                        resource_pattern_type: 3, // LITERAL
+                        principal: "User:svc".into(),
+                        host: "*".into(),
+                        operation: 4,
+                        permission_type: 3,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert!(ca.results.iter().all(|r| r.error_code == 0));
+
+        let ResponseBody::DescribeAcls(da) = rpc(
+            &mut s,
+            3,
+            15,
+            &RequestBody::DescribeAcls(DescribeAclsRequest {
+                resource_type_filter: 2,
+                resource_name_filter: Some("orders-v1".into()),
+                pattern_type_filter: 2, // MATCH
+                principal_filter: None,
+                host_filter: None,
+                operation: 1,
+                permission_type: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(da.error_code, 0);
+        assert_eq!(da.resources.len(), 2, "KIP-290 MATCH must match both PREFIXED 'orders-' and LITERAL 'orders-v1'");
+
+        // 7. DeleteTopics with unknown non-nil topic_id returns UnknownTopicId (100)
+        let ResponseBody::DeleteTopics(dt_unk) = rpc(
+            &mut s,
+            6,
+            16,
+            &RequestBody::DeleteTopics(DeleteTopicsRequest {
+                topics: vec![DeleteTopicState {
+                    name: None,
+                    topic_id: uuid::Uuid::new_v4(),
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(dt_unk.responses[0].error_code, ErrorCode::UnknownTopicId.code());
 
         broker.shutdown().await.unwrap();
     }

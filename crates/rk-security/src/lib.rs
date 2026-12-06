@@ -22,7 +22,19 @@ pub use sasl::{
     SaslMechanism, ScramClientSession, ScramServerSession, authenticate_oauthbearer,
     authenticate_plain, build_scram_credential, build_scram_credential_from_salted,
 };
-pub use tls::{build_tls_acceptor, build_tls_connector, resolve_tls_server_name};
+pub use tls::{
+    build_tls_acceptor, build_tls_connector, extract_peer_principal, resolve_tls_server_name,
+};
+
+/// Compares two secret tokens in constant time without leaking token length by comparing
+/// their fixed-width SHA-256 digests with `subtle::ConstantTimeEq`.
+pub fn constant_time_token_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    bool::from(da.as_slice().ct_eq(db.as_slice()))
+}
 
 #[cfg(test)]
 mod tests {
@@ -429,5 +441,137 @@ mod tests {
             .unwrap();
             assert!(auth.start_session(&wrong_key_req, now_ms).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn enterprise_security_hardening_regressions() {
+        // 1. SASL/PLAIN rejects forged authzid mismatch
+        let users = HashMap::from([("alice".into(), "pw".into())]);
+        assert!(authenticate_plain(b"admin\0alice\0pw", &users).is_err());
+        assert_eq!(authenticate_plain(b"alice\0alice\0pw", &users).unwrap(), "User:alice");
+
+        // 2. SCRAM rejects c= mismatch and unescapes =2C / =3D in username
+        let cred = build_scram_credential("secret", b"saltsaltsaltsalt".to_vec(), 4096, false);
+        let (sess, sf_bytes) = ScramServerSession::start(
+            SaslMechanism::ScramSha256,
+            b"n,,n=a=2Cb=3Dc,r=cnonce1",
+            |u, m| {
+                if u == "a,b=c" && m == "SCRAM-SHA-256" {
+                    Some(cred.clone())
+                } else {
+                    None
+                }
+            },
+        )
+        .unwrap();
+        let sf = String::from_utf8(sf_bytes).unwrap();
+        let nonce = sf.split(',').find_map(|p| p.strip_prefix("r=")).unwrap();
+        // Tampered c= header (eSws instead of biws) MUST fail
+        assert!(sess.finish(format!("c=eSws,r={nonce},p=AAAA").as_bytes()).is_err());
+
+        // 3. ACL canonicalizes IPv4-mapped IPv6 addresses (::ffff:10.0.0.1 == 10.0.0.1)
+        let authz = Authorizer::new(true, vec![]);
+        let acls = vec![
+            AclBinding {
+                resource_type: RESOURCE_TOPIC,
+                resource_name: "*".into(),
+                pattern_type: PATTERN_LITERAL,
+                principal: "User:bob".into(),
+                host: "*".into(),
+                operation: OP_READ,
+                permission_type: PERM_ALLOW,
+            },
+            AclBinding {
+                resource_type: RESOURCE_TOPIC,
+                resource_name: "*".into(),
+                pattern_type: PATTERN_LITERAL,
+                principal: "User:bob".into(),
+                host: "10.0.0.1".into(),
+                operation: OP_READ,
+                permission_type: PERM_DENY,
+            },
+        ];
+        assert!(!authz.is_allowed("User:bob", "::ffff:10.0.0.1", RESOURCE_TOPIC, "t1", OP_READ, &acls));
+        assert!(authz.is_allowed("User:bob", "::ffff:10.0.0.2", RESOURCE_TOPIC, "t1", OP_READ, &acls));
+
+        // 4. Quota strips "User:" prefix and aggregates across client-ids for "user" quota
+        let qe = QuotaEnforcer::new();
+        let rules = vec![ClientQuotaEntry {
+            entity_type: "user".into(),
+            entity_name: Some("alice".into()),
+            key: "producer_byte_rate".into(),
+            value_bits: 1000.0_f64.to_bits(),
+        }];
+        assert_eq!(qe.record_and_throttle(Some("User:alice"), Some("c1"), "producer_byte_rate", 700, 1000, &rules), 0);
+        assert!(qe.record_and_throttle(Some("User:alice"), Some("c2"), "producer_byte_rate", 700, 1100, &rules) > 0);
+        qe.expire_stale_windows(100_000);
+
+        // 5. OIDC JWKS rejects missing alg, "none" alg, missing exp, and accepts float exp
+        let sec_cfg = rk_config::SecurityConfig {
+            oauth_shared_secret: Some("s3cr3t".into()),
+            ..Default::default()
+        };
+        let v = JwksValidator::from_security_config(&sec_cfg);
+        let sign_hs = |hdr_json: &str, pay_json: &str| {
+            let h = B64URL.encode(hdr_json.as_bytes());
+            let p = B64URL.encode(pay_json.as_bytes());
+            let si = format!("{h}.{p}");
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"s3cr3t").unwrap();
+            mac.update(si.as_bytes());
+            let sig = B64URL.encode(mac.finalize().into_bytes());
+            format!("n,,\x01auth=Bearer {si}.{sig}\x01\x01").into_bytes()
+        };
+        // Missing alg
+        assert!(v.authenticate(&sign_hs(r#"{"typ":"JWT"}"#, r#"{"sub":"u","exp":2000000000}"#), 1_700_000_000_000).await.is_err());
+        // Missing exp
+        assert!(v.authenticate(&sign_hs(r#"{"alg":"HS256"}"#, r#"{"sub":"u"}"#), 1_700_000_000_000).await.is_err());
+        // Float exp accepted + returns exp_ms
+        let (prin, exp_ms) = v
+            .authenticate_with_expiry(
+                &sign_hs(r#"{"alg":"HS256"}"#, r#"{"sub":"u","exp":2000000000.5}"#),
+                1_700_000_000_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prin, "User:u");
+        assert_eq!(exp_ms, 2_000_000_000_000);
+
+        // 6. Kerberos cross-realm principal does NOT collapse to local User:admin
+        let service_key = vec![0x33u8; 32];
+        let session_key = vec![0x55u8; 32];
+        let entry = KeytabEntry {
+            realm: "CORP.LOCAL".into(),
+            components: vec!["kafka".into(), "b1.corp.local".into()],
+            name_type: 2,
+            timestamp: 1_750_000_000,
+            kvno: 1,
+            etype: ETYPE_AES256_CTS_HMAC_SHA1_96,
+            key: service_key.clone(),
+        };
+        let krb = KerberosAuthenticator::from_entries(vec![entry.clone()], "kafka".into(), 300);
+        let now_secs = 1_750_000_000i64;
+        let ap_req = build_krb5_ap_req(
+            &entry,
+            "admin",
+            "UNTRUSTED.COM",
+            &session_key,
+            now_secs,
+            999,
+            now_secs + 3600,
+            false,
+        )
+        .unwrap();
+        let (mut sess, _) = krb.start_session(&ap_req, now_secs * 1000).unwrap();
+        let cwrap = build_gssapi_wrap_token(
+            ETYPE_AES256_CTS_HMAC_SHA1_96,
+            &session_key,
+            false,
+            1,
+            &[0x01, 0x00, 0xff, 0xff],
+        )
+        .unwrap();
+        let (prin, _) = krb.continue_session(&mut sess, &cwrap).unwrap();
+        assert_eq!(prin.as_deref(), Some("User:admin@UNTRUSTED.COM"));
+        assert_eq!(sess.ticket_endtime_ms(), (now_secs + 3600) * 1000);
     }
 }

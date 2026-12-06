@@ -12,9 +12,12 @@ pub struct HardwareProfile {
 
 impl HardwareProfile {
     pub fn detect() -> Self {
-        let cpu_cores = std::thread::available_parallelism()
+        let host_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
+        let cpu_cores = parse_cgroup_cpu_max(Path::new("/sys/fs/cgroup/cpu.max"))
+            .map(|cg| host_cores.min(cg).max(1))
+            .unwrap_or(host_cores);
         let available_memory_bytes = detect_memory_bytes();
         let os = std::env::consts::OS;
         let supports_sendfile = cfg!(target_os = "linux");
@@ -69,6 +72,22 @@ fn detect_memory_bytes() -> u64 {
     4 * 1024 * 1024 * 1024
 }
 
+pub(crate) fn parse_cgroup_cpu_max(path: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut parts = text.split_whitespace();
+    let quota_str = parts.next()?;
+    let period_str = parts.next()?;
+    if quota_str == "max" {
+        return None;
+    }
+    let quota: u64 = quota_str.parse().ok()?;
+    let period: u64 = period_str.parse().ok()?;
+    if quota == 0 || period == 0 {
+        return None;
+    }
+    Some(quota.div_ceil(period).max(1) as usize)
+}
+
 pub(crate) fn parse_cgroup_memory_limit(path: &Path) -> Option<u64> {
     let text = std::fs::read_to_string(path).ok()?;
     let trimmed = text.trim();
@@ -76,8 +95,9 @@ pub(crate) fn parse_cgroup_memory_limit(path: &Path) -> Option<u64> {
         return None;
     }
     let val: u64 = trimmed.parse().ok()?;
-    // Ignore sentinel "unlimited" values (>= 1 TiB on cgroup v1)
-    if val == 0 || val >= (1_u64 << 40) {
+    // Ignore sentinel "unlimited" values (>= 1 PiB on cgroup v1) while still supporting
+    // large multi-TiB production servers (1 TiB..1024 TiB).
+    if val == 0 || val >= (1_u64 << 50) {
         return None;
     }
     Some(val)
@@ -123,5 +143,17 @@ mod tests {
 
         std::fs::write(&p, "9223372036854771712\n").unwrap();
         assert_eq!(parse_cgroup_memory_limit(&p), None);
+
+        // 2 TiB real memory limit must be accepted (below 1 PiB sentinel)
+        let two_tib = 2_u64 * (1_u64 << 40);
+        std::fs::write(&p, format!("{two_tib}\n")).unwrap();
+        assert_eq!(parse_cgroup_memory_limit(&p), Some(two_tib));
+
+        // cgroup v2 cpu.max parsing
+        let cpu_p = dir.path().join("cpu.max");
+        std::fs::write(&cpu_p, "max 100000\n").unwrap();
+        assert_eq!(parse_cgroup_cpu_max(&cpu_p), None);
+        std::fs::write(&cpu_p, "250000 100000\n").unwrap();
+        assert_eq!(parse_cgroup_cpu_max(&cpu_p), Some(3));
     }
 }

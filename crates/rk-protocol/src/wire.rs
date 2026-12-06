@@ -49,17 +49,36 @@ impl EncodeBuf {
         }
     }
 
-    pub fn finish_vectored_frame(mut self) -> Vec<Bytes> {
+    pub fn finish_vectored_frame(mut self) -> RkResult<Vec<Bytes>> {
+        if !self.vectored {
+            let body = self.cur.freeze();
+            let body_len = i32::try_from(body.len())
+                .map_err(|_| RkError::Protocol(format!("frame exceeds i32::MAX: {}", body.len())))?;
+            return Ok(vec![Bytes::copy_from_slice(&body_len.to_be_bytes()), body]);
+        }
         if !self.cur.is_empty() {
             self.chunks.push(self.cur.freeze());
         }
         let body_len: usize = self.chunks[1..].iter().map(Bytes::len).sum();
-        self.chunks[0] = Bytes::copy_from_slice(&(body_len as i32).to_be_bytes());
-        self.chunks
+        let body_len_i32 = i32::try_from(body_len)
+            .map_err(|_| RkError::Protocol(format!("vectored frame exceeds i32::MAX: {body_len}")))?;
+        self.chunks[0] = Bytes::copy_from_slice(&body_len_i32.to_be_bytes());
+        Ok(self.chunks)
     }
 
-    pub fn freeze(self) -> Bytes {
-        self.cur.freeze()
+    pub fn freeze(mut self) -> Bytes {
+        if !self.vectored {
+            return self.cur.freeze();
+        }
+        if !self.cur.is_empty() {
+            self.chunks.push(self.cur.freeze());
+        }
+        let total: usize = self.chunks[1..].iter().map(Bytes::len).sum();
+        let mut flat = BytesMut::with_capacity(total);
+        for c in &self.chunks[1..] {
+            flat.put_slice(c);
+        }
+        flat.freeze()
     }
 }
 
@@ -211,14 +230,25 @@ pub fn read_varlong(buf: &mut Bytes) -> RkResult<i64> {
     }
 }
 
-pub fn write_string(buf: &mut BytesMut, s: &str, compact: bool) {
+pub fn write_string(buf: &mut BytesMut, s: &str, compact: bool) -> RkResult<()> {
     let bytes = s.as_bytes();
     if compact {
-        write_uvarint(buf, (bytes.len() as u32).saturating_add(1));
+        let len = u32::try_from(bytes.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| RkError::Protocol("compact string length overflow".into()))?;
+        write_uvarint(buf, len);
     } else {
-        buf.put_i16(bytes.len() as i16);
+        let len = i16::try_from(bytes.len()).map_err(|_| {
+            RkError::Protocol(format!(
+                "non-compact string length {} exceeds i16::MAX",
+                bytes.len()
+            ))
+        })?;
+        buf.put_i16(len);
     }
     buf.put_slice(bytes);
+    Ok(())
 }
 
 pub fn write_opt_string(
@@ -239,10 +269,7 @@ pub fn write_opt_string(
             }
             Ok(())
         }
-        Some(v) => {
-            write_string(buf, v, compact);
-            Ok(())
-        }
+        Some(v) => write_string(buf, v, compact),
     }
 }
 
@@ -275,7 +302,13 @@ pub fn read_opt_string(
         if raw == 0 { None } else { Some((raw - 1) as usize) }
     } else {
         let raw = read_i16(buf)?;
-        if raw < 0 { None } else { Some(raw as usize) }
+        if raw == -1 {
+            None
+        } else if raw < -1 {
+            return Err(RkError::Protocol(format!("invalid negative string length: {raw}")));
+        } else {
+            Some(raw as usize)
+        }
     };
     match len_opt {
         None => {
@@ -293,13 +326,21 @@ pub fn read_opt_string(
     }
 }
 
-pub fn write_bytes(buf: &mut EncodeBuf, data: &Bytes, compact: bool) {
+pub fn write_bytes(buf: &mut EncodeBuf, data: &Bytes, compact: bool) -> RkResult<()> {
     if compact {
-        write_uvarint(buf, (data.len() as u32).saturating_add(1));
+        let len = u32::try_from(data.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| RkError::Protocol("compact bytes length overflow".into()))?;
+        write_uvarint(buf, len);
     } else {
-        buf.put_i32(data.len() as i32);
+        let len = i32::try_from(data.len()).map_err(|_| {
+            RkError::Protocol(format!("non-compact bytes length {} exceeds i32::MAX", data.len()))
+        })?;
+        buf.put_i32(len);
     }
     buf.put_zero_copy_bytes(data);
+    Ok(())
 }
 
 pub fn write_opt_bytes(
@@ -320,10 +361,7 @@ pub fn write_opt_bytes(
             }
             Ok(())
         }
-        Some(v) => {
-            write_bytes(buf, v, compact);
-            Ok(())
-        }
+        Some(v) => write_bytes(buf, v, compact),
     }
 }
 
@@ -350,7 +388,13 @@ pub fn read_opt_bytes(buf: &mut Bytes, compact: bool, nullable: bool) -> RkResul
         if raw == 0 { None } else { Some((raw - 1) as usize) }
     } else {
         let raw = read_i32(buf)?;
-        if raw < 0 { None } else { Some(raw as usize) }
+        if raw == -1 {
+            None
+        } else if raw < -1 {
+            return Err(RkError::Protocol(format!("invalid negative bytes length: {raw}")));
+        } else {
+            Some(raw as usize)
+        }
     };
     match len_opt {
         None => {
@@ -363,12 +407,19 @@ pub fn read_opt_bytes(buf: &mut Bytes, compact: bool, nullable: bool) -> RkResul
     }
 }
 
-pub fn write_array_len(buf: &mut BytesMut, len: usize, compact: bool) {
+pub fn write_array_len(buf: &mut BytesMut, len: usize, compact: bool) -> RkResult<()> {
     if compact {
-        write_uvarint(buf, (len as u32).saturating_add(1));
+        let v = u32::try_from(len)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| RkError::Protocol("compact array length overflow".into()))?;
+        write_uvarint(buf, v);
     } else {
-        buf.put_i32(len as i32);
+        let v = i32::try_from(len)
+            .map_err(|_| RkError::Protocol(format!("array length {len} exceeds i32::MAX")))?;
+        buf.put_i32(v);
     }
+    Ok(())
 }
 
 pub fn write_array_null(buf: &mut BytesMut, compact: bool) {
@@ -405,7 +456,13 @@ pub fn read_opt_array_len(
         if raw == 0 { None } else { Some((raw - 1) as usize) }
     } else {
         let raw = read_i32(buf)?;
-        if raw < 0 { None } else { Some(raw as usize) }
+        if raw == -1 {
+            None
+        } else if raw < -1 {
+            return Err(RkError::Protocol(format!("invalid negative array length: {raw}")));
+        } else {
+            Some(raw as usize)
+        }
     };
     if res.is_none() && !nullable {
         return Err(RkError::Protocol("null array in non-nullable version".into()));
@@ -451,12 +508,12 @@ mod tests {
     fn strings_bytes_and_arrays_both_modes() {
         for compact in [false, true] {
             let mut b = EncodeBuf::new();
-            write_string(&mut b, "hello-kafka", compact);
+            write_string(&mut b, "hello-kafka", compact).unwrap();
             write_opt_string(&mut b, None, compact, true).unwrap();
             write_opt_string(&mut b, Some("opt"), compact, true).unwrap();
-            write_bytes(&mut b, &Bytes::from_static(b"abc"), compact);
+            write_bytes(&mut b, &Bytes::from_static(b"abc"), compact).unwrap();
             write_opt_bytes(&mut b, None, compact, true).unwrap();
-            write_array_len(&mut b, 3, compact);
+            write_array_len(&mut b, 3, compact).unwrap();
             write_array_null(&mut b, compact);
 
             let mut f = b.freeze();

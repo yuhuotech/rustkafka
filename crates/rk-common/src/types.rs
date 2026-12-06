@@ -56,6 +56,14 @@ impl IsolationLevel {
             _ => Self::ReadUncommitted,
         }
     }
+
+    pub fn try_from_i8(v: i8) -> Option<Self> {
+        match v {
+            0 => Some(Self::ReadUncommitted),
+            1 => Some(Self::ReadCommitted),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

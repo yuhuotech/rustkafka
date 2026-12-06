@@ -105,7 +105,14 @@ impl HotTailRing {
     pub fn push(&mut self, header: RecordBatchHeader, raw: Bytes) {
         let len = raw.len();
         if self.max_bytes == 0 || len > self.max_bytes {
+            // Never skip a batch while keeping older entries, which would create an offset hole.
+            self.clear();
             return;
+        }
+        if let Some(back) = self.entries.back()
+            && header.base_offset < back.header.next_offset()
+        {
+            self.clear();
         }
         while self.used_bytes + len > self.max_bytes {
             if let Some(evicted) = self.entries.pop_front() {
@@ -123,7 +130,8 @@ impl HotTailRing {
                     self.used_bytes = self.used_bytes.saturating_sub(elen);
                     g.release(elen);
                 } else {
-                    // Global cap saturated by other partitions; OS page cache serves reads cleanly
+                    // Global cap saturated by other partitions; clear local ring so no hole forms.
+                    self.clear();
                     return;
                 }
             }
@@ -141,7 +149,8 @@ impl HotTailRing {
         max_bytes: usize,
     ) -> Option<Vec<(RecordBatchHeader, Bytes)>> {
         let first = self.entries.front()?;
-        if start_offset < first.header.base_offset {
+        let last = self.entries.back()?;
+        if start_offset < first.header.base_offset || start_offset >= last.header.next_offset() {
             return None;
         }
         let start_idx = self
@@ -161,6 +170,9 @@ impl HotTailRing {
             if total >= max_bytes {
                 break;
             }
+        }
+        if out.is_empty() {
+            return None;
         }
         Some(out)
     }

@@ -89,16 +89,45 @@ pub fn compress(codec: CompressionType, input: &[u8]) -> RkResult<Bytes> {
     }
 }
 
+/// Default maximum decompressed batch payload size (64 MiB) to defend against decompression bombs.
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded<R: Read>(reader: R, max_bytes: usize, codec_name: &str) -> RkResult<Bytes> {
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    reader
+        .take(cap)
+        .read_to_end(&mut out)
+        .map_err(|e| RkError::CorruptData(format!("{codec_name} decompress error: {e}")))?;
+    if out.len() > max_bytes {
+        return Err(RkError::kafka(
+            ErrorCode::MessageTooLarge,
+            format!("{codec_name} decompressed payload exceeds limit of {max_bytes} bytes"),
+        ));
+    }
+    Ok(Bytes::from(out))
+}
+
 pub fn decompress(codec: CompressionType, input: &[u8]) -> RkResult<Bytes> {
+    decompress_bounded(codec, input, DEFAULT_MAX_DECOMPRESSED_BYTES)
+}
+
+pub fn decompress_bounded(
+    codec: CompressionType,
+    input: &[u8],
+    max_bytes: usize,
+) -> RkResult<Bytes> {
     match codec {
-        CompressionType::None => Ok(Bytes::copy_from_slice(input)),
-        CompressionType::Gzip => {
-            let mut dec = GzDecoder::new(input);
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)
-                .map_err(|e| RkError::CorruptData(format!("gzip decompress error: {e}")))?;
-            Ok(Bytes::from(out))
+        CompressionType::None => {
+            if input.len() > max_bytes {
+                return Err(RkError::kafka(
+                    ErrorCode::MessageTooLarge,
+                    format!("uncompressed payload exceeds limit of {max_bytes} bytes"),
+                ));
+            }
+            Ok(Bytes::copy_from_slice(input))
         }
+        CompressionType::Gzip => read_bounded(GzDecoder::new(input), max_bytes, "gzip"),
         CompressionType::Snappy => {
             let mut dec = snap::raw::Decoder::new();
             if input.len() >= 16 && &input[..8] == XERIAL_SNAPPY_MAGIC {
@@ -111,30 +140,49 @@ pub fn decompress(codec: CompressionType, input: &[u8]) -> RkResult<Bytes> {
                     }
                     let chunk = &cursor[..chunk_len];
                     cursor.advance(chunk_len);
+                    let expected_len = snap::raw::decompress_len(chunk)
+                        .map_err(|e| RkError::CorruptData(format!("snappy chunk header error: {e}")))?;
+                    if out.len().saturating_add(expected_len) > max_bytes {
+                        return Err(RkError::kafka(
+                            ErrorCode::MessageTooLarge,
+                            format!("snappy decompressed payload exceeds limit of {max_bytes} bytes"),
+                        ));
+                    }
                     let plain = dec
                         .decompress_vec(chunk)
                         .map_err(|e| RkError::CorruptData(format!("snappy chunk error: {e}")))?;
                     out.extend_from_slice(&plain);
                 }
+                if !cursor.is_empty() {
+                    return Err(RkError::CorruptData(
+                        "trailing garbage bytes in xerial snappy stream".into(),
+                    ));
+                }
                 Ok(Bytes::from(out))
             } else {
+                let expected_len = snap::raw::decompress_len(input)
+                    .map_err(|e| RkError::CorruptData(format!("raw snappy header error: {e}")))?;
+                if expected_len > max_bytes {
+                    return Err(RkError::kafka(
+                        ErrorCode::MessageTooLarge,
+                        format!("snappy decompressed payload exceeds limit of {max_bytes} bytes"),
+                    ));
+                }
                 let plain = dec
                     .decompress_vec(input)
                     .map_err(|e| RkError::CorruptData(format!("raw snappy error: {e}")))?;
                 Ok(Bytes::from(plain))
             }
         }
-        CompressionType::Lz4 => {
-            let mut dec = lz4_flex::frame::FrameDecoder::new(input);
-            let mut out = Vec::new();
-            dec.read_to_end(&mut out)
-                .map_err(|e| RkError::CorruptData(format!("lz4 decompress error: {e}")))?;
-            Ok(Bytes::from(out))
-        }
+        CompressionType::Lz4 => read_bounded(
+            lz4_flex::frame::FrameDecoder::new(input),
+            max_bytes,
+            "lz4",
+        ),
         CompressionType::Zstd => {
-            let out = zstd::stream::decode_all(input)
-                .map_err(|e| RkError::CorruptData(format!("zstd decompress error: {e}")))?;
-            Ok(Bytes::from(out))
+            let dec = zstd::stream::read::Decoder::new(input)
+                .map_err(|e| RkError::CorruptData(format!("zstd decoder init error: {e}")))?;
+            read_bounded(dec, max_bytes, "zstd")
         }
     }
 }
@@ -173,5 +221,21 @@ mod tests {
         assert_eq!(CompressionType::from_name("none").unwrap(), CompressionType::None);
         assert!(CompressionType::from_name("brotli").is_err());
         assert!(CompressionType::from_attributes(7).is_err());
+    }
+
+    #[test]
+    fn decompression_bombs_rejected_by_limit() {
+        let large = vec![b'A'; 64 * 1024];
+        for codec in [
+            CompressionType::Gzip,
+            CompressionType::Snappy,
+            CompressionType::Lz4,
+            CompressionType::Zstd,
+        ] {
+            let compressed = compress(codec, &large).unwrap();
+            let err = decompress_bounded(codec, &compressed, 4096)
+                .expect_err("expected bomb rejection");
+            assert_eq!(err.to_error_code(), ErrorCode::MessageTooLarge, "codec={codec:?}");
+        }
     }
 }

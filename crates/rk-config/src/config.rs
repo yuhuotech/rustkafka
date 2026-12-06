@@ -196,6 +196,10 @@ pub struct AdvancedConfig {
     pub segment_size: String,
     #[serde(default = "default_max_message_size")]
     pub max_message_size: String,
+    #[serde(default = "default_socket_request_max_bytes")]
+    pub socket_request_max_bytes: String,
+    #[serde(default = "default_connections_max_idle_ms")]
+    pub connections_max_idle_ms: u64,
     #[serde(default = "default_flush_policy")]
     pub flush_policy: FlushPolicy,
     #[serde(default = "default_flush_interval_ms")]
@@ -225,6 +229,12 @@ fn default_segment_size() -> String {
 }
 fn default_max_message_size() -> String {
     "16MB".to_string()
+}
+fn default_socket_request_max_bytes() -> String {
+    "100MB".to_string()
+}
+fn default_connections_max_idle_ms() -> u64 {
+    540_000
 }
 fn default_flush_policy() -> FlushPolicy {
     FlushPolicy::Periodic
@@ -267,6 +277,8 @@ impl Default for AdvancedConfig {
             hot_tail_cache: None,
             segment_size: default_segment_size(),
             max_message_size: default_max_message_size(),
+            socket_request_max_bytes: default_socket_request_max_bytes(),
+            connections_max_idle_ms: default_connections_max_idle_ms(),
             flush_policy: default_flush_policy(),
             flush_interval_ms: default_flush_interval_ms(),
             io_backend: default_io_backend(),
@@ -456,9 +468,16 @@ impl Config {
     }
 
     pub fn from_toml_str(content: &str) -> RkResult<Self> {
-        let mut cfg: Config = toml::from_str(content)
+        let raw_val: toml::Value = toml::from_str(content)
             .map_err(|e| RkError::Config(format!("failed to parse TOML config: {e}")))?;
-        if cfg.mode == RunMode::Cluster && cfg.advanced.flush_policy == FlushPolicy::Periodic {
+        let explicit_flush_policy = raw_val
+            .get("advanced")
+            .and_then(|t| t.get("flush_policy"))
+            .is_some();
+        let mut cfg: Config = raw_val
+            .try_into()
+            .map_err(|e| RkError::Config(format!("failed to deserialize TOML config: {e}")))?;
+        if cfg.mode == RunMode::Cluster && !explicit_flush_policy {
             cfg.advanced.flush_policy = FlushPolicy::ReplicatedAsync;
         }
         cfg.validate()?;
@@ -518,6 +537,25 @@ impl Config {
         if let Ok(v) = std::env::var("RUSTKAFKA_RACK") {
             self.rack = Some(v);
         }
+        // Production secret env overrides so credentials need not be committed in TOML files
+        if let Ok(v) = std::env::var("RUSTKAFKA_ADMIN_HTTP_TOKEN") {
+            self.security.admin_http_token = Some(v);
+        }
+        if let Ok(v) = std::env::var("RUSTKAFKA_CLUSTER_AUTH_TOKEN") {
+            self.security.cluster_auth_token = Some(v);
+        }
+        if let Ok(v) = std::env::var("RUSTKAFKA_OAUTH_SHARED_SECRET") {
+            self.security.oauth_shared_secret = Some(v);
+        }
+        if let Ok(v) = std::env::var("RUSTKAFKA_INTER_BROKER_PASSWORD") {
+            self.security.inter_broker_password = Some(v);
+        }
+        if let Ok(v) = std::env::var("RUSTKAFKA_S3_ACCESS_KEY") {
+            self.tiered_storage.s3_access_key = Some(v);
+        }
+        if let Ok(v) = std::env::var("RUSTKAFKA_S3_SECRET_KEY") {
+            self.tiered_storage.s3_secret_key = Some(v);
+        }
         Ok(())
     }
 
@@ -552,6 +590,16 @@ impl Config {
         Ok(v as usize)
     }
 
+    pub fn socket_request_max_bytes(&self) -> RkResult<usize> {
+        let v = parse_byte_size(&self.advanced.socket_request_max_bytes)?;
+        if v <= 0 {
+            return Err(RkError::Config(
+                "socket_request_max_bytes must be positive".into(),
+            ));
+        }
+        Ok(v as usize)
+    }
+
     pub fn effective_memory_budget_bytes(&self, hw: &HardwareProfile) -> RkResult<usize> {
         match &self.advanced.memory_budget {
             Some(s) => {
@@ -582,15 +630,30 @@ impl Config {
         if self.node_id < 0 {
             return Err(RkError::Config("node_id must be >= 0".into()));
         }
-        let _: SocketAddr = self.listen_addr.parse().map_err(|e| {
+        let listen_sa: SocketAddr = self.listen_addr.parse().map_err(|e| {
             RkError::Config(format!("invalid listen_addr '{}': {e}", self.listen_addr))
         })?;
-        let _: SocketAddr = self.cluster_addr.parse().map_err(|e| {
+        let cluster_sa: SocketAddr = self.cluster_addr.parse().map_err(|e| {
             RkError::Config(format!("invalid cluster_addr '{}': {e}", self.cluster_addr))
         })?;
-        let _: SocketAddr = self.http_addr.parse().map_err(|e| {
+        let http_sa: SocketAddr = self.http_addr.parse().map_err(|e| {
             RkError::Config(format!("invalid http_addr '{}': {e}", self.http_addr))
         })?;
+
+        let addrs_conflict = |a: SocketAddr, b: SocketAddr| {
+            a.port() != 0
+                && a.port() == b.port()
+                && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+        };
+        if addrs_conflict(listen_sa, cluster_sa)
+            || addrs_conflict(listen_sa, http_sa)
+            || addrs_conflict(cluster_sa, http_sa)
+        {
+            return Err(RkError::Config(
+                "listen_addr, cluster_addr, and http_addr must not use conflicting non-zero ports"
+                    .into(),
+            ));
+        }
 
         if self.advertise_host.trim().is_empty() || self.advertise_host == "0.0.0.0" {
             return Err(RkError::Config(
@@ -602,6 +665,18 @@ impl Config {
             return Err(RkError::Config(
                 "data_dirs must contain at least one directory".into(),
             ));
+        }
+        let mut unique_dirs = std::collections::BTreeSet::new();
+        for dir in &self.data_dirs {
+            if dir.as_os_str().is_empty() {
+                return Err(RkError::Config("data_dirs contains an empty path".into()));
+            }
+            if !unique_dirs.insert(dir) {
+                return Err(RkError::Config(format!(
+                    "data_dirs contains duplicate path '{}'",
+                    dir.display()
+                )));
+            }
         }
         if self.defaults.num_partitions <= 0 {
             return Err(RkError::Config("defaults.num_partitions must be > 0".into()));
@@ -631,12 +706,80 @@ impl Config {
                 "security.require_client_cert=true requires ca_cert_path".into(),
             ));
         }
+        // Reject empty or whitespace-only secret tokens
+        for (field, val) in [
+            ("security.admin_http_token", self.security.admin_http_token.as_deref()),
+            ("security.cluster_auth_token", self.security.cluster_auth_token.as_deref()),
+            ("security.oauth_shared_secret", self.security.oauth_shared_secret.as_deref()),
+            ("security.inter_broker_password", self.security.inter_broker_password.as_deref()),
+        ] {
+            if let Some(s) = val
+                && s.trim().is_empty()
+            {
+                return Err(RkError::Config(format!("{field} must not be empty or whitespace")));
+            }
+        }
+        if self.security.auth == AuthMode::Oauth
+            && self.security.oauth_shared_secret.is_none()
+            && self.security.oauth_jwks_endpoint_url.is_none()
+        {
+            return Err(RkError::Config(
+                "security.auth=oauth requires oauth_shared_secret or oauth_jwks_endpoint_url"
+                    .into(),
+            ));
+        }
+        if self.security.auth == AuthMode::Gssapi && self.security.kerberos_keytab_path.is_none() {
+            return Err(RkError::Config(
+                "security.auth=gssapi requires security.kerberos_keytab_path".into(),
+            ));
+        }
+
+        if self.advanced.flush_interval_ms == 0 {
+            return Err(RkError::Config("advanced.flush_interval_ms must be > 0".into()));
+        }
+        if self.advanced.max_connections == 0 {
+            return Err(RkError::Config("advanced.max_connections must be > 0".into()));
+        }
+        if self.advanced.max_open_fds == 0 {
+            return Err(RkError::Config("advanced.max_open_fds must be > 0".into()));
+        }
+        if self.advanced.group_min_session_timeout_ms <= 0
+            || self.advanced.group_min_session_timeout_ms > self.advanced.group_max_session_timeout_ms
+        {
+            return Err(RkError::Config(
+                "advanced.group_min_session_timeout_ms must be > 0 and <= group_max_session_timeout_ms"
+                    .into(),
+            ));
+        }
+        if self.advanced.replica_lag_time_max_ms <= 0 {
+            return Err(RkError::Config(
+                "advanced.replica_lag_time_max_ms must be > 0".into(),
+            ));
+        }
+        if self.tiered_storage.enabled && self.tiered_storage.backend == TieredBackendKind::S3 {
+            if self
+                .tiered_storage
+                .s3_endpoint
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                return Err(RkError::Config(
+                    "tiered_storage.backend=s3 requires tiered_storage.s3_endpoint".into(),
+                ));
+            }
+            if self.tiered_storage.s3_bucket.trim().is_empty() {
+                return Err(RkError::Config(
+                    "tiered_storage.backend=s3 requires non-empty tiered_storage.s3_bucket".into(),
+                ));
+            }
+        }
 
         // Validate human-readable unit fields eagerly
         let _ = self.retention_ms()?;
         let _ = self.retention_bytes()?;
         let _ = self.segment_size_bytes()?;
         let _ = self.max_message_bytes()?;
+        let _ = self.socket_request_max_bytes()?;
         let hw = HardwareProfile::detect();
         let _ = self.effective_memory_budget_bytes(&hw)?;
         let _ = self.effective_hot_tail_cache_bytes(&hw)?;
@@ -739,6 +882,102 @@ impl Config {
             recommendation: None,
         });
 
+        // Check TLS/Kerberos file readability when configured
+        for (label, opt_path) in [
+            ("security.cert_path", self.security.cert_path.as_deref()),
+            ("security.key_path", self.security.key_path.as_deref()),
+            ("security.ca_cert_path", self.security.ca_cert_path.as_deref()),
+            (
+                "security.kerberos_keytab_path",
+                self.security.kerberos_keytab_path.as_deref(),
+            ),
+        ] {
+            if let Some(p) = opt_path {
+                if std::fs::metadata(p).is_ok() {
+                    checks.push(DoctorCheck {
+                        name: label.into(),
+                        status: CheckStatus::Ok,
+                        detail: format!("readable: {}", p.display()),
+                        recommendation: None,
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: label.into(),
+                        status: CheckStatus::Fail,
+                        detail: format!("configured file not found or unreadable: {}", p.display()),
+                        recommendation: Some("Verify path and file permissions".into()),
+                    });
+                }
+            }
+        }
+
+        // Check data_dirs parent/directory writability in non-ephemeral modes
+        if self.mode != RunMode::Ephemeral {
+            let mut unwritable = Vec::new();
+            for dir in &self.data_dirs {
+                let probe_dir = if dir.exists() {
+                    dir.as_path()
+                } else {
+                    dir.parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                };
+                let ok = std::fs::metadata(probe_dir)
+                    .map(|m| m.is_dir() && !m.permissions().readonly())
+                    .unwrap_or(false);
+                if !ok {
+                    unwritable.push(dir.display().to_string());
+                }
+            }
+            if unwritable.is_empty() {
+                checks.push(DoctorCheck {
+                    name: "storage.data_dirs".into(),
+                    status: CheckStatus::Ok,
+                    detail: format!("{} data dir(s) writable", self.data_dirs.len()),
+                    recommendation: None,
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    name: "storage.data_dirs".into(),
+                    status: CheckStatus::Fail,
+                    detail: format!("unwritable data_dir(s): {}", unwritable.join(", ")),
+                    recommendation: Some("Ensure directories exist and are writable by the broker user".into()),
+                });
+            }
+        }
+
+        // Check OS open file descriptor soft limit on Linux via /proc/self/limits
+        if let Ok(limits) = std::fs::read_to_string("/proc/self/limits") {
+            for line in limits.lines() {
+                if let Some(rest) = line.strip_prefix("Max open files") {
+                    if let Some(soft_str) = rest.split_whitespace().next()
+                        && let Ok(soft) = soft_str.parse::<u64>()
+                    {
+                        let (status, rec) = if soft < 1024 {
+                            (
+                                CheckStatus::Fail,
+                                Some("Raise open FD limit (ulimit -n 65536 / LimitNOFILE=65536)".into()),
+                            )
+                        } else if soft < 8192 {
+                            (
+                                CheckStatus::Warn,
+                                Some("Recommended open FD limit is >= 65536 for production brokers".into()),
+                            )
+                        } else {
+                            (CheckStatus::Ok, None)
+                        };
+                        checks.push(DoctorCheck {
+                            name: "os.open_files_limit".into(),
+                            status,
+                            detail: format!("soft RLIMIT_NOFILE={soft}"),
+                            recommendation: rec,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+
         checks
     }
 }
@@ -794,6 +1033,17 @@ hot_tail_cache = "128MB"
 
         let checks = cfg.doctor_checks();
         assert!(checks.iter().all(|c| c.status == CheckStatus::Ok));
+
+        // Explicit flush_policy = "periodic" in Cluster mode must be preserved!
+        let explicit_toml = r#"
+mode = "cluster"
+node_id = 3
+advertise_host = "10.0.0.3"
+[advanced]
+flush_policy = "periodic"
+"#;
+        let cfg2 = Config::from_toml_str(explicit_toml).unwrap();
+        assert_eq!(cfg2.advanced.flush_policy, FlushPolicy::Periodic);
     }
 
     #[test]

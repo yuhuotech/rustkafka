@@ -47,10 +47,14 @@ use rk_protocol::messages::offset_fetch_response::{
 };
 use rk_protocol::messages::sync_group_request::SyncGroupRequest;
 use rk_protocol::messages::sync_group_response::SyncGroupResponse;
-use rk_security::{OP_DELETE, OP_DESCRIBE, OP_READ, RESOURCE_GROUP, RESOURCE_TOPIC};
+use rk_security::{
+    OP_DELETE, OP_DESCRIBE, OP_READ, RESOURCE_GROUP, RESOURCE_TOPIC, RESOURCE_TRANSACTIONAL_ID,
+};
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
+
+const MAX_OFFSET_METADATA_BYTES: usize = 4096;
 
 fn group_allowed(inner: &BrokerInner, conn: &ConnectionContext, group_id: &str, op: i8) -> bool {
     let meta = inner.metadata_cache.load();
@@ -64,8 +68,40 @@ fn group_allowed(inner: &BrokerInner, conn: &ConnectionContext, group_id: &str, 
     )
 }
 
+fn find_coordinator_key_auth_error(
+    inner: &BrokerInner,
+    conn: &ConnectionContext,
+    key_type: i8,
+    key: &str,
+    meta: &rk_metadata::ClusterMetadata,
+) -> Option<ErrorCode> {
+    if key_type == 1 {
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TRANSACTIONAL_ID,
+            key,
+            OP_DESCRIBE,
+            &meta.acls,
+        ) {
+            return Some(ErrorCode::TransactionalIdAuthorizationFailed);
+        }
+    } else if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        key,
+        OP_DESCRIBE,
+        &meta.acls,
+    ) {
+        return Some(ErrorCode::GroupAuthorizationFailed);
+    }
+    None
+}
+
 pub async fn handle_find_coordinator(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: FindCoordinatorRequest,
 ) -> FindCoordinatorResponse {
     let meta = inner.metadata_cache.load();
@@ -92,22 +128,62 @@ pub async fn handle_find_coordinator(
         ),
     };
 
-    let coordinators = if !req.coordinator_keys.is_empty() {
-        req.coordinator_keys
+    if !req.coordinator_keys.is_empty() {
+        let coordinators = req
+            .coordinator_keys
             .into_iter()
-            .map(|k| Coordinator {
-                key: k,
-                node_id,
-                host: host.clone(),
-                port,
-                error_code: ErrorCode::None.code(),
-                error_message: None,
-                ..Default::default()
+            .map(|k| {
+                if let Some(ec) =
+                    find_coordinator_key_auth_error(inner, conn, req.key_type, &k, &meta)
+                {
+                    Coordinator {
+                        key: k,
+                        node_id: -1,
+                        host: String::new(),
+                        port: -1,
+                        error_code: ec.code(),
+                        error_message: Some(ec.to_string()),
+                        ..Default::default()
+                    }
+                } else {
+                    Coordinator {
+                        key: k,
+                        node_id,
+                        host: host.clone(),
+                        port,
+                        error_code: ErrorCode::None.code(),
+                        error_message: None,
+                        ..Default::default()
+                    }
+                }
             })
-            .collect()
-    } else {
-        Vec::new()
-    };
+            .collect();
+        return FindCoordinatorResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::None.code(),
+            error_message: None,
+            node_id,
+            host,
+            port,
+            coordinators,
+            ..Default::default()
+        };
+    }
+
+    if !req.key.is_empty()
+        && let Some(ec) =
+            find_coordinator_key_auth_error(inner, conn, req.key_type, &req.key, &meta)
+    {
+        return FindCoordinatorResponse {
+            throttle_time_ms: 0,
+            error_code: ec.code(),
+            error_message: Some(ec.to_string()),
+            node_id: -1,
+            host: String::new(),
+            port: -1,
+            ..Default::default()
+        };
+    }
 
     FindCoordinatorResponse {
         throttle_time_ms: 0,
@@ -116,7 +192,7 @@ pub async fn handle_find_coordinator(
         node_id,
         host,
         port,
-        coordinators,
+        coordinators: Vec::new(),
         ..Default::default()
     }
 }
@@ -128,6 +204,15 @@ pub async fn handle_join_group(
     api_version: i16,
     req: JoinGroupRequest,
 ) -> JoinGroupResponse {
+    if let Err(ec) = super::ensure_is_coordinator(inner).await {
+        return JoinGroupResponse {
+            throttle_time_ms: 0,
+            error_code: ec.code(),
+            generation_id: -1,
+            member_id: req.member_id,
+            ..Default::default()
+        };
+    }
     if !group_allowed(inner, conn, &req.group_id, OP_READ) {
         return JoinGroupResponse {
             throttle_time_ms: 0,
@@ -143,6 +228,8 @@ pub async fn handle_join_group(
         .map(|p| (p.name, p.metadata))
         .collect();
     let group_id = req.group_id.clone();
+    // Subscribe BEFORE entering the rebalance barrier so concurrent peer completions cannot lose wakeups.
+    let mut join_rx = inner.purgatory.subscribe_group_join(&group_id);
     let action = inner
         .group_coordinator
         .write()
@@ -191,8 +278,8 @@ pub async fn handle_join_group(
                     timed_out = true;
                     break;
                 }
-                let notifier = inner.purgatory.group_join_notifier(&group_id);
-                let _ = crate::purgatory::Purgatory::wait_with_timeout(notifier, rem).await;
+                let _ = crate::purgatory::Purgatory::wait_changed_with_timeout(&mut join_rx, rem)
+                    .await;
             }
             let (out, notify_peers) = inner
                 .group_coordinator
@@ -233,6 +320,13 @@ pub async fn handle_sync_group(
     conn: &ConnectionContext,
     req: SyncGroupRequest,
 ) -> SyncGroupResponse {
+    if let Err(ec) = super::ensure_is_coordinator(inner).await {
+        return SyncGroupResponse {
+            throttle_time_ms: 0,
+            error_code: ec.code(),
+            ..Default::default()
+        };
+    }
     if !group_allowed(inner, conn, &req.group_id, OP_READ) {
         return SyncGroupResponse {
             throttle_time_ms: 0,
@@ -240,6 +334,7 @@ pub async fn handle_sync_group(
             ..Default::default()
         };
     }
+    let mut sync_rx = inner.purgatory.subscribe_group_sync(&req.group_id);
     let is_follower_wait = req.assignments.is_empty()
         && inner
             .group_coordinator
@@ -260,8 +355,7 @@ pub async fn handle_sync_group(
             if rem.is_zero() {
                 break;
             }
-            let notifier = inner.purgatory.group_sync_notifier(&req.group_id);
-            let _ = crate::purgatory::Purgatory::wait_with_timeout(notifier, rem).await;
+            let _ = crate::purgatory::Purgatory::wait_changed_with_timeout(&mut sync_rx, rem).await;
         }
     }
 
@@ -270,14 +364,18 @@ pub async fn handle_sync_group(
         .into_iter()
         .map(|a| (a.member_id, a.assignment))
         .collect();
-    let has_assignments = !assigns.is_empty();
+    let is_leader = inner
+        .group_coordinator
+        .read()
+        .describe_classic_group(&req.group_id)
+        .is_some_and(|g| g.leader_id.as_deref() == Some(req.member_id.as_str()));
     let res = inner.group_coordinator.write().sync_group(
         &req.group_id,
         req.generation_id,
         &req.member_id,
         assigns,
     );
-    if has_assignments && res.is_ok() {
+    if is_leader && res.is_ok() {
         inner.purgatory.notify_group_sync(&req.group_id);
     }
     match res {
@@ -349,6 +447,10 @@ pub fn handle_leave_group(
         .group_coordinator
         .write()
         .leave_group_with_instances(&req.group_id, &members_in);
+    if res.iter().any(|(_, c)| *c == ErrorCode::None) {
+        inner.purgatory.notify_group_join(&req.group_id);
+        inner.purgatory.notify_group_sync(&req.group_id);
+    }
     let top_err = if req.members.is_empty() {
         res.first()
             .map(|(_, c)| c.code())
@@ -382,7 +484,14 @@ pub async fn handle_offset_commit(
     req: OffsetCommitRequest,
 ) -> OffsetCommitResponse {
     let meta = inner.metadata_cache.load();
-    if !group_allowed(inner, conn, &req.group_id, OP_READ) {
+    let pre_err = if let Err(ec) = super::ensure_is_coordinator(inner).await {
+        Some(ec)
+    } else if !group_allowed(inner, conn, &req.group_id, OP_READ) {
+        Some(ErrorCode::GroupAuthorizationFailed)
+    } else {
+        None
+    };
+    if let Some(ec) = pre_err {
         let topic_resps = req
             .topics
             .into_iter()
@@ -400,7 +509,7 @@ pub async fn handle_offset_commit(
                         .into_iter()
                         .map(|p| OffsetCommitResponsePartition {
                             partition_index: p.partition_index,
-                            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                            error_code: ec.code(),
                             ..Default::default()
                         })
                         .collect(),
@@ -457,7 +566,8 @@ pub async fn handle_offset_commit(
     let now_ms = inner.clock.now_ms();
     let mut commits = Vec::new();
     let mut repl_commits = Vec::new();
-    let mut topic_shapes: Vec<(String, uuid::Uuid, Vec<i32>, ErrorCode)> =
+    type OffsetCommitTopicShape = (String, uuid::Uuid, Vec<(i32, ErrorCode)>);
+    let mut topic_shapes: Vec<OffsetCommitTopicShape> =
         Vec::with_capacity(req.topics.len());
 
     for t in req.topics {
@@ -485,12 +595,24 @@ pub async fn handle_offset_commit(
         } else {
             ErrorCode::None
         };
-        let mut part_ids = Vec::with_capacity(t.partitions.len());
+        let mut part_entries = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
-            part_ids.push(p.partition_index);
             if topic_err != ErrorCode::None {
+                part_entries.push((p.partition_index, topic_err));
                 continue;
             }
+            if p.committed_offset < 0 {
+                part_entries.push((p.partition_index, ErrorCode::InvalidRequest));
+                continue;
+            }
+            if p.committed_metadata
+                .as_ref()
+                .is_some_and(|m| m.len() > MAX_OFFSET_METADATA_BYTES)
+            {
+                part_entries.push((p.partition_index, ErrorCode::OffsetMetadataTooLarge));
+                continue;
+            }
+            part_entries.push((p.partition_index, ErrorCode::None));
             let ts = if p.commit_timestamp > 0 {
                 p.commit_timestamp
             } else {
@@ -516,10 +638,11 @@ pub async fn handle_offset_commit(
                 },
             ));
         }
-        topic_shapes.push((tname, tid, part_ids, topic_err));
+        topic_shapes.push((tname, tid, part_entries));
     }
 
     // Commit durably through Control Plane Raft BEFORE updating local memory or acknowledging.
+    // Local JSON backup is written asynchronously on the maintenance loop & clean shutdown (no blocking fsync here).
     let result_code = if repl_commits.is_empty() {
         ErrorCode::None.code()
     } else {
@@ -536,7 +659,6 @@ pub async fn handle_offset_commit(
                     .group_coordinator
                     .write()
                     .commit_offsets(&req.group_id, commits);
-                inner.persist_offsets();
                 ErrorCode::None.code()
             }
             Ok(MetadataApplyResult::Error(ec, _)) => ec.code(),
@@ -545,7 +667,6 @@ pub async fn handle_offset_commit(
                     .group_coordinator
                     .write()
                     .commit_offsets(&req.group_id, commits);
-                inner.persist_offsets();
                 ErrorCode::None.code()
             }
             Err(_) => ErrorCode::CoordinatorNotAvailable.code(),
@@ -554,17 +675,17 @@ pub async fn handle_offset_commit(
 
     let topic_resps = topic_shapes
         .into_iter()
-        .map(|(name, topic_id, part_ids, topic_err)| OffsetCommitResponseTopic {
+        .map(|(name, topic_id, part_entries)| OffsetCommitResponseTopic {
             name,
             topic_id,
-            partitions: part_ids
+            partitions: part_entries
                 .into_iter()
-                .map(|partition_index| OffsetCommitResponsePartition {
+                .map(|(partition_index, perr)| OffsetCommitResponsePartition {
                     partition_index,
-                    error_code: if topic_err == ErrorCode::None {
+                    error_code: if perr == ErrorCode::None {
                         result_code
                     } else {
-                        topic_err.code()
+                        perr.code()
                     },
                     ..Default::default()
                 })
@@ -589,7 +710,20 @@ pub fn handle_offset_fetch(
     inner.sync_coordinators_if_needed();
     let meta = inner.metadata_cache.load();
     let coord = inner.group_coordinator.read();
-    if api_version >= 8 && !req.groups.is_empty() {
+    let tc = inner.txn_coordinator.read();
+    let require_stable = req.require_stable;
+    let topic_describe_ok = |tname: &str| {
+        inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            tname,
+            OP_DESCRIBE,
+            &meta.acls,
+        )
+    };
+
+    if api_version >= 8 {
         let mut groups = Vec::with_capacity(req.groups.len());
         for g in req.groups {
             if !group_allowed(inner, conn, &g.group_id, OP_DESCRIBE)
@@ -603,9 +737,33 @@ pub fn handle_offset_fetch(
                 });
                 continue;
             }
+            if api_version >= 9 {
+                let member_err = coord.validate_offset_fetch_member(
+                    &g.group_id,
+                    g.member_id.as_deref(),
+                    g.member_epoch,
+                );
+                if member_err != ErrorCode::None {
+                    groups.push(OffsetFetchResponseGroup {
+                        group_id: g.group_id,
+                        topics: Vec::new(),
+                        error_code: member_err.code(),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+            }
             let stored = coord.fetch_offsets(&g.group_id, None);
             let topics = match g.topics {
-                None => group_offsets_to_batched_topics(&stored, &meta),
+                None => group_offsets_to_batched_topics(
+                    &g.group_id,
+                    &stored,
+                    &meta,
+                    api_version,
+                    require_stable,
+                    &tc,
+                    &topic_describe_ok,
+                ),
                 Some(wanted) => wanted
                     .into_iter()
                     .map(|t| {
@@ -623,6 +781,7 @@ pub fn handle_offset_fetch(
                                 .map_or(t.topic_id, |tm| tm.topic_id);
                             (t.name, id, false)
                         };
+                        let t_auth = unknown_id || topic_describe_ok(&tname);
                         let partitions = t
                             .partition_indexes
                             .into_iter()
@@ -637,7 +796,27 @@ pub fn handle_offset_fetch(
                                         ..Default::default()
                                     };
                                 }
+                                if !t_auth {
+                                    return OffsetFetchResponsePartitions {
+                                        partition_index: pid,
+                                        committed_offset: -1,
+                                        committed_leader_epoch: -1,
+                                        metadata: None,
+                                        error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                                        ..Default::default()
+                                    };
+                                }
                                 let tp = TopicPartition::new(&tname, pid);
+                                if require_stable && tc.has_pending_offsets(&g.group_id, &tp) {
+                                    return OffsetFetchResponsePartitions {
+                                        partition_index: pid,
+                                        committed_offset: -1,
+                                        committed_leader_epoch: -1,
+                                        metadata: None,
+                                        error_code: ErrorCode::UnstableOffsetCommit.code(),
+                                        ..Default::default()
+                                    };
+                                }
                                 match stored.get(&tp) {
                                     Some(co) => OffsetFetchResponsePartitions {
                                         partition_index: pid,
@@ -697,17 +876,34 @@ pub fn handle_offset_fetch(
         None => {
             let mut by_topic: BTreeMap<String, Vec<OffsetFetchResponsePartition>> = BTreeMap::new();
             for (tp, co) in stored {
-                by_topic
-                    .entry(tp.topic)
-                    .or_default()
-                    .push(OffsetFetchResponsePartition {
-                        partition_index: tp.partition,
-                        committed_offset: co.offset,
-                        committed_leader_epoch: co.leader_epoch,
-                        metadata: co.metadata,
-                        error_code: ErrorCode::None.code(),
-                        ..Default::default()
-                    });
+                if !topic_describe_ok(&tp.topic) {
+                    continue;
+                }
+                if require_stable && tc.has_pending_offsets(&req.group_id, &tp) {
+                    by_topic
+                        .entry(tp.topic)
+                        .or_default()
+                        .push(OffsetFetchResponsePartition {
+                            partition_index: tp.partition,
+                            committed_offset: -1,
+                            committed_leader_epoch: -1,
+                            metadata: None,
+                            error_code: ErrorCode::UnstableOffsetCommit.code(),
+                            ..Default::default()
+                        });
+                } else {
+                    by_topic
+                        .entry(tp.topic)
+                        .or_default()
+                        .push(OffsetFetchResponsePartition {
+                            partition_index: tp.partition,
+                            committed_offset: co.offset,
+                            committed_leader_epoch: co.leader_epoch,
+                            metadata: co.metadata,
+                            error_code: ErrorCode::None.code(),
+                            ..Default::default()
+                        });
+                }
             }
             by_topic
                 .into_iter()
@@ -721,11 +917,32 @@ pub fn handle_offset_fetch(
         Some(wanted) => wanted
             .into_iter()
             .map(|t| {
+                let t_auth = topic_describe_ok(&t.name);
                 let partitions = t
                     .partition_indexes
                     .into_iter()
                     .map(|pid| {
+                        if !t_auth {
+                            return OffsetFetchResponsePartition {
+                                partition_index: pid,
+                                committed_offset: -1,
+                                committed_leader_epoch: -1,
+                                metadata: None,
+                                error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                                ..Default::default()
+                            };
+                        }
                         let tp = TopicPartition::new(&t.name, pid);
+                        if require_stable && tc.has_pending_offsets(&req.group_id, &tp) {
+                            return OffsetFetchResponsePartition {
+                                partition_index: pid,
+                                committed_offset: -1,
+                                committed_leader_epoch: -1,
+                                metadata: None,
+                                error_code: ErrorCode::UnstableOffsetCommit.code(),
+                                ..Default::default()
+                            };
+                        }
                         match stored.get(&tp) {
                             Some(co) => OffsetFetchResponsePartition {
                                 partition_index: pid,
@@ -763,23 +980,52 @@ pub fn handle_offset_fetch(
     }
 }
 
-fn group_offsets_to_batched_topics(
+fn group_offsets_to_batched_topics<F>(
+    group_id: &str,
     stored: &BTreeMap<TopicPartition, CommittedOffset>,
     meta: &rk_metadata::ClusterMetadata,
-) -> Vec<OffsetFetchResponseTopics> {
+    api_version: i16,
+    require_stable: bool,
+    tc: &rk_coordinator::TransactionCoordinator,
+    topic_describe_ok: &F,
+) -> Vec<OffsetFetchResponseTopics>
+where
+    F: Fn(&str) -> bool,
+{
     let mut by_topic: BTreeMap<String, Vec<OffsetFetchResponsePartitions>> = BTreeMap::new();
     for (tp, co) in stored {
-        by_topic
-            .entry(tp.topic.clone())
-            .or_default()
-            .push(OffsetFetchResponsePartitions {
-                partition_index: tp.partition,
-                committed_offset: co.offset,
-                committed_leader_epoch: co.leader_epoch,
-                metadata: co.metadata.clone(),
-                error_code: ErrorCode::None.code(),
-                ..Default::default()
-            });
+        if !topic_describe_ok(&tp.topic) {
+            continue;
+        }
+        // OffsetFetch v10+ identifies topics by TopicId; skip deleted topics with nil UUID
+        if api_version >= 10 && !meta.topics.contains_key(&tp.topic) {
+            continue;
+        }
+        if require_stable && tc.has_pending_offsets(group_id, tp) {
+            by_topic
+                .entry(tp.topic.clone())
+                .or_default()
+                .push(OffsetFetchResponsePartitions {
+                    partition_index: tp.partition,
+                    committed_offset: -1,
+                    committed_leader_epoch: -1,
+                    metadata: None,
+                    error_code: ErrorCode::UnstableOffsetCommit.code(),
+                    ..Default::default()
+                });
+        } else {
+            by_topic
+                .entry(tp.topic.clone())
+                .or_default()
+                .push(OffsetFetchResponsePartitions {
+                    partition_index: tp.partition,
+                    committed_offset: co.offset,
+                    committed_leader_epoch: co.leader_epoch,
+                    metadata: co.metadata.clone(),
+                    error_code: ErrorCode::None.code(),
+                    ..Default::default()
+                });
+        }
     }
     by_topic
         .into_iter()
@@ -800,6 +1046,13 @@ pub async fn handle_offset_delete(
     conn: &ConnectionContext,
     req: OffsetDeleteRequest,
 ) -> OffsetDeleteResponse {
+    if let Err(ec) = super::ensure_is_coordinator(inner).await {
+        return OffsetDeleteResponse {
+            error_code: ec.code(),
+            throttle_time_ms: 0,
+            topics: Vec::new(),
+        };
+    }
     if !group_allowed(inner, conn, &req.group_id, OP_DELETE) {
         return OffsetDeleteResponse {
             error_code: ErrorCode::GroupAuthorizationFailed.code(),
@@ -808,43 +1061,92 @@ pub async fn handle_offset_delete(
         };
     }
     inner.sync_coordinators_if_needed();
-    let mut tps = Vec::new();
-    for t in &req.topics {
-        for p in &t.partitions {
-            tps.push(TopicPartition::new(&t.name, p.partition_index));
+    let meta = inner.metadata_cache.load();
+
+    // Pre-check group state before committing Raft command
+    {
+        let coord = inner.group_coordinator.read();
+        if let Some(g) = coord.describe_classic_group(&req.group_id)
+            && !g.members.is_empty()
+        {
+            return OffsetDeleteResponse {
+                error_code: ErrorCode::NonEmptyGroup.code(),
+                throttle_time_ms: 0,
+                topics: Vec::new(),
+            };
+        }
+        if let Some(g) = coord.describe_kip848_group(&req.group_id)
+            && !g.members.is_empty()
+        {
+            return OffsetDeleteResponse {
+                error_code: ErrorCode::NonEmptyGroup.code(),
+                throttle_time_ms: 0,
+                topics: Vec::new(),
+            };
         }
     }
-    let code = inner
-        .group_coordinator
-        .write()
-        .delete_offsets(&req.group_id, &tps);
-    if code == ErrorCode::None {
-        let _ = inner
+
+    let mut allowed_tps = Vec::new();
+    let mut topic_auths = Vec::with_capacity(req.topics.len());
+    for t in &req.topics {
+        let ok = inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &t.name,
+            OP_DESCRIBE,
+            &meta.acls,
+        );
+        topic_auths.push(ok);
+        if ok {
+            for p in &t.partitions {
+                allowed_tps.push(TopicPartition::new(&t.name, p.partition_index));
+            }
+        }
+    }
+
+    // Commit Raft BEFORE mutating in-memory coordinator state
+    let del_code = if allowed_tps.is_empty() {
+        ErrorCode::None
+    } else {
+        match inner
             .raft
             .propose(MetadataCommand::DeleteGroupOffsets {
-                group_id: req.group_id,
-                partitions: tps,
+                group_id: req.group_id.clone(),
+                partitions: allowed_tps.clone(),
             })
-            .await;
-        inner.persist_offsets();
-    }
+            .await
+        {
+            Ok(MetadataApplyResult::Ok) | Ok(_) => inner
+                .group_coordinator
+                .write()
+                .delete_offsets(&req.group_id, &allowed_tps),
+            Err(_) => ErrorCode::CoordinatorNotAvailable,
+        }
+    };
+
     let topics = req
         .topics
         .into_iter()
-        .map(|t| OffsetDeleteResponseTopic {
+        .zip(topic_auths)
+        .map(|(t, ok)| OffsetDeleteResponseTopic {
             name: t.name,
             partitions: t
                 .partitions
                 .into_iter()
                 .map(|p| OffsetDeleteResponsePartition {
                     partition_index: p.partition_index,
-                    error_code: code.code(),
+                    error_code: if ok {
+                        del_code.code()
+                    } else {
+                        ErrorCode::TopicAuthorizationFailed.code()
+                    },
                 })
                 .collect(),
         })
         .collect();
     OffsetDeleteResponse {
-        error_code: code.code(),
+        error_code: ErrorCode::None.code(),
         throttle_time_ms: 0,
         topics,
     }
@@ -929,29 +1231,52 @@ pub fn handle_describe_groups(
                     members: g
                         .members
                         .values()
-                        .map(|m| DescribedGroupMember {
-                            member_id: m.member_id.clone(),
-                            group_instance_id: m.group_instance_id.clone(),
-                            client_id: m.client_id.clone(),
-                            client_host: m.client_host.clone(),
-                            member_metadata: m
+                        .map(|m| {
+                            let selected_meta = m
                                 .protocols
-                                .first()
+                                .iter()
+                                .find(|(n, _)| n == &g.protocol_name)
+                                .or_else(|| m.protocols.first())
                                 .map(|(_, b)| b.clone())
-                                .unwrap_or_default(),
-                            member_assignment: m.assignment.clone(),
-                            ..Default::default()
+                                .unwrap_or_default();
+                            DescribedGroupMember {
+                                member_id: m.member_id.clone(),
+                                group_instance_id: m.group_instance_id.clone(),
+                                client_id: m.client_id.clone(),
+                                client_host: m.client_host.clone(),
+                                member_metadata: selected_meta,
+                                member_assignment: m.assignment.clone(),
+                                ..Default::default()
+                            }
                         })
                         .collect(),
                     authorized_operations: -2_147_483_648,
                     ..Default::default()
                 },
-                None => DescribedGroup {
-                    error_code: ErrorCode::None.code(),
-                    group_id: gid,
-                    group_state: "Dead".into(),
-                    ..Default::default()
-                },
+                None => {
+                    // Per Kafka spec: if group_id belongs to a non-classic protocol (KIP-848/Share/Streams),
+                    // DescribeGroups returns GroupIdNotFound rather than masking it as a Dead classic group.
+                    let is_other_group = coord.describe_kip848_group(&gid).is_some()
+                        || inner.share_coordinator.read().describe_group(&gid).is_some()
+                        || inner.streams_coordinator.read().describe_group(&gid).is_some();
+                    if is_other_group {
+                        DescribedGroup {
+                            error_code: ErrorCode::GroupIdNotFound.code(),
+                            error_message: Some(format!(
+                                "group '{gid}' is not a classic consumer group"
+                            )),
+                            group_id: gid,
+                            ..Default::default()
+                        }
+                    } else {
+                        DescribedGroup {
+                            error_code: ErrorCode::None.code(),
+                            group_id: gid,
+                            group_state: "Dead".into(),
+                            ..Default::default()
+                        }
+                    }
+                }
             }
         })
         .collect();
@@ -967,54 +1292,143 @@ pub async fn handle_delete_groups(
     conn: &ConnectionContext,
     req: DeleteGroupsRequest,
 ) -> DeleteGroupsResponse {
-    inner.sync_coordinators_if_needed();
-    let mut deleted_gids = Vec::new();
-    let mut deleted_streams = Vec::new();
-    let results = {
-        let mut coord = inner.group_coordinator.write();
-        let mut sc = inner.streams_coordinator.write();
-        req.groups_names
+    if let Err(ec) = super::ensure_is_coordinator(inner).await {
+        let results = req
+            .groups_names
             .into_iter()
-            .map(|gid| {
-                if !group_allowed(inner, conn, &gid, OP_DELETE) {
-                    return DeletableGroupResult {
-                        group_id: gid,
-                        error_code: ErrorCode::GroupAuthorizationFailed.code(),
-                        error_message: Some("not authorized to delete group".into()),
-                        ..Default::default()
-                    };
-                }
-                let mut code = coord.delete_group(&gid);
-                if code == ErrorCode::GroupIdNotFound {
-                    code = sc.delete_group(&gid);
-                    if code == ErrorCode::None {
-                        deleted_streams.push(gid.clone());
-                    }
-                } else if code == ErrorCode::None {
-                    deleted_gids.push(gid.clone());
-                }
-                DeletableGroupResult {
-                    group_id: gid,
-                    error_code: code.code(),
-                    error_message: (code != ErrorCode::None).then(|| code.to_string()),
-                    ..Default::default()
-                }
+            .map(|gid| DeletableGroupResult {
+                group_id: gid,
+                error_code: ec.code(),
+                error_message: Some(ec.to_string()),
+                ..Default::default()
             })
-            .collect()
-    };
-    for gid in deleted_streams {
-        let _ = inner
-            .raft
-            .propose(MetadataCommand::DeleteStreamsGroup { group_id: gid })
-            .await;
+            .collect();
+        return DeleteGroupsResponse {
+            throttle_time_ms: 0,
+            results,
+            ..Default::default()
+        };
     }
-    for gid in deleted_gids {
-        let _ = inner
-            .raft
-            .propose(MetadataCommand::DeleteReplicatedGroup { group_id: gid })
-            .await;
+    inner.sync_coordinators_if_needed();
+    let mut results = Vec::with_capacity(req.groups_names.len());
+
+    for gid in req.groups_names {
+        if !group_allowed(inner, conn, &gid, OP_DELETE) {
+            results.push(DeletableGroupResult {
+                group_id: gid,
+                error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                error_message: Some("not authorized to delete group".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        // Determine group kind and verify it is empty before proposing Raft deletion
+        let (is_classic_or_848, is_streams, is_share, non_empty) = {
+            let gc = inner.group_coordinator.read();
+            let sc = inner.streams_coordinator.read();
+            let shc = inner.share_coordinator.read();
+            let has_gc = gc.describe_classic_group(&gid).is_some()
+                || gc.describe_kip848_group(&gid).is_some()
+                || !gc.fetch_offsets(&gid, None).is_empty();
+            let gc_busy = gc
+                .describe_classic_group(&gid)
+                .is_some_and(|g| !g.members.is_empty())
+                || gc
+                    .describe_kip848_group(&gid)
+                    .is_some_and(|g| !g.members.is_empty());
+            let has_st = sc.describe_group(&gid).is_some();
+            let st_busy = sc
+                .describe_group(&gid)
+                .is_some_and(|g| !g.members.is_empty());
+            let has_sh = shc.describe_group(&gid).is_some();
+            let sh_busy = has_sh && !shc.is_group_empty(&gid);
+            (has_gc, has_st, has_sh, gc_busy || st_busy || sh_busy)
+        };
+        if non_empty {
+            results.push(DeletableGroupResult {
+                group_id: gid,
+                error_code: ErrorCode::NonEmptyGroup.code(),
+                error_message: Some(ErrorCode::NonEmptyGroup.to_string()),
+                ..Default::default()
+            });
+            continue;
+        }
+        if !is_classic_or_848 && !is_streams && !is_share {
+            results.push(DeletableGroupResult {
+                group_id: gid,
+                error_code: ErrorCode::GroupIdNotFound.code(),
+                error_message: Some(ErrorCode::GroupIdNotFound.to_string()),
+                ..Default::default()
+            });
+            continue;
+        }
+        let mut err = ErrorCode::None;
+        if is_classic_or_848 {
+            if inner
+                .raft
+                .propose(MetadataCommand::DeleteReplicatedGroup {
+                    group_id: gid.clone(),
+                })
+                .await
+                .is_err()
+            {
+                err = ErrorCode::CoordinatorNotAvailable;
+            } else {
+                let _ = inner.group_coordinator.write().delete_group(&gid);
+            }
+        }
+        if err == ErrorCode::None && is_streams {
+            if inner
+                .raft
+                .propose(MetadataCommand::DeleteStreamsGroup {
+                    group_id: gid.clone(),
+                })
+                .await
+                .is_err()
+            {
+                err = ErrorCode::CoordinatorNotAvailable;
+            } else {
+                let _ = inner.streams_coordinator.write().delete_group(&gid);
+            }
+        }
+        if err == ErrorCode::None && is_share {
+            let share_tps: Vec<TopicPartition> = inner
+                .share_coordinator
+                .read()
+                .list_group_partitions(&gid)
+                .into_iter()
+                .map(|(tp, _)| tp)
+                .collect();
+            for tp in share_tps {
+                if inner
+                    .raft
+                    .propose(MetadataCommand::DeleteSharePartitionState {
+                        group_id: gid.clone(),
+                        topic: tp.topic,
+                        partition: tp.partition,
+                    })
+                    .await
+                    .is_err()
+                {
+                    err = ErrorCode::CoordinatorNotAvailable;
+                    break;
+                }
+            }
+            if err == ErrorCode::None {
+                let _ = inner.share_coordinator.write().delete_group(&gid);
+            }
+        }
+        if err == ErrorCode::None {
+            inner.purgatory.remove_group(&gid);
+        }
+        results.push(DeletableGroupResult {
+            group_id: gid,
+            error_code: err.code(),
+            error_message: (err != ErrorCode::None).then(|| err.to_string()),
+            ..Default::default()
+        });
     }
-    inner.persist_offsets();
+
     DeleteGroupsResponse {
         throttle_time_ms: 0,
         results,
@@ -1037,6 +1451,13 @@ pub fn handle_kip848_heartbeat(
         };
     }
     let meta = inner.metadata_cache.load();
+    let owned_partitions = req.topic_partitions.map(|list| {
+        let mut map = BTreeMap::new();
+        for tp in list {
+            map.insert(tp.topic_id, tp.partitions);
+        }
+        map
+    });
     let out = inner.group_coordinator.write().kip848_heartbeat(
         Kip848HeartbeatInput {
             group_id: req.group_id,
@@ -1048,6 +1469,8 @@ pub fn handle_kip848_heartbeat(
             client_host: conn.peer_host.clone(),
             rebalance_timeout_ms: req.rebalance_timeout_ms,
             subscribed_topic_names: req.subscribed_topic_names,
+            subscribed_topic_regex: req.subscribed_topic_regex,
+            owned_partitions,
             server_assignor: req.server_assignor,
             now_ms: inner.clock.now_ms(),
         },

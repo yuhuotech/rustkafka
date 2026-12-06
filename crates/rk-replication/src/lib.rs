@@ -34,6 +34,19 @@ pub struct IsrChangeDecision {
 
 impl LeaderReplicaState {
     pub fn from_metadata(part: &PartitionMetadata, leader_leo: Offset, now_ms: TimestampMs) -> Self {
+        Self::from_metadata_with_hw(part, leader_leo, 0, now_ms)
+    }
+
+    /// Initializes leader replication state with a known durable `initial_hw` (from the
+    /// partition's local checkpoint). Followers start at `0` (unconfirmed) rather than
+    /// optimistically assuming `leader_leo`, so a newly elected leader never exposes an
+    /// uncommitted local tail before ISR followers actually confirm their fetch offsets.
+    pub fn from_metadata_with_hw(
+        part: &PartitionMetadata,
+        leader_leo: Offset,
+        initial_hw: Offset,
+        now_ms: TimestampMs,
+    ) -> Self {
         let mut followers = BTreeMap::new();
         for &r in &part.replicas {
             if r != part.leader {
@@ -41,7 +54,7 @@ impl LeaderReplicaState {
                     r,
                     FollowerProgress {
                         broker_id: r,
-                        log_end_offset: if part.isr.contains(&r) { leader_leo } else { 0 },
+                        log_end_offset: 0,
                         log_start_offset: 0,
                         last_fetch_ms: now_ms,
                         last_caught_up_ms: now_ms,
@@ -50,7 +63,8 @@ impl LeaderReplicaState {
             }
         }
         let isr: BTreeSet<NodeId> = part.isr.iter().copied().collect();
-        let hw = Self::compute_hw_inner(part.leader, leader_leo, &isr, &followers);
+        let computed_hw = Self::compute_hw_inner(part.leader, leader_leo, &isr, &followers);
+        let hw = computed_hw.max(initial_hw.clamp(0, leader_leo));
         Self {
             leader_id: part.leader,
             leader_epoch: part.leader_epoch,
@@ -161,6 +175,8 @@ impl LeaderReplicaState {
     }
 
     /// Updates a follower's replicated LEO and `log_start_offset` upon receiving a replica `FetchRequest`.
+    /// Per KIP-497, computes any ISR expansion decision WITHOUT prematurely mutating `self.isr`;
+    /// callers should commit `AlterPartition` in Raft and then invoke `apply_committed_isr`.
     pub fn on_follower_fetch_with_start(
         &mut self,
         follower_id: NodeId,
@@ -178,51 +194,89 @@ impl LeaderReplicaState {
                 entry.last_caught_up_ms = now_ms;
             }
         }
-        let mut isr_changed = false;
-        if self.replicas.contains(&follower_id)
+        // Only propose admitting a follower to ISR once it has genuinely caught up to `leader_leo`
+        // (never at HW == 0 while leader has uncommitted records!).
+        let decision = if self.replicas.contains(&follower_id)
             && !self.isr.contains(&follower_id)
-            && follower_leo >= self.high_watermark
+            && follower_leo >= self.leader_leo
         {
-            self.isr.insert(follower_id);
-            isr_changed = true;
-        }
-        let new_hw = self.recompute_hw();
-        let decision = if isr_changed {
+            let mut proposed_isr = self.isr.clone();
+            proposed_isr.insert(follower_id);
+            let candidate_hw = Self::compute_hw_inner(
+                self.leader_id,
+                self.leader_leo,
+                &proposed_isr,
+                &self.followers,
+            )
+            .max(self.high_watermark);
             Some(IsrChangeDecision {
-                new_isr: self.isr.iter().copied().collect(),
-                new_high_watermark: new_hw,
+                new_isr: proposed_isr.into_iter().collect(),
+                new_high_watermark: candidate_hw,
             })
         } else {
             None
         };
+        let new_hw = self.recompute_hw();
         (new_hw, decision)
     }
 
-    /// Detects lagging followers exceeding `replica_lag_time_max_ms` and shrinks ISR safely.
-    pub fn check_isr_shrink(
-        &mut self,
+    /// Commits a Raft-confirmed ISR update locally and recomputes HW safely.
+    pub fn apply_committed_isr(&mut self, committed_isr: &[NodeId]) -> Offset {
+        self.isr = committed_isr.iter().copied().collect();
+        self.recompute_hw()
+    }
+
+    /// Purely computes an ISR shrink proposal for followers lagging behind `leader_leo` OR
+    /// silent beyond `replica_lag_time_max_ms`, WITHOUT mutating `self.isr` or `self.high_watermark`
+    /// before Raft commits `AlterPartition` (KIP-497).
+    pub fn plan_isr_shrink(
+        &self,
         now_ms: TimestampMs,
         replica_lag_time_max_ms: i64,
     ) -> Option<IsrChangeDecision> {
         let mut out_of_sync = Vec::new();
         for (&fid, prog) in &self.followers {
-            if self.isr.contains(&fid)
-                && prog.log_end_offset < self.leader_leo
-                && now_ms.saturating_sub(prog.last_caught_up_ms) > replica_lag_time_max_ms
-            {
-                out_of_sync.push(fid);
+            if self.isr.contains(&fid) {
+                let lag_behind = prog.log_end_offset < self.leader_leo
+                    && now_ms.saturating_sub(prog.last_caught_up_ms) > replica_lag_time_max_ms;
+                let idle_silent =
+                    now_ms.saturating_sub(prog.last_fetch_ms) > replica_lag_time_max_ms;
+                if lag_behind || idle_silent {
+                    out_of_sync.push(fid);
+                }
             }
         }
         if out_of_sync.is_empty() {
             return None;
         }
+        let mut proposed_isr = self.isr.clone();
         for fid in out_of_sync {
-            self.isr.remove(&fid);
+            proposed_isr.remove(&fid);
         }
-        let new_hw = self.recompute_hw();
+        let new_hw = Self::compute_hw_inner(
+            self.leader_id,
+            self.leader_leo,
+            &proposed_isr,
+            &self.followers,
+        )
+        .max(self.high_watermark);
         Some(IsrChangeDecision {
-            new_isr: self.isr.iter().copied().collect(),
+            new_isr: proposed_isr.into_iter().collect(),
             new_high_watermark: new_hw,
+        })
+    }
+
+    /// Detects lagging/silent followers exceeding `replica_lag_time_max_ms` and applies shrink locally.
+    pub fn check_isr_shrink(
+        &mut self,
+        now_ms: TimestampMs,
+        replica_lag_time_max_ms: i64,
+    ) -> Option<IsrChangeDecision> {
+        let dec = self.plan_isr_shrink(now_ms, replica_lag_time_max_ms)?;
+        let hw = self.apply_committed_isr(&dec.new_isr);
+        Some(IsrChangeDecision {
+            new_isr: dec.new_isr,
+            new_high_watermark: hw,
         })
     }
 
@@ -261,11 +315,41 @@ pub fn compute_follower_truncation(
     leader_response_epoch: LeaderEpoch,
     leader_end_offset: Offset,
 ) -> Option<Offset> {
+    compute_follower_truncation_with_local_epoch_end(
+        local_leo,
+        local_last_epoch,
+        leader_response_epoch,
+        leader_end_offset,
+        None,
+    )
+}
+
+/// Full KIP-101 truncation calculation taking the follower's own end offset for
+/// `leader_response_epoch` when `leader_response_epoch < local_last_epoch`, ensuring
+/// divergent follower epochs are always truncated even when `local_leo <= leader_end_offset`.
+pub fn compute_follower_truncation_with_local_epoch_end(
+    local_leo: Offset,
+    local_last_epoch: LeaderEpoch,
+    leader_response_epoch: LeaderEpoch,
+    leader_end_offset: Offset,
+    local_end_for_resp_epoch: Option<Offset>,
+) -> Option<Offset> {
     if leader_response_epoch < 0 || leader_end_offset < 0 {
         return None;
     }
-    if leader_response_epoch < local_last_epoch || leader_end_offset < local_leo {
-        Some(leader_end_offset.min(local_leo))
+    if leader_response_epoch < local_last_epoch {
+        let bound = match local_end_for_resp_epoch {
+            Some(local_end) if local_end >= 0 => leader_end_offset.min(local_end),
+            _ => leader_end_offset,
+        };
+        let target = bound.min(local_leo);
+        if target < local_leo {
+            Some(target)
+        } else {
+            None
+        }
+    } else if leader_end_offset < local_leo {
+        Some(leader_end_offset)
     } else {
         None
     }
@@ -333,10 +417,12 @@ mod tests {
         // Leader appends 10 records: HW stays 0 until followers fetch
         assert_eq!(st.update_leader_leo(10), 0);
 
-        // Follower 2 catches up to 10; follower 3 still at 0 -> HW still 0
+        // Follower 2 catches up to 10 and keeps heartbeating; follower 3 still at 0 -> HW still 0
         let (hw, dec) = st.on_follower_fetch(2, 10, 2000);
         assert_eq!(hw, 0);
         assert!(dec.is_none());
+        let (hw_hb, _) = st.on_follower_fetch(2, 10, 25_000);
+        assert_eq!(hw_hb, 0);
 
         // Follower 3 lags past replica_lag_time_max_ms -> shrunk from ISR, HW jumps to 10!
         let shrink = st.check_isr_shrink(35_000, 30_000).unwrap();
@@ -344,16 +430,34 @@ mod tests {
         assert_eq!(shrink.new_high_watermark, 10);
         st.check_min_insync_replicas(2).unwrap();
 
-        // If follower 2 also lags -> ISR becomes [1] -> min.insync.replicas=2 rejects produce
+        // Even with no new writes, if follower 2 goes silent past replica_lag_time_max_ms -> ISR shrinks to [1]
+        let shrink_idle = st.plan_isr_shrink(60_000, 30_000).unwrap();
+        assert_eq!(shrink_idle.new_isr, vec![1]);
+
+        // If leader writes to 20 and follower 2 also lags -> ISR becomes [1] -> min.insync.replicas=2 rejects produce
         assert_eq!(st.update_leader_leo(20), 10);
         let shrink2 = st.check_isr_shrink(70_000, 30_000).unwrap();
         assert_eq!(shrink2.new_isr, vec![1]);
         assert!(st.check_min_insync_replicas(2).is_err());
 
-        // Follower 3 catches up to 20 -> re-joins ISR automatically
-        let (hw2, expand) = st.on_follower_fetch(3, 20, 71_000);
-        assert_eq!(hw2, 20);
-        assert_eq!(expand.unwrap().new_isr, vec![1, 3]);
+        // Follower 3 catches up to 20 -> proposes re-joining ISR (committed via apply_committed_isr)
+        let (_hw2, expand) = st.on_follower_fetch(3, 20, 71_000);
+        let expand_dec = expand.unwrap();
+        assert_eq!(expand_dec.new_isr, vec![1, 3]);
+        assert_eq!(st.apply_committed_isr(&expand_dec.new_isr), 20);
+    }
+
+    #[test]
+    fn kip101_truncates_divergent_lower_epoch_and_new_leader_starts_hw_conservatively() {
+        // Follower has epoch 1:[0..5), divergent epoch 2:[5..8) while leader has epoch 1:[0..10), epoch 3:[10..15)
+        // Leader returns (epoch=1, end=10); follower's local end for epoch 1 is 5 -> MUST truncate to 5!
+        assert_eq!(
+            compute_follower_truncation_with_local_epoch_end(8, 2, 1, 10, Some(5)),
+            Some(5)
+        );
+        // Newly elected leader with leader_leo=100, persisted_hw=80 MUST NOT immediately expose HW=100
+        let st = LeaderReplicaState::from_metadata_with_hw(&sample_part(), 100, 80, 1000);
+        assert_eq!(st.high_watermark, 80);
     }
 
     #[test]

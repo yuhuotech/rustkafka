@@ -678,4 +678,200 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
+
+    #[test]
+    fn hot_tail_oversized_batch_clears_ring_without_creating_offset_hole() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(PosixIo::new());
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 64 * 1024,
+            hot_tail_cache_bytes: 256, // smaller than middle batch
+            flush_policy: FlushPolicy::Periodic,
+            ..Default::default()
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg, io).unwrap();
+        log.append_raw(make_batch(1000, &[(b"k0", Some(b"small-0"))]), 1, 1000, true).unwrap();
+        let big_val = vec![b'X'; 512];
+        log.append_raw(make_batch(1001, &[(b"k1", Some(&big_val))]), 1, 1001, true).unwrap();
+        log.append_raw(make_batch(1002, &[(b"k2", Some(b"small-2"))]), 1, 1002, true).unwrap();
+
+        // Reading offset 1 MUST return the oversized batch at offset 1 (never skip to offset 2!)
+        let fr = log.read(1, 64 * 1024, false, false).unwrap();
+        assert!(!fr.batches.is_empty());
+        assert_eq!(fr.batches[0].0.base_offset, 1);
+    }
+
+    #[test]
+    fn compaction_preserves_base_sequence_advances_past_gaps_and_rejects_stale_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(PosixIo::new());
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 180,
+            hot_tail_cache_bytes: 0,
+            flush_policy: FlushPolicy::Periodic,
+            ..Default::default()
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg, io).unwrap();
+
+        // Multi-record idempotent batch at offset 0..2 with base_sequence = 10
+        let mut b = RecordBatchBuilder::new(0, 1000);
+        b.producer_id = 42;
+        b.producer_epoch = 0;
+        b.base_sequence = 10;
+        b.push_record(Some(Bytes::from_static(b"k1")), Some(Bytes::from_static(b"old-v1")));
+        b.push_record(Some(Bytes::from_static(b"k2")), Some(Bytes::from_static(b"keep-v2")));
+        log.append_raw(b.build().unwrap(), 1, 1000, true).unwrap();
+
+        // Overwrite k1 in a newer sealed segment so offset 0 is compacted out while offset 1 stays
+        log.append_raw(
+            make_batch(1500, &[(b"k1", Some(b"new-v1-padding-to-roll-segment-1234567890"))]),
+            1,
+            1500,
+            true,
+        )
+        .unwrap();
+        // Push an active segment
+        log.append_raw(
+            make_batch(2000, &[(b"k3", Some(b"active-segment-padding-1234567890"))]),
+            1,
+            2000,
+            true,
+        )
+        .unwrap();
+
+        // Snapshot before truncate, then truncate and verify stale compaction is discarded
+        let (snap_io, inputs, aborted) = log.snapshot_sealed_for_compaction_at(2100, 86_400_000).unwrap();
+        let staged = prepare_compaction(&inputs, &aborted, 2100, 86_400_000, snap_io.as_ref()).unwrap();
+        log.truncate_to(3).unwrap();
+        let stale_stats = log.apply_staged_compaction(staged).unwrap();
+        assert_eq!(stale_stats.segments_cleaned, 0);
+
+        // Now add active segment again and compact cleanly
+        log.append_raw(
+            make_batch(2500, &[(b"k4", Some(b"active-segment-padding-2-1234567890"))]),
+            1,
+            2500,
+            true,
+        )
+        .unwrap();
+        let stats = log.compact(2600, 86_400_000).unwrap();
+        assert!(stats.segments_cleaned >= 1);
+
+        // Verify surviving record at offset 1 has adjusted base_sequence = 11 (10 + 1)
+        let fr = log.read(0, 64 * 1024, false, false).unwrap();
+        assert!(!fr.batches.is_empty());
+        assert_eq!(fr.batches[0].0.base_offset, 1);
+        assert_eq!(fr.batches[0].0.base_sequence, 11);
+    }
+
+    #[test]
+    fn timestamp_floor_scan_never_skips_unindexed_batches_and_reset_to_offset_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(PosixIo::new());
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 64 * 1024,
+            hot_tail_cache_bytes: 0,
+            flush_policy: FlushPolicy::Periodic,
+            ..Default::default()
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg, io).unwrap();
+        // Write > 4KB of small batches so multiple sparse timeindex entries exist
+        let payload = vec![b'a'; 200];
+        for i in 0..40_i64 {
+            let ts = 10_000 + i * 100;
+            log.append_raw(make_batch(ts, &[(b"k", Some(&payload))]), 1, ts, true).unwrap();
+        }
+        // Every single timestamp (including unindexed mid-interval ones) must map to its exact offset
+        for i in 0..40_i64 {
+            let ts = 10_000 + i * 100;
+            let (found_ts, found_off) = log.find_offset_by_timestamp(ts).unwrap().unwrap();
+            assert_eq!(found_off, i, "skipped unindexed batch at offset {i}");
+            assert_eq!(found_ts, ts);
+        }
+        let (max_ts, max_off) = log.find_max_timestamp(false, false).unwrap().unwrap();
+        assert_eq!(max_ts, 10_000 + 39 * 100);
+        assert_eq!(max_off, 39);
+
+        // reset_to_offset cleanly re-bases lagging follower log to leader's log_start_offset
+        log.reset_to_offset(500).unwrap();
+        assert_eq!(log.log_start_offset(), 500);
+        assert_eq!(log.log_end_offset(), 500);
+        assert_eq!(log.high_watermark(), 500);
+    }
+
+    #[test]
+    fn jbod_mark_dir_offline_and_in_place_alter_log_dir_preserve_handles() {
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let mgr = StorageManager::open(
+            vec![d1.path().to_path_buf(), d2.path().to_path_buf()],
+            PartitionLogConfig::default(),
+        )
+        .unwrap();
+
+        // Pin unmaterialized partition to d2 and verify get_or_create honors pin
+        let tp_pin = TopicPartition::new("pinned", 0);
+        mgr.alter_replica_log_dir(&tp_pin, d2.path()).unwrap();
+        let _ = mgr.get_or_create_partition(&tp_pin).unwrap();
+        assert_eq!(mgr.partition_dir(&tp_pin).as_deref(), Some(d2.path()));
+
+        // Move active partition to d1 while holding existing Arc; writes on held Arc must survive!
+        let held_arc = mgr.get_partition(&tp_pin).unwrap();
+        held_arc
+            .write()
+            .append_raw(make_batch(1000, &[(b"k", Some(b"before-move"))]), 1, 1000, true)
+            .unwrap();
+        mgr.alter_replica_log_dir(&tp_pin, d1.path()).unwrap();
+        assert_eq!(mgr.partition_dir(&tp_pin).as_deref(), Some(d1.path()));
+        held_arc
+            .write()
+            .append_raw(make_batch(1001, &[(b"k", Some(b"after-move"))]), 1, 1001, true)
+            .unwrap();
+        let fr = mgr
+            .get_partition(&tp_pin)
+            .unwrap()
+            .read()
+            .read(0, 64 * 1024, false, false)
+            .unwrap();
+        assert_eq!(fr.batches.len(), 2);
+
+        // Marking d1 offline must quarantine tp_pin offline instead of resurrecting at offset 0 on d2
+        mgr.mark_dir_offline(d1.path().to_path_buf());
+        let err = mgr.get_or_create_partition(&tp_pin).expect_err("must stay offline");
+        assert_eq!(err.to_error_code(), rk_common::ErrorCode::KafkaStorageError);
+    }
+
+    #[tokio::test]
+    async fn local_tiered_rejects_traversal_and_s3_rejects_truncated_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalDirRemoteStorage::new(dir.path().to_path_buf()).unwrap();
+        assert!(local.upload_segment("../escape.log", Bytes::from_static(b"x")).await.is_err());
+
+        // Start a mock TCP HTTP server returning Content-Length: 100 with only 5 body bytes
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut req_buf).await;
+                    let _ = tokio::io::AsyncWriteExt::write_all(
+                        &mut s,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+                    )
+                    .await;
+                }
+            }
+        });
+        let s3 = S3RemoteStorage::new(
+            format!("http://{addr}"),
+            "bucket".into(),
+            "us-east-1".into(),
+            "ak".into(),
+            "sk".into(),
+            None,
+        )
+        .unwrap();
+        assert!(s3.fetch_segment("seg-0.log").await.is_err());
+    }
 }

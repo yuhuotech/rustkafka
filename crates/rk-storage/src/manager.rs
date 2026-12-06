@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rk_common::{ErrorCode, RkError, RkResult, TopicId, TopicPartition};
 use uuid::Uuid;
 
@@ -12,8 +13,12 @@ use crate::io::{PosixIo, StorageIo};
 use crate::log::{PartitionLog, PartitionLogConfig};
 
 const TOPIC_ID_MARKER_FILE: &str = ".topic_id";
+const FUTURE_DIR_MARKER: &str = ".future.";
 
 fn parse_partition_dir_name(name: &str) -> Option<(TopicPartition, Option<TopicId>)> {
+    if name.contains(FUTURE_DIR_MARKER) {
+        return None;
+    }
     let (base, dir_tid) = if let Some((prefix, hex_id)) = name.rsplit_once("__")
         && let Ok(uuid) = Uuid::parse_str(hex_id)
     {
@@ -70,6 +75,9 @@ pub struct StorageManager {
     /// Additional on-disk generations discovered for the same `(topic, partition)` before
     /// metadata reconciliation determines which `topic_id` is currently active.
     extra_generations: RwLock<Vec<DeferredGeneration>>,
+    /// Serializes partition creation/move operations so concurrent callers never double-open
+    /// the same `(topic, partition)` in two separate instances or JBOD directories.
+    lifecycle_lock: Mutex<()>,
 }
 
 impl StorageManager {
@@ -89,13 +97,23 @@ impl StorageManager {
             return Err(RkError::Config("at least one data_dir required".into()));
         }
         let mut clean_dirs = HashSet::new();
+        let mut initial_offline_dirs = HashSet::new();
         for dir in &data_dirs {
-            io.create_dir_all(dir)?;
+            if let Err(err) = io.create_dir_all(dir) {
+                tracing::error!(dir = %dir.display(), %err, "JBOD data_dir unavailable on startup; marking offline");
+                initial_offline_dirs.insert(dir.clone());
+                continue;
+            }
             let marker = dir.join(".rustkafka_cleanshutdown");
             if io.exists(&marker) {
                 clean_dirs.insert(dir.clone());
                 let _ = io.remove_file(&marker);
             }
+        }
+        if initial_offline_dirs.len() == data_dirs.len() {
+            return Err(RkError::Io(std::io::Error::other(
+                "all configured storage data_dirs failed to initialize",
+            )));
         }
 
         // Enforce a single broker-wide shared hot-tail RAM budget across all partitions
@@ -110,7 +128,7 @@ impl StorageManager {
 
         let mgr = Self {
             data_dirs,
-            offline_dirs: RwLock::new(HashSet::new()),
+            offline_dirs: RwLock::new(initial_offline_dirs),
             offline_partitions: DashMap::new(),
             io,
             default_log_config,
@@ -119,6 +137,7 @@ impl StorageManager {
             partition_paths: DashMap::new(),
             partition_topic_ids: DashMap::new(),
             extra_generations: RwLock::new(Vec::new()),
+            lifecycle_lock: Mutex::new(()),
         };
         mgr.discover_existing_partitions(&clean_dirs)?;
         Ok(mgr)
@@ -126,13 +145,31 @@ impl StorageManager {
 
     fn discover_existing_partitions(&self, clean_dirs: &HashSet<PathBuf>) -> RkResult<()> {
         for base_dir in &self.data_dirs {
+            if self.is_dir_offline(base_dir) {
+                continue;
+            }
+            let read_dir = match std::fs::read_dir(base_dir) {
+                Ok(rd) => rd,
+                Err(err) => {
+                    tracing::error!(dir = %base_dir.display(), %err, "failed to read JBOD data_dir on startup; marking offline");
+                    self.offline_dirs.write().insert(base_dir.clone());
+                    continue;
+                }
+            };
             let clean_shutdown = clean_dirs.contains(base_dir);
-            for entry in std::fs::read_dir(base_dir)? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
+            for entry in read_dir {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
+                // Clean up abandoned `.future.` JBOD staging directories left by an interrupted move.
+                if name.contains(FUTURE_DIR_MARKER) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                    continue;
+                }
                 let Some((tp, dir_tid)) = parse_partition_dir_name(&name) else {
                     continue;
                 };
@@ -151,6 +188,11 @@ impl StorageManager {
                 }
                 self.open_discovered_partition(tp, tid, base_dir.clone(), path, clean_shutdown)?;
             }
+        }
+        if !self.has_healthy_data_dir() {
+            return Err(RkError::Io(std::io::Error::other(
+                "all configured storage data_dirs are offline after discovery",
+            )));
         }
         Ok(())
     }
@@ -205,13 +247,45 @@ impl StorageManager {
         tp: &TopicPartition,
         topic_id: Option<TopicId>,
     ) -> RkResult<Arc<RwLock<PartitionLog>>> {
+        // Fast path: already open and matching topic generation.
+        let generation_mismatch = topic_id.is_some_and(|req_tid| {
+            self.partition_topic_ids
+                .get(tp)
+                .and_then(|r| *r.value())
+                .is_some_and(|cur_tid| cur_tid != req_tid)
+        });
+        if !generation_mismatch {
+            if let Some(reason) = self.offline_partitions.get(tp) {
+                return Err(RkError::kafka(
+                    ErrorCode::KafkaStorageError,
+                    format!("partition {tp} is offline due to corruption: {}", reason.value()),
+                ));
+            }
+            if let Some(existing) = self.partitions.get(tp) {
+                if let Some(req_tid) = topic_id
+                    && self
+                        .partition_topic_ids
+                        .get(tp)
+                        .map(|r| r.value().is_none())
+                        .unwrap_or(true)
+                {
+                    if let Some(p) = self.partition_paths.get(tp) {
+                        let _ = write_topic_id_marker(p.value(), req_tid, self.io.as_ref());
+                    }
+                    self.partition_topic_ids.insert(tp.clone(), Some(req_tid));
+                }
+                return Ok(Arc::clone(existing.value()));
+            }
+        }
+
+        // Slow path: serialize creation / generation transition so two threads never double-open.
+        let _guard = self.lifecycle_lock.lock();
         if let Some(req_tid) = topic_id
             && let Some(existing_tid) = self.partition_topic_ids.get(tp).map(|r| *r.value())
             && let Some(cur_tid) = existing_tid
             && cur_tid != req_tid
         {
-            // Stale topic generation on disk — purge it before opening the new generation.
-            let _ = self.delete_partition(tp);
+            let _ = self.delete_partition_locked(tp);
         }
         if let Some(reason) = self.offline_partitions.get(tp) {
             return Err(RkError::kafka(
@@ -220,21 +294,13 @@ impl StorageManager {
             ));
         }
         if let Some(existing) = self.partitions.get(tp) {
-            if let Some(req_tid) = topic_id
-                && self
-                    .partition_topic_ids
-                    .get(tp)
-                    .map(|r| r.value().is_none())
-                    .unwrap_or(true)
-            {
-                if let Some(p) = self.partition_paths.get(tp) {
-                    let _ = write_topic_id_marker(p.value(), req_tid, self.io.as_ref());
-                }
-                self.partition_topic_ids.insert(tp.clone(), Some(req_tid));
-            }
             return Ok(Arc::clone(existing.value()));
         }
-        let target_base = self.choose_healthy_dir()?;
+        // Respect any healthy JBOD directory previously pinned by `AlterReplicaLogDirs`.
+        let target_base = match self.partition_dirs.get(tp).map(|e| e.value().clone()) {
+            Some(pinned) if !self.is_dir_offline(&pinned) => pinned,
+            _ => self.choose_healthy_dir()?,
+        };
         let part_dir = target_base.join(format_partition_dir_name(tp, topic_id));
         let log = PartitionLog::open(
             &part_dir,
@@ -326,7 +392,16 @@ impl StorageManager {
     }
 
     pub fn delete_partition(&self, tp: &TopicPartition) -> RkResult<()> {
-        self.partitions.remove(tp);
+        let _guard = self.lifecycle_lock.lock();
+        self.delete_partition_locked(tp)
+    }
+
+    fn delete_partition_locked(&self, tp: &TopicPartition) -> RkResult<()> {
+        if let Some((_, log_arc)) = self.partitions.remove(tp) {
+            // Mark deleted under partition write lock so concurrent holders cannot recreate
+            // segment files inside the directory while/after it is being removed.
+            log_arc.write().mark_deleted();
+        }
         self.offline_partitions.remove(tp);
         self.partition_topic_ids.remove(tp);
         let removed_path = self.partition_paths.remove(tp).map(|(_, p)| p);
@@ -353,9 +428,14 @@ impl StorageManager {
     }
 
     /// Moves a partition's on-disk log directory to another healthy configured JBOD `data_dir`
-    /// (`AlterReplicaLogDirs`, API 34). Copies all segment/checkpoint files into the destination
-    /// directory before swapping the open `PartitionLog` and removing the old directory.
+    /// (`AlterReplicaLogDirs`, API 34) safely without losing concurrent writes:
+    /// 1. Pre-copies files into a `.future.` staging directory (ignored on crash recovery) with fsync.
+    /// 2. Under the partition write lock, flushes & syncs any tail writes appended during pre-copy,
+    ///    renames staging -> target, reopens cleanly, and swaps `PartitionLog` IN-PLACE so existing
+    ///    `Arc<RwLock<PartitionLog>>` holders seamlessly target the new directory.
+    /// 3. Closes old FDs and removes the old directory only after the new directory is durable.
     pub fn alter_replica_log_dir(&self, tp: &TopicPartition, target_dir: &Path) -> RkResult<()> {
+        static NEXT_MOVE_SEQ: AtomicU64 = AtomicU64::new(0);
         let target_canonical = self
             .data_dirs
             .iter()
@@ -373,6 +453,8 @@ impl StorageManager {
                 format!("target log directory '{}' is offline", target_canonical.display()),
             ));
         }
+
+        let _life = self.lifecycle_lock.lock();
         if let Some(cur_base) = self.partition_dirs.get(tp)
             && cur_base.value() == &target_canonical
         {
@@ -385,12 +467,6 @@ impl StorageManager {
             return Ok(());
         };
 
-        // Flush existing partition to ensure all checkpoints/segments are up to date before copy.
-        let (preserved_hw, preserved_lso) = {
-            let g = existing_log.write();
-            g.flush()?;
-            (g.high_watermark(), g.last_stable_offset())
-        };
         let old_path = self
             .partition_paths
             .get(tp)
@@ -398,38 +474,110 @@ impl StorageManager {
             .ok_or_else(|| RkError::Internal("partition path missing from manager".into()))?;
         let leaf_name = old_path
             .file_name()
-            .ok_or_else(|| RkError::Internal("partition path missing directory name".into()))?;
-        let new_path = target_canonical.join(leaf_name);
+            .ok_or_else(|| RkError::Internal("partition path missing directory name".into()))?
+            .to_os_string();
+        let new_path = target_canonical.join(&leaf_name);
         if new_path == old_path {
             self.partition_dirs.insert(tp.clone(), target_canonical);
             return Ok(());
         }
 
-        self.io.create_dir_all(&new_path)?;
-        for entry in std::fs::read_dir(&old_path)? {
-            let entry = entry?;
-            let src = entry.path();
-            if src.is_file() {
-                let dst = new_path.join(entry.file_name());
-                std::fs::copy(&src, &dst)?;
+        let seq = NEXT_MOVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut stage_name = leaf_name.clone();
+        stage_name.push(format!("{FUTURE_DIR_MARKER}{}.{seq}", std::process::id()));
+        let stage_path = target_canonical.join(&stage_name);
+
+        let copy_and_sync_dir = |src_dir: &Path, dst_dir: &Path| -> RkResult<()> {
+            self.io.create_dir_all(dst_dir)?;
+            for entry in std::fs::read_dir(src_dir)? {
+                let entry = entry?;
+                let src = entry.path();
+                if src.is_file() {
+                    let dst = dst_dir.join(entry.file_name());
+                    std::fs::copy(&src, &dst)?;
+                    let f = std::fs::OpenOptions::new().write(true).open(&dst)?;
+                    f.sync_all()?;
+                }
             }
+            self.io.sync_dir(dst_dir)?;
+            Ok(())
+        };
+
+        // Phase 1: Flush and pre-copy outside the write lock to minimize pause duration.
+        {
+            let g = existing_log.read();
+            g.flush()?;
         }
-        self.io.sync_dir(&new_path)?;
+        if let Err(err) = copy_and_sync_dir(&old_path, &stage_path) {
+            let _ = std::fs::remove_dir_all(&stage_path);
+            return Err(err);
+        }
 
-        let mut reopened = PartitionLog::open_with_clean_flag(
-            &new_path,
-            self.default_log_config.clone(),
-            Arc::clone(&self.io),
-            true,
-        )?;
-        reopened.set_high_watermark(preserved_hw);
-        reopened.set_last_stable_offset(preserved_lso);
+        // Phase 2: Acquire partition write lock to catch up any concurrent writes atomically,
+        // promote staging dir -> final dir, and swap PartitionLog in-place.
+        let swap_res: RkResult<()> = (|| {
+            let mut log_guard = existing_log.write();
+            log_guard.flush()?;
+            let preserved_hw = log_guard.high_watermark();
+            let preserved_lso = log_guard.last_stable_offset();
 
-        self.io.close_dir(&old_path);
-        self.partitions
-            .insert(tp.clone(), Arc::new(RwLock::new(reopened)));
-        self.partition_dirs.insert(tp.clone(), target_canonical);
-        self.partition_paths.insert(tp.clone(), new_path);
+            // Re-copy any files created/modified during Phase 1 (and remove deleted ones).
+            let mut src_files = HashSet::new();
+            for entry in std::fs::read_dir(&old_path)? {
+                let entry = entry?;
+                let src = entry.path();
+                if src.is_file() {
+                    let fname = entry.file_name();
+                    src_files.insert(fname.clone());
+                    let dst = stage_path.join(&fname);
+                    let need_copy = match (std::fs::metadata(&src), std::fs::metadata(&dst)) {
+                        (Ok(sm), Ok(dm)) => {
+                            sm.len() != dm.len() || sm.modified().ok() != dm.modified().ok()
+                        }
+                        _ => true,
+                    };
+                    if need_copy {
+                        std::fs::copy(&src, &dst)?;
+                        let f = std::fs::OpenOptions::new().write(true).open(&dst)?;
+                        f.sync_all()?;
+                    }
+                }
+            }
+            for entry in std::fs::read_dir(&stage_path)? {
+                let entry = entry?;
+                if entry.path().is_file() && !src_files.contains(&entry.file_name()) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            self.io.sync_dir(&stage_path)?;
+
+            if new_path.exists() {
+                std::fs::remove_dir_all(&new_path)?;
+            }
+            std::fs::rename(&stage_path, &new_path)?;
+            self.io.sync_dir(&target_canonical)?;
+
+            let mut reopened = PartitionLog::open_with_clean_flag(
+                &new_path,
+                self.default_log_config.clone(),
+                Arc::clone(&self.io),
+                true,
+            )?;
+            reopened.set_high_watermark(preserved_hw);
+            reopened.set_last_stable_offset(preserved_lso);
+
+            self.io.close_dir(&old_path);
+            log_guard.replace_in_place(reopened);
+            self.partition_dirs.insert(tp.clone(), target_canonical);
+            self.partition_paths.insert(tp.clone(), new_path);
+            Ok(())
+        })();
+
+        if let Err(err) = swap_res {
+            let _ = std::fs::remove_dir_all(&stage_path);
+            return Err(err);
+        }
+
         if old_path.exists() {
             let _ = std::fs::remove_dir_all(&old_path);
         }
@@ -466,7 +614,9 @@ impl StorageManager {
     }
 
     pub fn mark_dir_offline(&self, dir: PathBuf) -> Vec<TopicPartition> {
+        let _guard = self.lifecycle_lock.lock();
         self.offline_dirs.write().insert(dir.clone());
+        self.io.close_dir(&dir);
         let affected: Vec<TopicPartition> = self
             .partition_dirs
             .iter()
@@ -475,6 +625,10 @@ impl StorageManager {
             .collect();
         for tp in &affected {
             self.partitions.remove(tp);
+            self.offline_partitions.insert(
+                tp.clone(),
+                format!("storage directory '{}' marked offline", dir.display()),
+            );
         }
         affected
     }

@@ -71,15 +71,21 @@ echo "$SUMMARY_OUT"
   --format=lcov \
   --ignore-filename-regex='(/.cargo/registry|/rustc/|/.rustup/|/target/.*/build/|/tests/)' \
   --instr-profile="$COV_DIR/merged.profdata" \
-  "${OBJECT_ARGS[@]}" > "$ROOT_DIR/lcov.info"
+  "${OBJECT_ARGS[@]}" > "$COV_DIR/lcov.info"
 
-TOTAL_LINE_PCT=$(echo "$SUMMARY_OUT" | awk '/^TOTAL/ { gsub(/%/, "", $10); print $10 }')
-echo "==> Total workspace line coverage: ${TOTAL_LINE_PCT}% (gate: >= ${MIN_LINES}%)"
+"$LLVM_COV" export \
+  --summary-only \
+  --ignore-filename-regex='(/.cargo/registry|/rustc/|/.rustup/|/target/.*/build/|/tests/)' \
+  --instr-profile="$COV_DIR/merged.profdata" \
+  "${OBJECT_ARGS[@]}" > "$COV_DIR/summary.json"
 
-python3 - "$TOTAL_LINE_PCT" "$MIN_LINES" <<'PY'
-import sys
-actual = float(sys.argv[1])
+python3 - "$COV_DIR/summary.json" "$MIN_LINES" "$COV_DIR/lcov.info" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    summary = json.load(f)
+actual = float(summary["data"][0]["totals"]["lines"]["percent"])
 threshold = float(sys.argv[2])
+print(f"==> Total workspace line coverage: {actual:.2f}% (gate: >= {threshold:.2f}%, lcov: {sys.argv[3]})")
 if actual < threshold:
     print(f"FAIL: line coverage {actual:.2f}% is below gate {threshold:.2f}%", file=sys.stderr)
     sys.exit(1)

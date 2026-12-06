@@ -39,7 +39,7 @@ is_running() {
   [[ -f "$pf" ]] && kill -0 "$(cat "$pf")" 2>/dev/null
 }
 
-start_node() {
+launch_node() {
   local id="$1"
   ensure_bin
   mkdir -p "$CLUSTER_DIR/data/node$id"
@@ -73,8 +73,16 @@ start_node() {
     "${join_args[@]}" \
     >>"$(log_file "$id")" 2>&1 &
   echo $! > "$(pid_file "$id")"
+}
 
-  for _ in $(seq 1 80); do
+wait_node_ready() {
+  local id="$1"
+  local kp rp hp
+  kp="$(kafka_port "$id")"
+  rp="$(raft_port "$id")"
+  hp="$(http_port "$id")"
+
+  for _ in $(seq 1 120); do
     if curl -fsS "http://127.0.0.1:${hp}/readyz" >/dev/null 2>&1; then
       echo "[Node $id] READY  Kafka=127.0.0.1:${kp}  Raft=127.0.0.1:${rp}  UI=http://127.0.0.1:${hp}/  (PID $(cat "$(pid_file "$id")"))"
       return 0
@@ -84,6 +92,12 @@ start_node() {
   echo "[Node $id] FAILED to become ready; see $(log_file "$id")" >&2
   tail -n 30 "$(log_file "$id")" >&2 || true
   return 1
+}
+
+start_node() {
+  local id="$1"
+  launch_node "$id"
+  wait_node_ready "$id"
 }
 
 stop_node() {
@@ -118,9 +132,21 @@ case "$cmd" in
       "$0" down --clean
     fi
     mkdir -p "$CLUSTER_DIR"
-    start_node 1
-    start_node 2
-    start_node 3
+    if [[ -d "$(data_dir 1)/raft" || -d "$(data_dir 2)/raft" || -d "$(data_dir 3)/raft" ]]; then
+      # Restarting an existing persisted 3-node Raft cluster: launch all 3 nodes concurrently
+      # first so they form a 2-of-3 quorum before polling /readyz (avoids serial startup deadlock).
+      launch_node 1
+      launch_node 2
+      launch_node 3
+      wait_node_ready 1
+      wait_node_ready 2
+      wait_node_ready 3
+    else
+      # Fresh cluster bootstrap: bring up Node 1 first, then join Nodes 2 and 3.
+      start_node 1
+      start_node 2
+      start_node 3
+    fi
     echo ""
     echo "3-Node RustKafka cluster is UP:"
     echo "  Bootstrap Servers : 127.0.0.1:39092,127.0.0.1:39093,127.0.0.1:39094"

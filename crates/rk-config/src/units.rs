@@ -14,6 +14,11 @@ pub fn parse_duration_ms(input: &str) -> RkResult<i64> {
             .trim()
             .parse()
             .map_err(|_| RkError::Config(format!("invalid duration: {input}")))?;
+        if n < 0 {
+            return Err(RkError::Config(format!(
+                "negative duration not allowed: {input}"
+            )));
+        }
         return Ok(n);
     }
     let (num_part, mult) = if let Some(v) = s.strip_suffix('d') {
@@ -107,6 +112,7 @@ mod tests {
         assert_eq!(parse_duration_ms("-1").unwrap(), -1);
         assert!(parse_duration_ms("").is_err());
         assert!(parse_duration_ms("-5s").is_err());
+        assert!(parse_duration_ms("-500ms").is_err());
         assert!(parse_duration_ms("abc").is_err());
     }
 

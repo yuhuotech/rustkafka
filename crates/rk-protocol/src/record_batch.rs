@@ -155,7 +155,32 @@ fn parse_batch_header_inner(raw: &[u8], verify_crc: bool) -> RkResult<RecordBatc
             "record batch must have positive records_count, got {records_count}"
         )));
     }
-    let _ = CompressionType::from_attributes(attributes)?;
+    if last_offset_delta < 0 {
+        return Err(RkError::CorruptData(format!(
+            "record batch must have non-negative last_offset_delta, got {last_offset_delta}"
+        )));
+    }
+    if base_offset
+        .checked_add(i64::from(last_offset_delta))
+        .and_then(|last| last.checked_add(1))
+        .is_none()
+    {
+        return Err(RkError::CorruptData(format!(
+            "record batch offset overflow: base={base_offset}, last_offset_delta={last_offset_delta}"
+        )));
+    }
+    let payload_len = total_len - RECORD_BATCH_HEADER_LEN;
+    if payload_len == 0 {
+        return Err(RkError::CorruptData(
+            "record batch has positive records_count but empty payload".into(),
+        ));
+    }
+    let codec = CompressionType::from_attributes(attributes)?;
+    if codec == CompressionType::None && (records_count as usize) > payload_len {
+        return Err(RkError::CorruptData(format!(
+            "uncompressed record batch claims {records_count} records in {payload_len} bytes"
+        )));
+    }
 
     Ok(RecordBatchHeader {
         base_offset,
@@ -543,8 +568,12 @@ pub fn downconvert_v2_to_legacy(v2_frame: &[u8], target_magic: i8) -> RkResult<B
     let legacy_msgs: Vec<LegacyMessage> = records
         .into_iter()
         .map(|rec| LegacyMessage {
-            offset: hdr.base_offset + i64::from(rec.offset_delta),
-            timestamp: hdr.base_timestamp + rec.timestamp_delta,
+            offset: hdr.base_offset.saturating_add(i64::from(rec.offset_delta)),
+            timestamp: if hdr.is_log_append_time() {
+                hdr.max_timestamp
+            } else {
+                hdr.base_timestamp.saturating_add(rec.timestamp_delta)
+            },
             key: rec.key,
             value: rec.value,
         })
@@ -557,6 +586,7 @@ pub struct RecordBatchBuilder {
     pub base_offset: Offset,
     pub partition_leader_epoch: LeaderEpoch,
     pub compression: CompressionType,
+    pub is_log_append_time: bool,
     pub base_timestamp: TimestampMs,
     pub producer_id: ProducerId,
     pub producer_epoch: ProducerEpoch,
@@ -572,6 +602,7 @@ impl RecordBatchBuilder {
             base_offset,
             partition_leader_epoch: NO_EPOCH,
             compression: CompressionType::None,
+            is_log_append_time: false,
             base_timestamp,
             producer_id: NO_PRODUCER_ID,
             producer_epoch: NO_PRODUCER_EPOCH,
@@ -609,7 +640,7 @@ impl RecordBatchBuilder {
         let last_offset_delta = self.records.last().map(|r| r.offset_delta).unwrap_or(0);
 
         for rec in &self.records {
-            max_ts = max_ts.max(self.base_timestamp + rec.timestamp_delta);
+            max_ts = max_ts.max(self.base_timestamp.saturating_add(rec.timestamp_delta));
             let mut rbuf = BytesMut::new();
             rbuf.put_i8(0); // attributes
             write_varlong(&mut rbuf, rec.timestamp_delta);
@@ -646,6 +677,9 @@ impl RecordBatchBuilder {
 
         let compressed_records = compress(self.compression, &raw_records)?;
         let mut attributes = (self.compression as i16) & 0x07;
+        if self.is_log_append_time {
+            attributes |= ATTR_TIMESTAMP_TYPE_MASK;
+        }
         if self.is_transactional {
             attributes |= ATTR_TRANSACTIONAL_MASK;
         }
@@ -653,7 +687,8 @@ impl RecordBatchBuilder {
             attributes |= ATTR_CONTROL_MASK;
         }
 
-        let batch_length = (RECORD_BATCH_HEADER_LEN - 12 + compressed_records.len()) as i32;
+        let batch_length = i32::try_from(RECORD_BATCH_HEADER_LEN - 12 + compressed_records.len())
+            .map_err(|_| RkError::Protocol("record batch exceeds i32::MAX bytes".into()))?;
         let mut out = BytesMut::with_capacity(12 + batch_length as usize);
         out.put_i64(self.base_offset);
         out.put_i32(batch_length);
@@ -682,9 +717,16 @@ pub fn decode_batch_records(raw: &[u8]) -> RkResult<(RecordBatchHeader, Vec<Reco
     let total_len = header.total_frame_len();
     let payload = &raw[RECORD_BATCH_HEADER_LEN..total_len];
     let mut plain = decompress(header.compression()?, payload)?;
-    let mut records = Vec::with_capacity(header.records_count as usize);
+    let count = header.records_count as usize;
+    if count > plain.remaining() {
+        return Err(RkError::CorruptData(format!(
+            "record batch claims {count} records but decompressed payload is only {} bytes",
+            plain.remaining()
+        )));
+    }
+    let mut records = Vec::with_capacity(count.min(4096));
 
-    for _ in 0..header.records_count {
+    for _ in 0..count {
         let rec_len = read_varint(&mut plain)?;
         if rec_len < 0 || (rec_len as usize) > plain.remaining() {
             return Err(RkError::CorruptData(format!(
@@ -744,6 +786,12 @@ pub fn decode_batch_records(raw: &[u8]) -> RkResult<(RecordBatchHeader, Vec<Reco
             };
             headers.push(RecordHeader { key: hk, value: hv });
         }
+        if !rbuf.is_empty() {
+            return Err(RkError::CorruptData(format!(
+                "trailing {} unparsed bytes inside record",
+                rbuf.remaining()
+            )));
+        }
         records.push(Record {
             offset_delta,
             timestamp_delta,
@@ -751,6 +799,13 @@ pub fn decode_batch_records(raw: &[u8]) -> RkResult<(RecordBatchHeader, Vec<Reco
             value,
             headers,
         });
+    }
+    if !plain.is_empty() {
+        return Err(RkError::CorruptData(format!(
+            "trailing {} unparsed bytes after {} records in batch",
+            plain.remaining(),
+            count
+        )));
     }
 
     Ok((header, records))
@@ -797,7 +852,11 @@ pub fn parse_control_batch_is_commit(raw: &[u8]) -> RkResult<Option<bool>> {
         return Err(RkError::CorruptData("short control record key".into()));
     }
     let control_type = i16::from_be_bytes([key[2], key[3]]);
-    Ok(Some(control_type == 1))
+    match control_type {
+        0 => Ok(Some(false)),
+        1 => Ok(Some(true)),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -963,5 +1022,62 @@ mod tests {
 
         // Zstd rejected for legacy MessageSet
         assert!(build_legacy_message_set(RECORD_BATCH_MAGIC_V1, CompressionType::Zstd, &msgs).is_err());
+    }
+
+    #[test]
+    fn malicious_batch_headers_and_log_append_time_downconvert() {
+        // 1. 61-byte header with 0 payload bytes and records_count = i32::MAX must fail before OOM
+        let mut fake = BytesMut::with_capacity(61);
+        fake.put_i64(0);
+        fake.put_i32(49); // batch_length = 49 (0 payload bytes)
+        fake.put_i32(0);
+        fake.put_i8(2);
+        fake.put_u32(0); // crc placeholder
+        fake.put_i16(0); // attributes
+        fake.put_i32(0); // last_offset_delta
+        fake.put_i64(1000);
+        fake.put_i64(1000);
+        fake.put_i64(-1);
+        fake.put_i16(-1);
+        fake.put_i32(-1);
+        fake.put_i32(i32::MAX);
+        let crc = crc32c::crc32c(&fake[21..]);
+        fake[17..21].copy_from_slice(&crc.to_be_bytes());
+        assert!(parse_batch_header(&fake).is_err());
+        assert!(decode_batch_records(&fake).is_err());
+
+        // 2. Negative last_offset_delta must be rejected
+        let mut b = RecordBatchBuilder::new(0, 1000);
+        b.push_record(Some(Bytes::from_static(b"k")), Some(Bytes::from_static(b"v")));
+        let mut raw = b.build().unwrap().to_vec();
+        raw[23..27].copy_from_slice(&(-5_i32).to_be_bytes());
+        let crc2 = crc32c::crc32c(&raw[21..]);
+        raw[17..21].copy_from_slice(&crc2.to_be_bytes());
+        assert!(parse_batch_header(&raw).is_err());
+
+        // 3. LogAppendTime downconversion must emit header max_timestamp, not base + delta
+        let mut b2 = RecordBatchBuilder::new(0, 1000);
+        b2.push_full_record(Record {
+            offset_delta: 0,
+            timestamp_delta: 500,
+            key: None,
+            value: Some(Bytes::from_static(b"v")),
+            headers: vec![],
+        });
+        let raw2 = b2.build().unwrap();
+        let (_, patched) = validate_and_patch_batch(&raw2, 10, 1, Some(99_999)).unwrap();
+        let legacy = downconvert_v2_to_legacy(&patched, RECORD_BATCH_MAGIC_V1).unwrap();
+        let (_, _, msgs) = decode_legacy_message_set(&legacy).unwrap();
+        assert_eq!(msgs[0].timestamp, 99_999);
+
+        // 4. Non-abort/non-commit control type (e.g. type 2) must return Ok(None), not Some(false)
+        let mut key = BytesMut::with_capacity(4);
+        key.put_i16(0);
+        key.put_i16(2); // LEADER_CHANGE
+        let mut cb = RecordBatchBuilder::new(0, 1000);
+        cb.is_control = true;
+        cb.push_record(Some(key.freeze()), Some(Bytes::from_static(b"\x00\x00")));
+        let ctrl_raw = cb.build().unwrap();
+        assert_eq!(parse_control_batch_is_commit(&ctrl_raw).unwrap(), None);
     }
 }

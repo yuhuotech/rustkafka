@@ -18,7 +18,7 @@ export const zhCN: Dictionary = {
     themeLight: '切换到浅色模式',
   },
   hero: {
-    badge: 'v0.1.7 已发布 · 100% Safe Rust · Apache-2.0 开源',
+    badge: 'v0.1.8 已发布 · 100% Safe Rust · Apache-2.0 开源',
     headlineLine1: '无缝兼容 Kafka 协议。',
     headlineAccent: '零 JVM，3 ms 极速启动。',
     subtitle:
@@ -148,10 +148,10 @@ export const zhCN: Dictionary = {
       cli:
         '10 毫秒启动原生 CLI，内置环境体检、主题与消费组运维、Quorum 巡检及内置压测工具，彻底告别慢速 Shell 脚本。',
     },
-    binariesTitle: '开箱即用的跨平台发布产物（v0.1.7）',
+    binariesTitle: '开箱即用的跨平台发布产物（v0.1.8）',
     binariesSub:
       'GitHub Releases 自动构建并附带 SHA256SUMS，覆盖 Linux glibc、零依赖静态 Linux musl（适合 Alpine/scratch 容器）、macOS 与 Windows。',
-    downloadBtn: '前往下载 v0.1.7',
+    downloadBtn: '前往下载 v0.1.8',
   },
   console: {
     eyebrow: '内置企业级管理面板',
@@ -310,10 +310,10 @@ export const zhCN: Dictionary = {
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + 远程 JWKS 热验签与 aud 校验', status: 'PASS' },
       { name: 'Kafka 4.4.0 KafkaShareConsumer', detail: 'KIP-932 v2 抢占/确认 + Share Offsets 管理 API (90–92)', status: 'PASS' },
     ],
-    maturityTitle: '透明公开的工程成熟度（v0.1.7）',
+    maturityTitle: '透明公开的工程成熟度（v0.1.8）',
     maturityDesc: '我们坚持“不虚标、不隐藏缺口”，在仓库中完整公开测试报告、生产替换审核与复审整改记录。',
     maturityDone:
-      'v0.1.7 已闭环：审核与复审全部本地 P0/P1 缺陷、Apache Kafka 4.4.0 默认监听端 77/77 全协议对齐并通过官方 kafka-clients 4.4.0 实测（8/8 客户端栈与 95 项工作区测试全通过）、双集群蓝绿迁移/校验/回滚工具与 RPO=0 演练，以及 3 节点 RF=3 acks=all 双 SIGKILL 崩溃恢复框架与本地演练。',
+      'v0.1.8 已闭环：全仓企业级生产部署、7×24 长稳与 Kafka 3.9–4.4.0 协议深度审核与全量整改（28 项 P0 阻断及全部 P1/P2 加固闭环，覆盖死锁/Slowloris/解压炸弹/存储与 JBOD 耐久性/OpenRaft WAL/ISR 与 KIP-101/KIP-227/KIP-848/KIP-932/KIP-1071/全链路安全与配额/Web 控制台 XSS/CLI TLS+SASL/CI 与运维脚本），8/8 外部客户端栈与 115 项工作区测试全通过，安全持久化、蓝绿 RPO=0 回滚与 3 节点 RF=3 双 SIGKILL 演练全通过。',
     maturityNext:
       '唯一剩余非本地硬件签收项：在独立 3 台物理 Linux 故障域主机运行仓库内置压测脚本（--mode external --duration-secs 259200）完成 24–72 小时容量长稳与真实物理断电验证（OpenRaft 不支持原位混入 Apache KRaft Quorum，迁移统一走蓝绿双集群方案）。',
     readReview: '查看生产替换审核报告',
@@ -321,7 +321,7 @@ export const zhCN: Dictionary = {
   footer: {
     ctaTitle: '3 毫秒，开启零 JVM 事件流之旅。',
     ctaSub: '直接下载 Linux / macOS / Windows 单一静态二进制，或通过 Cargo 从源码编译体验。',
-    ctaDownload: '下载 v0.1.7 发行版',
+    ctaDownload: '下载 v0.1.8 发行版',
     ctaStar: '访问 GitHub 仓库',
     tagline: '100% Safe Rust 打造的 Kafka 协议兼容分布式事件流平台。零 JVM、单二进制、内置 Web 控制台。',
     docsHeading: '技术文档',
@@ -330,7 +330,7 @@ export const zhCN: Dictionary = {
     linkOps: '部署与高可用指南',
     linkTesting: '测试与性能验证报告',
     linkReview: '生产替换审核报告',
-    linkReleases: 'GitHub Releases (v0.1.7)',
+    linkReleases: 'GitHub Releases (v0.1.8)',
     linkIssues: 'Issues 与讨论',
     linkLicense: 'Apache-2.0 开源协议',
     copyright: 'RustKafka · 基于 Apache License 2.0 开源',

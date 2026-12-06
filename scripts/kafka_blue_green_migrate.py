@@ -298,6 +298,7 @@ def cmd_mirror_data(args: argparse.Namespace) -> int:
         {
             "group.id": f"rk-bg-mirror-{uuid.uuid4().hex[:8]}",
             "enable.auto.commit": False,
+            "enable.partition.eof": True,
             "auto.offset.reset": "earliest",
             "isolation.level": args.isolation_level,
         }
@@ -353,21 +354,26 @@ def cmd_mirror_data(args: argparse.Namespace) -> int:
                     return _cb
 
                 idle_since = time.monotonic()
+                reached_eof = False
                 while last_src_offset + 1 < high:
                     msg = consumer.poll(0.2)
                     if msg is None:
-                        # A transactional commit/abort marker can sit at high - 1 so
-                        # read_committed will legitimately see no user record at high - 1.
                         if time.monotonic() - idle_since >= args.max_idle_secs:
                             break
                         continue
                     if msg.error():
                         if msg.error().code() == KafkaError._PARTITION_EOF:
+                            reached_eof = True
                             break
                         raise RuntimeError(f"Consume error on {tp_key}: {msg.error()}")
+                    if msg.topic() != topic or msg.partition() != part:
+                        raise RuntimeError(
+                            f"Unexpected record from {msg.topic()}:{msg.partition()} while mirroring {tp_key}"
+                        )
 
                     src_off = int(msg.offset())
                     if src_off >= high:
+                        reached_eof = True
                         break
                     idle_since = time.monotonic()
                     key = msg.key()
@@ -403,6 +409,11 @@ def cmd_mirror_data(args: argparse.Namespace) -> int:
                     raise RuntimeError(f"Timed out flushing {remaining} records for {tp_key}")
                 if delivery_errors:
                     raise RuntimeError(f"Delivery errors during mirror: {delivery_errors[:5]}")
+                if not reached_eof and last_src_offset + 1 < high:
+                    raise RuntimeError(
+                        f"Mirror stalled on {tp_key} at offset {last_src_offset} before watermark {high} "
+                        f"without receiving PARTITION_EOF; refusing to advance checkpoint and skip records"
+                    )
 
                 total_copied += copied
                 next_off = high
@@ -456,11 +467,14 @@ def translate_offset(
     # highest mapped source offset < src_committed.
     if str(src_committed) in mapping:
         return int(mapping[str(src_committed)])
-    prev_keys = [int(k) for k in mapping.keys() if int(k) < src_committed]
+    mapped_src = sorted(int(k) for k in mapping.keys())
+    prev_keys = [k for k in mapped_src if k < src_committed]
     if prev_keys:
-        best_prev = max(prev_keys)
+        best_prev = prev_keys[-1]
         return int(mapping[str(best_prev)]) + 1
-    return src_committed
+    # src_committed precedes the earliest mirrored source offset (e.g. retention-trimmed low > 0):
+    # clamp to the earliest mirrored destination offset so consumers never jump past target LEO.
+    return int(mapping[str(mapped_src[0])])
 
 
 def cmd_init_reverse_checkpoint(args: argparse.Namespace) -> int:
@@ -517,6 +531,7 @@ def cmd_sync_offsets(args: argparse.Namespace) -> int:
             and not g.group_id.startswith("rk-bg-verify-")
         )
 
+    explicit = {t.strip() for t in args.topics.split(",") if t.strip()} if args.topics else None
     synced: Dict[str, Dict[str, int]] = {}
     for gid in group_ids:
         futs = src_admin.list_consumer_group_offsets(
@@ -528,7 +543,10 @@ def cmd_sync_offsets(args: argparse.Namespace) -> int:
         for tp in cg_tp.topic_partitions:
             if tp.offset < 0:
                 continue
-            if not is_user_topic(tp.topic):
+            if explicit is not None:
+                if tp.topic not in explicit:
+                    continue
+            elif not is_user_topic(tp.topic):
                 continue
             tp_key = f"{tp.topic}:{tp.partition}"
             dst_off = translate_offset(tp_key, int(tp.offset), offset_map)
@@ -567,6 +585,7 @@ def digest_cluster_topics(
         {
             "group.id": f"rk-bg-verify-{uuid.uuid4().hex[:8]}",
             "enable.auto.commit": False,
+            "enable.partition.eof": True,
             "auto.offset.reset": "earliest",
             "isolation.level": isolation_level,
         }
@@ -594,6 +613,10 @@ def digest_cluster_topics(
                             if msg.error().code() == KafkaError._PARTITION_EOF:
                                 break
                             raise RuntimeError(f"Verify consume error on {tp_key}: {msg.error()}")
+                        if msg.topic() != topic or msg.partition() != part:
+                            raise RuntimeError(
+                                f"Verify received record from {msg.topic()}:{msg.partition()} while scanning {tp_key}"
+                            )
                         off = int(msg.offset())
                         if off >= high:
                             break
@@ -705,7 +728,12 @@ def cmd_verify_parity(args: argparse.Namespace) -> int:
             d_map = {f"{tp.topic}:{tp.partition}": int(tp.offset) for tp in d_cg.topic_partitions}
             checked = 0
             for tp in s_cg.topic_partitions:
-                if tp.offset < 0 or not is_user_topic(tp.topic):
+                if tp.offset < 0:
+                    continue
+                if explicit is not None:
+                    if tp.topic not in explicit:
+                        continue
+                elif not is_user_topic(tp.topic):
                     continue
                 tp_key = f"{tp.topic}:{tp.partition}"
                 expected_off = translate_offset(tp_key, int(tp.offset), offset_map)

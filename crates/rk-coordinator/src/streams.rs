@@ -5,6 +5,10 @@ use rk_metadata::ClusterMetadata;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn next_positive_i32(v: i32) -> i32 {
+    if !(0..i32::MAX).contains(&v) { 1 } else { v + 1 }
+}
+
 /// Endpoint advertised by a KIP-1071 Streams member for interactive queries.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct StreamsEndpoint {
@@ -96,6 +100,8 @@ pub struct StreamsMember {
     pub task_end_offsets: Vec<StreamsTaskOffset>,
     pub assignment: StreamsAssignment,
     pub target_assignment: StreamsAssignment,
+    #[serde(default)]
+    pub reported_owned_active_tasks: Option<BTreeSet<(String, PartitionId)>>,
     pub last_heartbeat_ms: TimestampMs,
 }
 
@@ -155,6 +161,7 @@ pub struct StreamsHeartbeatInput {
     pub client_tags: Option<BTreeMap<String, String>>,
     pub task_offsets: Option<Vec<StreamsTaskOffset>>,
     pub task_end_offsets: Option<Vec<StreamsTaskOffset>>,
+    pub owned_active_tasks: Option<BTreeMap<String, Vec<PartitionId>>>,
     pub shutdown_application: bool,
     pub client_id: String,
     pub client_host: String,
@@ -211,7 +218,7 @@ impl StreamsGroupCoordinator {
             if let Some(group) = self.groups.get_mut(&input.group_id) {
                 let removed = group.members.remove(&input.member_id).is_some();
                 if removed {
-                    group.group_epoch += 1;
+                    group.group_epoch = next_positive_i32(group.group_epoch);
                     Self::recompute_assignments(group, meta);
                 }
             }
@@ -271,6 +278,17 @@ impl StreamsGroupCoordinator {
                     );
                 }
                 Some(cur) if cur.epoch == topo.epoch && cur == &topo => {}
+                Some(cur) if cur.epoch == topo.epoch => {
+                    return StreamsHeartbeatOutput::err(
+                        ErrorCode::StreamsInvalidTopology,
+                        format!(
+                            "conflicting topology definition submitted at unchanged epoch {}",
+                            topo.epoch
+                        ),
+                        input.member_id,
+                        input.member_epoch,
+                    );
+                }
                 _ => {
                     group.topology = Some(topo);
                     group.topology_description = None;
@@ -291,10 +309,13 @@ impl StreamsGroupCoordinator {
             // Fresh join with existing member id resets member cleanly
         } else if !is_new {
             let cur_ep = group.members[&member_id].member_epoch;
-            if input.member_epoch > cur_ep {
+            if input.member_epoch != cur_ep {
                 return StreamsHeartbeatOutput::err(
                     ErrorCode::FencedMemberEpoch,
-                    format!("member epoch {} exceeds coordinator epoch {cur_ep}", input.member_epoch),
+                    format!(
+                        "member epoch {} does not match coordinator epoch {cur_ep}",
+                        input.member_epoch
+                    ),
                     member_id,
                     cur_ep,
                 );
@@ -307,6 +328,17 @@ impl StreamsGroupCoordinator {
                 input.member_epoch,
             );
         }
+
+        let reported_owned_set: Option<BTreeSet<(String, PartitionId)>> =
+            input.owned_active_tasks.map(|map| {
+                let mut set = BTreeSet::new();
+                for (stid, pids) in map {
+                    for p in pids {
+                        set.insert((stid.clone(), p));
+                    }
+                }
+                set
+            });
 
         let topo_epoch = group.topology.as_ref().map_or(0, |t| t.epoch);
         let endpoint_changed = match group.members.get(&member_id) {
@@ -334,11 +366,15 @@ impl StreamsGroupCoordinator {
             task_end_offsets: Vec::new(),
             assignment: StreamsAssignment::default(),
             target_assignment: StreamsAssignment::default(),
+            reported_owned_active_tasks: reported_owned_set.clone(),
             last_heartbeat_ms: input.now_ms,
         });
 
         member.last_heartbeat_ms = input.now_ms;
         member.topology_epoch = topo_epoch;
+        if let Some(owned) = reported_owned_set {
+            member.reported_owned_active_tasks = Some(owned);
+        }
         if let Some(inst) = input.instance_id {
             member.instance_id = Some(inst);
         }
@@ -362,20 +398,47 @@ impl StreamsGroupCoordinator {
         }
 
         if is_new || topology_changed {
-            group.group_epoch += 1;
+            group.group_epoch = next_positive_i32(group.group_epoch);
             Self::recompute_assignments(group, meta);
         }
         if is_new || topology_changed || endpoint_changed {
-            group.endpoint_information_epoch += 1;
+            group.endpoint_information_epoch = next_positive_i32(group.endpoint_information_epoch);
         }
 
-        let out_epoch = group.group_epoch;
-        let out_assignment = if let Some(m) = group.members.get_mut(&member_id) {
-            m.member_epoch = out_epoch;
-            m.assignment = m.target_assignment.clone();
-            Some(m.assignment.clone())
+        // Cooperative task handoff: hold back active tasks still reported as owned by another member
+        let held_by_others: BTreeSet<(String, PartitionId)> = group
+            .members
+            .iter()
+            .filter(|(mid, _)| mid.as_str() != member_id.as_str())
+            .flat_map(|(_, m)| {
+                m.reported_owned_active_tasks
+                    .iter()
+                    .flat_map(|s| s.iter().cloned())
+            })
+            .collect();
+
+        let target_epoch = group.group_epoch;
+        let (out_epoch, out_assignment) = if let Some(m) = group.members.get_mut(&member_id) {
+            let mut granted = m.target_assignment.clone();
+            let mut pending_handoff = false;
+            for (stid, pids) in &mut granted.active_tasks {
+                pids.retain(|&p| {
+                    if held_by_others.contains(&(stid.clone(), p)) {
+                        pending_handoff = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            granted.active_tasks.retain(|_, pids| !pids.is_empty());
+            m.assignment = granted.clone();
+            if !pending_handoff {
+                m.member_epoch = target_epoch;
+            }
+            (m.member_epoch, Some(granted))
         } else {
-            None
+            (target_epoch, None)
         };
 
         let mut statuses = Vec::new();
@@ -484,14 +547,66 @@ impl StreamsGroupCoordinator {
         self.groups.get(group_id)
     }
 
+    /// Expires crashed KIP-1071 Streams members past `session_timeout_ms` and reassigns their tasks.
+    pub fn expire_timed_out_members(
+        &mut self,
+        now_ms: TimestampMs,
+        meta: &ClusterMetadata,
+        session_timeout_ms: i64,
+    ) -> usize {
+        let default_timeout = session_timeout_ms.max(1_000);
+        let mut total = 0usize;
+        for group in self.groups.values_mut() {
+            let dead: Vec<String> = group
+                .members
+                .iter()
+                .filter(|(_, m)| {
+                    let limit = if m.rebalance_timeout_ms > 0 {
+                        i64::from(m.rebalance_timeout_ms).clamp(1_000, default_timeout)
+                    } else {
+                        default_timeout
+                    };
+                    now_ms.saturating_sub(m.last_heartbeat_ms) > limit
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            if !dead.is_empty() {
+                for mid in &dead {
+                    group.members.remove(mid);
+                }
+                group.group_epoch = next_positive_i32(group.group_epoch);
+                group.endpoint_information_epoch =
+                    next_positive_i32(group.endpoint_information_epoch);
+                Self::recompute_assignments(group, meta);
+                total += dead.len();
+            }
+        }
+        total
+    }
+
     pub fn import_group(&mut self, group: StreamsGroup) {
         let should_load = match self.groups.get(&group.group_id) {
             None => true,
-            Some(cur) => group.group_epoch > cur.group_epoch,
+            Some(cur) => {
+                group.group_epoch > cur.group_epoch
+                    || (group.group_epoch == cur.group_epoch
+                        && (group.endpoint_information_epoch > cur.endpoint_information_epoch
+                            || (group.topology_description.is_some()
+                                && cur.topology_description.is_none())))
+            }
         };
         if should_load {
             self.groups.insert(group.group_id.clone(), group);
         }
+    }
+
+    /// Reconciles local Streams groups with Raft-replicated state including deletions.
+    pub fn sync_replicated_groups(&mut self, replicated: &BTreeMap<String, StreamsGroup>) {
+        for group in replicated.values() {
+            self.import_group(group.clone());
+        }
+        self.groups
+            .retain(|gid, g| replicated.contains_key(gid) || !g.members.is_empty());
     }
 
     fn recompute_assignments(group: &mut StreamsGroup, meta: &ClusterMetadata) {

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: ["main"]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -27,6 +30,14 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
+      - name: Setup Go for Kafka Go client compatibility suites
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Setup Node.js for KafkaJS compatibility suite
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Run Clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run full workspace unit, persistence, failover & security tests

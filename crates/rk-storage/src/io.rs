@@ -133,6 +133,13 @@ pub struct PosixIo {
     writers: DashMap<PathBuf, Arc<Mutex<CachedWriter>>>,
     readers: DashMap<PathBuf, CachedReader>,
     read_pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Monotonic generation bumped on every `invalidate`/`clear_fd_caches` so concurrent
+    /// `File::open` calls cannot re-insert an unlinked pre-compaction inode into the cache.
+    invalidation_gen: AtomicU64,
+    /// Monotonic touch sequence used for approximate LRU eviction of open FDs.
+    touch_seq: AtomicU64,
+    writer_lru: DashMap<PathBuf, u64>,
+    reader_lru: DashMap<PathBuf, u64>,
 }
 
 impl PosixIo {
@@ -157,31 +164,54 @@ impl PosixIo {
     }
 
     fn invalidate(&self, path: &Path) {
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
         self.writers.remove(path);
         self.readers.remove(path);
+        self.writer_lru.remove(path);
+        self.reader_lru.remove(path);
     }
 
     fn clear_fd_caches(&self) {
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
         self.writers.clear();
         self.readers.clear();
+        self.writer_lru.clear();
+        self.reader_lru.clear();
+    }
+
+    fn evict_oldest(
+        cache_keys: Vec<(PathBuf, u64)>,
+        count: usize,
+        remove_fn: impl Fn(&PathBuf),
+    ) {
+        let mut sorted = cache_keys;
+        sorted.sort_unstable_by_key(|(_, seq)| *seq);
+        for (k, _) in sorted.into_iter().take(count) {
+            remove_fn(&k);
+        }
     }
 
     fn get_or_open_writer(&self, path: &Path) -> RkResult<Arc<Mutex<CachedWriter>>> {
         if let Some(w) = self.writers.get(path) {
+            let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
+            self.writer_lru.insert(path.to_path_buf(), seq);
             return Ok(Arc::clone(w.value()));
         }
         if self.writers.len() >= MAX_CACHED_FDS {
-            // Bounded eviction keeps FD count strictly controlled under high partition counts
-            let evict: Vec<PathBuf> = self
+            let keys: Vec<(PathBuf, u64)> = self
                 .writers
                 .iter()
-                .take(MAX_CACHED_FDS / 2)
-                .map(|e| e.key().clone())
+                .map(|e| {
+                    let s = self.writer_lru.get(e.key()).map(|v| *v.value()).unwrap_or(0);
+                    (e.key().clone(), s)
+                })
                 .collect();
-            for k in evict {
-                self.writers.remove(&k);
-            }
+            Self::evict_oldest(keys, MAX_CACHED_FDS / 2, |k| {
+                self.writers.remove(k);
+                self.writer_lru.remove(k);
+            });
         }
+        let gen_before = self.invalidation_gen.load(Ordering::Acquire);
         let file = match OpenOptions::new().create(true).append(true).open(path) {
             Ok(f) => f,
             Err(err) if matches!(err.raw_os_error(), Some(23 | 24)) => {
@@ -195,6 +225,13 @@ impl PosixIo {
             file: Arc::new(file),
             len,
         }));
+        if self.invalidation_gen.load(Ordering::Acquire) != gen_before {
+            // A concurrent rename/truncate/remove invalidated caches while opening; return
+            // the freshly opened handle without caching a potentially stale inode.
+            return Ok(entry);
+        }
+        let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
+        self.writer_lru.insert(path.to_path_buf(), seq);
         let arc = self
             .writers
             .entry(path.to_path_buf())
@@ -204,19 +241,25 @@ impl PosixIo {
 
     fn get_or_open_reader(&self, path: &Path) -> RkResult<CachedReader> {
         if let Some(r) = self.readers.get(path) {
+            let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
+            self.reader_lru.insert(path.to_path_buf(), seq);
             return Ok(Arc::clone(r.value()));
         }
         if self.readers.len() >= MAX_CACHED_FDS {
-            let evict: Vec<PathBuf> = self
+            let keys: Vec<(PathBuf, u64)> = self
                 .readers
                 .iter()
-                .take(MAX_CACHED_FDS / 2)
-                .map(|e| e.key().clone())
+                .map(|e| {
+                    let s = self.reader_lru.get(e.key()).map(|v| *v.value()).unwrap_or(0);
+                    (e.key().clone(), s)
+                })
                 .collect();
-            for k in evict {
-                self.readers.remove(&k);
-            }
+            Self::evict_oldest(keys, MAX_CACHED_FDS / 2, |k| {
+                self.readers.remove(k);
+                self.reader_lru.remove(k);
+            });
         }
+        let gen_before = self.invalidation_gen.load(Ordering::Acquire);
         let file = match File::open(path) {
             Ok(f) => f,
             Err(err) if matches!(err.raw_os_error(), Some(23 | 24)) => {
@@ -229,6 +272,11 @@ impl PosixIo {
         let entry = Arc::new(file);
         #[cfg(not(unix))]
         let entry = Arc::new(Mutex::new(file));
+        if self.invalidation_gen.load(Ordering::Acquire) != gen_before {
+            return Ok(entry);
+        }
+        let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
+        self.reader_lru.insert(path.to_path_buf(), seq);
         let arc = self
             .readers
             .entry(path.to_path_buf())

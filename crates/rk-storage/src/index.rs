@@ -100,8 +100,12 @@ impl OffsetIndex {
     }
 
     pub fn truncate_to(&mut self, offset: Offset) {
-        let rel = offset.saturating_sub(self.base_offset).max(0) as u32;
+        let rel = u32::try_from(offset.saturating_sub(self.base_offset).max(0)).unwrap_or(u32::MAX);
         self.entries.retain(|e| e.relative_offset < rel);
+    }
+
+    pub fn last_entry(&self) -> Option<OffsetIndexEntry> {
+        self.entries.last().copied()
     }
 
     pub fn encode_all(&self) -> Vec<u8> {
@@ -193,6 +197,17 @@ impl TimeIndex {
             .map(|e| (e.timestamp, self.base_offset + i64::from(e.relative_offset)))
     }
 
+    /// Returns the largest indexed offset strictly BEFORE the first entry with `timestamp >= target_ts`,
+    /// or `base_offset` if none precedes it. Scanning forward from this floor ensures sparse unindexed
+    /// batches between index entries are never skipped.
+    pub fn lookup_floor(&self, target_ts: TimestampMs) -> Offset {
+        let idx = self.entries.partition_point(|e| e.timestamp < target_ts);
+        match idx.checked_sub(1).and_then(|i| self.entries.get(i)) {
+            Some(prev) => self.base_offset + i64::from(prev.relative_offset),
+            None => self.base_offset,
+        }
+    }
+
     pub fn max_timestamp(&self) -> Option<(TimestampMs, Offset)> {
         self.entries
             .last()
@@ -209,7 +224,7 @@ impl TimeIndex {
     }
 
     pub fn truncate_to(&mut self, offset: Offset) {
-        let rel = offset.saturating_sub(self.base_offset).max(0) as u32;
+        let rel = u32::try_from(offset.saturating_sub(self.base_offset).max(0)).unwrap_or(u32::MAX);
         self.entries.retain(|e| e.relative_offset < rel);
     }
 }
@@ -277,6 +292,17 @@ impl TxnIndex {
     pub fn truncate_to(&mut self, offset: Offset, path: &Path, io: &dyn StorageIo) -> RkResult<()> {
         self.entries.retain(|t| t.last_offset < offset);
         if io.exists(path) {
+            let bytes = serde_json::to_vec(&self.entries)
+                .map_err(|e| RkError::Internal(format!("serialize txnindex: {e}")))?;
+            io.write_atomic_durable(path, &bytes)?;
+        }
+        Ok(())
+    }
+
+    pub fn prune_below(&mut self, min_offset: Offset, path: &Path, io: &dyn StorageIo) -> RkResult<()> {
+        let prev_len = self.entries.len();
+        self.entries.retain(|t| t.last_offset >= min_offset);
+        if self.entries.len() != prev_len && io.exists(path) {
             let bytes = serde_json::to_vec(&self.entries)
                 .map_err(|e| RkError::Internal(format!("serialize txnindex: {e}")))?;
             io.write_atomic_durable(path, &bytes)?;
@@ -363,9 +389,13 @@ impl LeaderEpochIndex {
         self.entries.last().map(|e| e.epoch)
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub fn persist(&self, path: &Path, io: &dyn StorageIo) -> RkResult<()> {
         let bytes = serde_json::to_vec(&self.entries)
             .map_err(|e| RkError::Internal(format!("serialize epoch checkpoint: {e}")))?;
-        io.write_all_overwrite(path, &bytes)
+        io.write_atomic_durable(path, &bytes)
     }
 }

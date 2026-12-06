@@ -19,6 +19,7 @@ Supports two execution modes:
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import json
 import os
@@ -36,6 +37,63 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from confluent_kafka import Consumer, KafkaError, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
+
+
+class IntervalSet:
+    """Memory-bounded sorted disjoint inclusive integer interval set [lo, hi].
+
+    Keeps O(1) memory across 72-hour soak runs with hundreds of millions of
+    mostly-contiguous sequence numbers instead of O(N) Python `set[int]`.
+    """
+
+    def __init__(self) -> None:
+        self._starts: List[int] = []
+        self._ends: List[int] = []
+        self._count: int = 0
+
+    def add(self, value: int) -> None:
+        idx = bisect.bisect_right(self._starts, value)
+        # Check if already covered by preceding interval
+        if idx > 0 and self._ends[idx - 1] >= value:
+            return
+        merge_left = idx > 0 and self._ends[idx - 1] + 1 == value
+        merge_right = idx < len(self._starts) and self._starts[idx] - 1 == value
+        if merge_left and merge_right:
+            self._ends[idx - 1] = self._ends[idx]
+            del self._starts[idx]
+            del self._ends[idx]
+        elif merge_left:
+            self._ends[idx - 1] = value
+        elif merge_right:
+            self._starts[idx] = value
+        else:
+            self._starts.insert(idx, value)
+            self._ends.insert(idx, value)
+        self._count += 1
+
+    def __len__(self) -> int:
+        return self._count
+
+    def count_missing_from(self, other: "IntervalSet") -> int:
+        """Returns number of integers in `self` that are NOT present in `other`."""
+        missing = 0
+        j = 0
+        other_len = len(other._starts)
+        for lo, hi in zip(self._starts, self._ends):
+            cur = lo
+            while j < other_len and other._ends[j] < cur:
+                j += 1
+            k = j
+            while k < other_len and other._starts[k] <= hi:
+                if other._starts[k] > cur:
+                    missing += other._starts[k] - cur
+                cur = max(cur, other._ends[k] + 1)
+                if cur > hi:
+                    break
+                k += 1
+            if cur <= hi:
+                missing += hi - cur + 1
+        return missing
 
 
 def http_get_json(url: str, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
@@ -171,6 +229,13 @@ replica_lag_time_max_ms = 2500
                 os.kill(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
         n["proc"] = None
+        lf = n.get("log_f")
+        if lf:
+            try:
+                lf.close()
+            except Exception:
+                pass
+            n["log_f"] = None
 
     def current_controller_leader(self) -> Optional[int]:
         for nid in (1, 2, 3):
@@ -294,12 +359,12 @@ def run_soak(args: argparse.Namespace) -> int:
         lock = threading.Lock()
         stop_evt = threading.Event()
 
-        confirmed_stream_seqs: Dict[int, Set[int]] = {p: set() for p in range(stream_parts)}
+        confirmed_stream_seqs: Dict[int, IntervalSet] = {p: IntervalSet() for p in range(stream_parts)}
         stream_failed_deliveries = 0
         stream_latencies_ms: List[float] = []
 
-        eos_committed_seqs: Set[int] = set()
-        eos_aborted_seqs: Set[int] = set()
+        eos_committed_seqs = IntervalSet()
+        eos_aborted_seqs = IntervalSet()
         eos_transient_retries = 0
 
         compact_latest: Dict[str, int] = {}
@@ -456,13 +521,18 @@ def run_soak(args: argparse.Namespace) -> int:
 
                         return _cb
 
-                    prod.produce(
-                        topic_compact,
-                        partition=part,
-                        key=key_s.encode("ascii"),
-                        value=str(v).encode("ascii"),
-                        on_delivery=_make_cb(key_s, v),
-                    )
+                    while not stop_evt.is_set():
+                        try:
+                            prod.produce(
+                                topic_compact,
+                                partition=part,
+                                key=key_s.encode("ascii"),
+                                value=str(v).encode("ascii"),
+                                on_delivery=_make_cb(key_s, v),
+                            )
+                            break
+                        except BufferError:
+                            prod.poll(0.1)
                     prod.poll(0)
                     ver += 1
                     time.sleep(0.01)
@@ -583,10 +653,26 @@ def run_soak(args: argparse.Namespace) -> int:
                     c_eos_ab = len(eos_aborted_seqs)
                     c_comp = len(compact_latest)
                 leader = cluster.current_controller_leader() if cluster else None
-                rss = [
-                    rss_mb_for_pid(cluster.nodes[nid]["proc"].pid if cluster and cluster.nodes[nid]["proc"] else None)
-                    for nid in (1, 2, 3)
-                ]
+                if leader is None and http_urls:
+                    for u in http_urls:
+                        ready = http_get_json(f"{u.rstrip('/')}/readyz", timeout=1.0)
+                        if ready and ready.get("controller_leader"):
+                            leader = int(ready["controller_leader"])
+                            break
+                if cluster is not None:
+                    rss = [
+                        rss_mb_for_pid(cluster.nodes[nid]["proc"].pid if cluster.nodes[nid]["proc"] else None)
+                        for nid in (1, 2, 3)
+                    ]
+                else:
+                    rss = []
+                    for idx in range(3):
+                        mb = 0.0
+                        if idx < len(http_urls):
+                            ov = http_get_json(f"{http_urls[idx].rstrip('/')}/api/v1/overview", timeout=1.0)
+                            if ov and isinstance(ov.get("metrics"), dict):
+                                mb = round(float(ov["metrics"].get("memory_allocated_bytes", 0)) / (1024.0 * 1024.0), 2)
+                        rss.append(mb)
                 writer.writerow([elapsed, c_stream, c_eos_ok, c_eos_ab, c_comp, leader, rss[0], rss[1], rss[2]])
                 cf.flush()
                 time.sleep(1.0)
@@ -606,7 +692,7 @@ def run_soak(args: argparse.Namespace) -> int:
         print(">>> [Verify] Scanning all 3 topics independently against client-confirmed ledgers...")
 
         # 1. Verify stream topic (0 lost confirmed messages, 0 CRC corruptions)
-        observed_stream: Dict[int, Set[int]] = {p: set() for p in range(stream_parts)}
+        observed_stream: Dict[int, IntervalSet] = {p: IntervalSet() for p in range(stream_parts)}
         stream_corrupted = 0
         stream_scanned = 0
         cons_stream = Consumer(
@@ -614,6 +700,7 @@ def run_soak(args: argparse.Namespace) -> int:
                 "bootstrap.servers": bootstrap,
                 "group.id": f"soak-verify-stream-{run_id}",
                 "enable.auto.commit": False,
+                "enable.partition.eof": True,
                 "auto.offset.reset": "earliest",
             }
         )
@@ -650,17 +737,17 @@ def run_soak(args: argparse.Namespace) -> int:
 
         lost_confirmed = 0
         for p in range(stream_parts):
-            missing = confirmed_stream_seqs[p] - observed_stream[p]
-            lost_confirmed += len(missing)
+            lost_confirmed += confirmed_stream_seqs[p].count_missing_from(observed_stream[p])
 
         # 2. Verify EOS topic with isolation.level=read_committed
-        observed_eos_committed: Set[int] = set()
+        observed_eos_committed = IntervalSet()
         leaked_eos_aborted: Set[int] = set()
         cons_eos = Consumer(
             {
                 "bootstrap.servers": bootstrap,
                 "group.id": f"soak-verify-eos-{run_id}",
                 "enable.auto.commit": False,
+                "enable.partition.eof": True,
                 "auto.offset.reset": "earliest",
                 "isolation.level": "read_committed",
             }
@@ -696,7 +783,7 @@ def run_soak(args: argparse.Namespace) -> int:
         finally:
             cons_eos.close()
 
-        eos_missing_committed = len(eos_committed_seqs - observed_eos_committed)
+        eos_missing_committed = eos_committed_seqs.count_missing_from(observed_eos_committed)
         eos_leaked_aborted = len(leaked_eos_aborted)
 
         # 3. Verify Compacted topic (every key's latest observed version >= latest client-acked version)
@@ -706,6 +793,7 @@ def run_soak(args: argparse.Namespace) -> int:
                 "bootstrap.servers": bootstrap,
                 "group.id": f"soak-verify-compact-{run_id}",
                 "enable.auto.commit": False,
+                "enable.partition.eof": True,
                 "auto.offset.reset": "earliest",
             }
         )

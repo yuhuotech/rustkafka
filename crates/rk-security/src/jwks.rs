@@ -12,7 +12,6 @@ use hmac::{Hmac, Mac};
 use parking_lot::RwLock;
 use rk_common::{ErrorCode, RkError, RkResult, TimestampMs};
 use rk_config::SecurityConfig;
-use rustls::pki_types::ServerName;
 use serde::Deserialize;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -20,7 +19,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use crate::tls::resolve_tls_server_name;
+
 type HmacSha256 = Hmac<Sha256>;
+const MAX_JWKS_RESPONSE_BYTES: usize = 1024 * 1024; // 1 MiB cap for remote JWKS HTTP responses
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct JwkSet {
@@ -58,17 +60,44 @@ struct JwksCache {
 
 /// Asynchronous RFC 7628 OAUTHBEARER validator supporting HS256 shared secrets and
 /// remote OIDC JWKS asymmetric verification (RS256/RS384/RS512, ES256/ES384, EdDSA)
-/// with automatic cache refresh & zero-downtime key rotation on unknown `kid`.
+/// with automatic single-flight cache refresh & zero-downtime key rotation on unknown `kid`.
 #[derive(Debug)]
 pub struct JwksValidator {
     shared_secret: Option<String>,
     endpoint_url: Option<String>,
-    ca_cert_path: Option<PathBuf>,
+    tls_config: Arc<rustls::ClientConfig>,
     expected_issuer: Option<String>,
     expected_audience: Option<String>,
     refresh_interval_ms: i64,
     min_force_refresh_gap_ms: i64,
     cache: RwLock<JwksCache>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+fn build_jwks_tls_config(ca_cert_path: Option<&std::path::Path>) -> Arc<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    // Always load standard system CA bundles (macOS, Debian/Ubuntu, RHEL/CentOS/Alpine)
+    // AND append custom CA cert if provided (never replace system roots!).
+    let mut paths = vec![
+        PathBuf::from("/etc/ssl/cert.pem"),
+        PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+        PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"),
+    ];
+    if let Some(custom) = ca_cert_path {
+        paths.push(custom.to_path_buf());
+    }
+    for p in paths {
+        if let Ok(file) = std::fs::File::open(&p) {
+            let mut reader = std::io::BufReader::new(file);
+            for cert in rustls_pemfile::certs(&mut reader).flatten() {
+                let _ = roots.add(cert);
+            }
+        }
+    }
+    let tls_cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(tls_cfg)
 }
 
 impl JwksValidator {
@@ -76,12 +105,13 @@ impl JwksValidator {
         Self {
             shared_secret: cfg.oauth_shared_secret.clone(),
             endpoint_url: cfg.oauth_jwks_endpoint_url.clone(),
-            ca_cert_path: cfg.ca_cert_path.clone(),
+            tls_config: build_jwks_tls_config(cfg.ca_cert_path.as_deref()),
             expected_issuer: cfg.oauth_expected_issuer.clone(),
             expected_audience: cfg.oauth_expected_audience.clone(),
             refresh_interval_ms: (cfg.oauth_jwks_refresh_secs.max(1) as i64) * 1000,
             min_force_refresh_gap_ms: 250,
             cache: RwLock::new(JwksCache::default()),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -93,7 +123,7 @@ impl JwksValidator {
         Self {
             shared_secret: None,
             endpoint_url: None,
-            ca_cert_path: None,
+            tls_config: build_jwks_tls_config(None),
             expected_issuer,
             expected_audience,
             refresh_interval_ms: 300_000,
@@ -102,6 +132,7 @@ impl JwksValidator {
                 keys,
                 last_refresh_ms: i64::MAX / 2,
             }),
+            refresh_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -109,12 +140,22 @@ impl JwksValidator {
         self.cache.read().keys.len()
     }
 
-    /// Fetches the remote JWKS JSON over HTTP or HTTPS and updates the local key cache.
+    /// Fetches the remote JWKS JSON over HTTP or HTTPS under a single-flight lock and updates the local key cache.
     pub async fn refresh_from_endpoint(&self, now_ms: TimestampMs) -> RkResult<usize> {
         let Some(url) = &self.endpoint_url else {
             return Ok(self.cache.read().keys.len());
         };
-        let body = http_get_json(url, self.ca_cert_path.as_deref()).await?;
+        let _guard = self.refresh_lock.lock().await;
+        // Double-check if a peer task already refreshed the cache while we waited on the lock.
+        {
+            let cache = self.cache.read();
+            if !cache.keys.is_empty()
+                && now_ms.saturating_sub(cache.last_refresh_ms) < self.min_force_refresh_gap_ms
+            {
+                return Ok(cache.keys.len());
+            }
+        }
+        let body = http_get_json(url, Arc::clone(&self.tls_config)).await?;
         let jwks: JwkSet = serde_json::from_slice(&body).map_err(|e| {
             RkError::kafka(
                 ErrorCode::SaslAuthenticationFailed,
@@ -130,6 +171,17 @@ impl JwksValidator {
 
     /// Authenticates an RFC 7628 OAUTHBEARER client frame (`n,,\x01auth=Bearer <jwt>\x01\x01`).
     pub async fn authenticate(&self, payload: &[u8], now_ms: TimestampMs) -> RkResult<String> {
+        let (principal, _) = self.authenticate_with_expiry(payload, now_ms).await?;
+        Ok(principal)
+    }
+
+    /// Authenticates an RFC 7628 OAUTHBEARER frame and returns `(principal, exp_ms)` so the
+    /// broker can enforce KIP-368 session expiration.
+    pub async fn authenticate_with_expiry(
+        &self,
+        payload: &[u8],
+        now_ms: TimestampMs,
+    ) -> RkResult<(String, i64)> {
         let token = extract_bearer_token(payload)?;
         let segments: Vec<&str> = token.split('.').collect();
         if segments.len() != 3 {
@@ -147,10 +199,22 @@ impl JwksValidator {
                 "invalid JWT header JSON",
             )
         })?;
+        // Strictly require an explicit, allowlisted `alg` header (no silent HS256 fallback, no "none").
         let alg = header
             .get("alg")
             .and_then(|v| v.as_str())
-            .unwrap_or("HS256");
+            .ok_or_else(|| {
+                RkError::kafka(ErrorCode::SaslAuthenticationFailed, "JWT header missing alg")
+            })?;
+        if !matches!(
+            alg,
+            "HS256" | "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "EdDSA"
+        ) {
+            return Err(RkError::kafka(
+                ErrorCode::SaslAuthenticationFailed,
+                format!("unsupported or disallowed JWT alg '{alg}'"),
+            ));
+        }
         let kid = header.get("kid").and_then(|v| v.as_str());
 
         let signing_input = format!("{}.{}", segments[0], segments[1]);
@@ -169,7 +233,7 @@ impl JwksValidator {
                 HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key");
             mac.update(signing_input.as_bytes());
             let expected = mac.finalize().into_bytes();
-            if sig.ct_eq(expected.as_slice()).unwrap_u8() != 1 {
+            if sig.len() != expected.len() || sig.ct_eq(expected.as_slice()).unwrap_u8() != 1 {
                 return Err(RkError::kafka(
                     ErrorCode::SaslAuthenticationFailed,
                     "JWT HS256 signature mismatch",
@@ -180,7 +244,7 @@ impl JwksValidator {
                 .await?;
         }
 
-        // Parse & validate standard OIDC JWT claims
+        // Parse & validate standard OIDC JWT claims (RFC 7519 NumericDate supports int & float)
         let claims_raw = B64URL.decode(segments[1]).map_err(|_| {
             RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid JWT payload")
         })?;
@@ -191,15 +255,19 @@ impl JwksValidator {
             )
         })?;
         let now_secs = now_ms / 1000;
-        if let Some(exp) = claims.get("exp").and_then(|v| v.as_i64())
-            && now_secs >= exp
-        {
+        let exp = claims
+            .get("exp")
+            .and_then(parse_numeric_date)
+            .ok_or_else(|| {
+                RkError::kafka(ErrorCode::SaslAuthenticationFailed, "JWT missing exp claim")
+            })?;
+        if now_secs >= exp {
             return Err(RkError::kafka(
                 ErrorCode::SaslAuthenticationFailed,
                 "JWT token expired",
             ));
         }
-        if let Some(nbf) = claims.get("nbf").and_then(|v| v.as_i64())
+        if let Some(nbf) = claims.get("nbf").and_then(parse_numeric_date)
             && now_secs < nbf
         {
             return Err(RkError::kafka(
@@ -238,7 +306,7 @@ impl JwksValidator {
             .ok_or_else(|| {
                 RkError::kafka(ErrorCode::SaslAuthenticationFailed, "JWT missing sub claim")
             })?;
-        Ok(format!("User:{sub}"))
+        Ok((format!("User:{sub}"), exp.saturating_mul(1000)))
     }
 
     async fn verify_asymmetric_with_rotation(
@@ -293,6 +361,11 @@ impl JwksValidator {
             .filter(|k| {
                 if let Some(use_val) = &k.key_use
                     && use_val != "sig"
+                {
+                    return false;
+                }
+                if let Some(key_alg) = k.alg.as_deref()
+                    && key_alg != alg
                 {
                     return false;
                 }
@@ -481,8 +554,43 @@ fn write_der_length(out: &mut Vec<u8>, len: usize) {
     }
 }
 
+fn parse_numeric_date(val: &serde_json::Value) -> Option<i64> {
+    val.as_i64().or_else(|| {
+        val.as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.floor() as i64)
+    })
+}
+
+fn parse_url_host_port(host_port: &str, default_port: u16, url: &str) -> RkResult<(String, u16)> {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(RkError::Config(format!("invalid IPv6 host in JWKS URL: {url}")));
+        };
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| RkError::Config(format!("invalid port in JWKS URL: {url}")))?
+        } else {
+            return Err(RkError::Config(format!("invalid authority in JWKS URL: {url}")));
+        };
+        return Ok((host.to_string(), port));
+    }
+    if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port: u16 = p
+            .parse()
+            .map_err(|_| RkError::Config(format!("invalid port in JWKS URL: {url}")))?;
+        Ok((h.to_string(), port))
+    } else {
+        Ok((host_port.to_string(), default_port))
+    }
+}
+
 /// Minimal zero-heavy-dependency HTTP/1.1 + HTTPS GET client for fetching OIDC JWKS endpoints.
-async fn http_get_json(url: &str, ca_cert_path: Option<&std::path::Path>) -> RkResult<Vec<u8>> {
+async fn http_get_json(url: &str, tls_cfg: Arc<rustls::ClientConfig>) -> RkResult<Vec<u8>> {
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -495,14 +603,7 @@ async fn http_get_json(url: &str, ca_cert_path: Option<&std::path::Path>) -> RkR
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
-        let port: u16 = p
-            .parse()
-            .map_err(|_| RkError::Config(format!("invalid port in JWKS URL: {url}")))?;
-        (h.to_string(), port)
-    } else {
-        (host_port.to_string(), if is_https { 443 } else { 80 })
-    };
+    let (host, port) = parse_url_host_port(host_port, if is_https { 443 } else { 80 }, url)?;
 
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
@@ -511,39 +612,25 @@ async fn http_get_json(url: &str, ca_cert_path: Option<&std::path::Path>) -> RkR
     let io_fut = async {
         let tcp = TcpStream::connect((host.as_str(), port)).await?;
         let mut raw_resp = Vec::new();
+        let cap = (MAX_JWKS_RESPONSE_BYTES + 1) as u64;
         if is_https {
-            let mut roots = rustls::RootCertStore::empty();
-            let candidate_paths: Vec<PathBuf> = ca_cert_path
-                .map(|p| vec![p.to_path_buf()])
-                .unwrap_or_else(|| {
-                    vec![
-                        PathBuf::from("/etc/ssl/cert.pem"),
-                        PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
-                    ]
-                });
-            for p in candidate_paths {
-                if let Ok(file) = std::fs::File::open(&p) {
-                    let mut reader = std::io::BufReader::new(file);
-                    for cert in rustls_pemfile::certs(&mut reader).flatten() {
-                        let _ = roots.add(cert);
-                    }
-                }
-            }
-            let tls_cfg = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            let connector = TlsConnector::from(Arc::new(tls_cfg));
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|e| RkError::Security(format!("invalid TLS host '{host}': {e}")))?;
+            let connector = TlsConnector::from(tls_cfg);
+            let server_name = resolve_tls_server_name(&host, None)?;
             let mut tls_stream = connector.connect(server_name, tcp).await?;
             tls_stream.write_all(req.as_bytes()).await?;
             tls_stream.flush().await?;
-            tls_stream.read_to_end(&mut raw_resp).await?;
+            (&mut tls_stream).take(cap).read_to_end(&mut raw_resp).await?;
         } else {
             let mut tcp = tcp;
             tcp.write_all(req.as_bytes()).await?;
             tcp.flush().await?;
-            tcp.read_to_end(&mut raw_resp).await?;
+            (&mut tcp).take(cap).read_to_end(&mut raw_resp).await?;
+        }
+        if raw_resp.len() > MAX_JWKS_RESPONSE_BYTES {
+            return Err(RkError::Security(format!(
+                "JWKS response exceeded {} bytes cap",
+                MAX_JWKS_RESPONSE_BYTES
+            )));
         }
         parse_http_response_body(&raw_resp)
     };
@@ -602,11 +689,17 @@ fn decode_chunked_body(mut data: &[u8]) -> RkResult<Vec<u8>> {
         if chunk_len == 0 {
             break;
         }
-        if data.len() < chunk_len + 2 {
+        let Some(needed) = chunk_len.checked_add(2) else {
+            return Err(RkError::Security("HTTP chunk length overflow".into()));
+        };
+        if out.len().saturating_add(chunk_len) > MAX_JWKS_RESPONSE_BYTES {
+            return Err(RkError::Security("chunked JWKS body exceeds 1 MiB limit".into()));
+        }
+        if data.len() < needed {
             return Err(RkError::Security("truncated HTTP chunk body".into()));
         }
         out.extend_from_slice(&data[..chunk_len]);
-        data = &data[chunk_len + 2..];
+        data = &data[needed..];
     }
     Ok(out)
 }

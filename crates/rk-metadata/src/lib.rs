@@ -10,6 +10,20 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+pub const MAX_TOPIC_PARTITIONS: i32 = 10_000;
+pub const MAX_PRODUCER_ID_BLOCK: i64 = 100_000;
+
+/// Validates a Kafka topic name per Apache Kafka Topic.validate rules (prevents path traversal).
+pub fn is_valid_topic_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 249
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerInfo {
     pub node_id: NodeId,
@@ -90,6 +104,10 @@ pub struct DelegationTokenRecord {
     pub expiry_timestamp_ms: TimestampMs,
     pub max_timestamp_ms: TimestampMs,
     pub hmac: Vec<u8>,
+    #[serde(default)]
+    pub requester_principal_type: Option<String>,
+    #[serde(default)]
+    pub requester_principal_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +184,8 @@ pub struct ClusterMetadata {
     pub topic_id_to_name: HashMap<TopicId, String>,
     pub broker_configs: BTreeMap<NodeId, BTreeMap<String, String>>,
     #[serde(default)]
+    pub cluster_broker_configs: BTreeMap<String, String>,
+    #[serde(default)]
     pub group_configs: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(default)]
     pub client_metrics_configs: BTreeMap<String, BTreeMap<String, String>>,
@@ -205,6 +225,7 @@ impl ClusterMetadata {
             topics: BTreeMap::new(),
             topic_id_to_name: HashMap::new(),
             broker_configs: BTreeMap::new(),
+            cluster_broker_configs: BTreeMap::new(),
             group_configs: BTreeMap::new(),
             client_metrics_configs: BTreeMap::new(),
             feature_versions: BTreeMap::from([("metadata.version".to_string(), 20)]),
@@ -292,6 +313,26 @@ impl ClusterMetadata {
         Ok(assignments)
     }
 
+    fn recover_offline_leaders_for_broker(&mut self, node_id: NodeId) {
+        for topic in self.topics.values_mut() {
+            for part in topic.partitions.values_mut() {
+                if part.leader == rk_common::NO_LEADER {
+                    if part.isr.contains(&node_id) {
+                        part.leader = node_id;
+                        part.leader_epoch += 1;
+                    } else if part.elr.contains(&node_id) {
+                        part.leader = node_id;
+                        part.leader_epoch += 1;
+                        if !part.isr.contains(&node_id) {
+                            part.isr.push(node_id);
+                        }
+                        part.elr.retain(|&id| id != node_id);
+                    }
+                }
+            }
+        }
+    }
+
     /// Applies a single deterministic Raft-committed metadata command.
     pub fn apply(&mut self, cmd: MetadataCommand) -> MetadataApplyResult {
         self.metadata_version += 1;
@@ -301,23 +342,51 @@ impl ClusterMetadata {
                 MetadataApplyResult::Ok
             }
             MetadataCommand::RegisterBroker(info) => {
-                if self.brokers.is_empty() {
-                    self.controller_id = info.node_id;
+                if let Some(existing) = self.brokers.get(&info.node_id)
+                    && info.epoch < existing.epoch
+                {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::StaleBrokerEpoch,
+                        format!(
+                            "stale broker epoch {} < current {} for broker {}",
+                            info.epoch, existing.epoch, info.node_id
+                        ),
+                    );
                 }
-                self.brokers.insert(info.node_id, info);
+                let node_id = info.node_id;
+                let was_fenced = self.brokers.get(&node_id).is_some_and(|b| b.fenced);
+                let now_active = !info.fenced;
+                if self.brokers.is_empty() || (now_active && self.controller_id < 0) {
+                    self.controller_id = node_id;
+                }
+                self.brokers.insert(node_id, info);
+                if was_fenced && now_active {
+                    self.recover_offline_leaders_for_broker(node_id);
+                }
                 MetadataApplyResult::Ok
             }
             MetadataCommand::BrokerHeartbeat { node_id, now_ms } => {
-                if let Some(b) = self.brokers.get_mut(&node_id) {
-                    b.last_heartbeat_ms = now_ms;
-                    b.fenced = false;
-                    MetadataApplyResult::Ok
-                } else {
-                    MetadataApplyResult::Error(
-                        ErrorCode::BrokerIdNotRegistered,
-                        format!("broker {node_id} not registered"),
-                    )
+                let was_fenced = match self.brokers.get_mut(&node_id) {
+                    Some(b) => {
+                        let prev = b.fenced;
+                        b.last_heartbeat_ms = now_ms;
+                        b.fenced = false;
+                        prev
+                    }
+                    None => {
+                        return MetadataApplyResult::Error(
+                            ErrorCode::BrokerIdNotRegistered,
+                            format!("broker {node_id} not registered"),
+                        );
+                    }
+                };
+                if self.controller_id < 0 {
+                    self.controller_id = node_id;
                 }
+                if was_fenced {
+                    self.recover_offline_leaders_for_broker(node_id);
+                }
+                MetadataApplyResult::Ok
             }
             MetadataCommand::FenceBroker { node_id } => {
                 if let Some(b) = self.brokers.get_mut(&node_id) {
@@ -373,11 +442,7 @@ impl ClusterMetadata {
                 configs,
                 is_internal,
             } => {
-                let valid_chars = name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-                if name.is_empty() || name.len() > 249 || name == "." || name == ".." || !valid_chars
-                {
+                if !is_valid_topic_name(&name) {
                     return MetadataApplyResult::Error(
                         ErrorCode::InvalidTopicException,
                         format!("invalid topic name '{name}'"),
@@ -389,19 +454,58 @@ impl ClusterMetadata {
                         format!("topic '{name}' already exists"),
                     );
                 }
+                if self.topic_id_to_name.contains_key(&topic_id) {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InconsistentTopicId,
+                        format!("duplicate topic_id '{topic_id}'"),
+                    );
+                }
                 let assignments = if let Some(manual) = manual_assignments {
-                    if manual.is_empty() {
+                    if manual.is_empty() || manual.len() > MAX_TOPIC_PARTITIONS as usize {
                         return MetadataApplyResult::Error(
                             ErrorCode::InvalidPartitions,
-                            "empty partition assignment".into(),
+                            format!(
+                                "manual partition assignment count {} invalid (must be 1..={MAX_TOPIC_PARTITIONS})",
+                                manual.len()
+                            ),
                         );
+                    }
+                    let expected_len = manual.len() as i32;
+                    for expected_pid in 0..expected_len {
+                        let Some(replicas) = manual.get(&expected_pid) else {
+                            return MetadataApplyResult::Error(
+                                ErrorCode::InvalidReplicaAssignment,
+                                format!("non-contiguous partition ids: missing partition {expected_pid}"),
+                            );
+                        };
+                        if replicas.is_empty() {
+                            return MetadataApplyResult::Error(
+                                ErrorCode::InvalidReplicaAssignment,
+                                format!("empty replica list for partition {expected_pid}"),
+                            );
+                        }
+                        let mut uniq = BTreeSet::new();
+                        for &bid in replicas {
+                            if !self.brokers.get(&bid).is_some_and(|b| !b.fenced) {
+                                return MetadataApplyResult::Error(
+                                    ErrorCode::InvalidReplicaAssignment,
+                                    format!("unknown or fenced broker id {bid} in partition {expected_pid}"),
+                                );
+                            }
+                            if !uniq.insert(bid) {
+                                return MetadataApplyResult::Error(
+                                    ErrorCode::InvalidReplicaAssignment,
+                                    format!("duplicate broker id {bid} in partition {expected_pid}"),
+                                );
+                            }
+                        }
                     }
                     manual
                 } else {
-                    if num_partitions <= 0 {
+                    if num_partitions <= 0 || num_partitions > MAX_TOPIC_PARTITIONS {
                         return MetadataApplyResult::Error(
                             ErrorCode::InvalidPartitions,
-                            format!("invalid num_partitions {num_partitions}"),
+                            format!("invalid num_partitions {num_partitions} (must be 1..={MAX_TOPIC_PARTITIONS})"),
                         );
                     }
                     match self.assign_replicas_rack_aware(num_partitions, replication_factor) {
@@ -450,8 +554,17 @@ impl ClusterMetadata {
                     for gmap in self.group_offsets.values_mut() {
                         gmap.remove(&name);
                     }
+                    self.group_offsets.retain(|_, gmap| !gmap.is_empty());
                     for smap in self.share_states.values_mut() {
                         smap.remove(&name);
+                    }
+                    self.share_states.retain(|_, smap| !smap.is_empty());
+                    for txn in self.transactions.values_mut() {
+                        txn.partitions.retain(|tp| tp.topic != name);
+                        for pending in txn.pending_group_offsets.values_mut() {
+                            pending.retain(|(tp, _)| tp.topic != name);
+                        }
+                        txn.pending_group_offsets.retain(|_, v| !v.is_empty());
                     }
                     MetadataApplyResult::Ok
                 } else {
@@ -484,11 +597,11 @@ impl ClusterMetadata {
                         );
                     }
                 };
-                if new_total_count <= current_count {
+                if new_total_count <= current_count || new_total_count > MAX_TOPIC_PARTITIONS {
                     return MetadataApplyResult::Error(
                         ErrorCode::InvalidPartitions,
                         format!(
-                            "new partition count {new_total_count} must exceed current {current_count}"
+                            "new partition count {new_total_count} must be in ({current_count}..={MAX_TOPIC_PARTITIONS}]"
                         ),
                     );
                 }
@@ -517,10 +630,10 @@ impl ClusterMetadata {
                         }
                         let mut uniq = BTreeSet::new();
                         for &bid in &replicas {
-                            if !self.brokers.contains_key(&bid) {
+                            if !self.brokers.get(&bid).is_some_and(|b| !b.fenced) {
                                 return MetadataApplyResult::Error(
                                     ErrorCode::InvalidReplicaAssignment,
-                                    format!("unknown broker id {bid} in partition assignment"),
+                                    format!("unknown or fenced broker id {bid} in partition assignment"),
                                 );
                             }
                             if !uniq.insert(bid) {
@@ -570,6 +683,21 @@ impl ClusterMetadata {
                 leader_epoch,
                 new_isr,
             } => {
+                if new_isr.is_empty() {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidUpdateVersion,
+                        "new_isr cannot be empty".into(),
+                    );
+                }
+                let unique_isr: BTreeSet<NodeId> = new_isr.iter().copied().collect();
+                if unique_isr.len() != new_isr.len() {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidRequest,
+                        "duplicate broker ids in new_isr".into(),
+                    );
+                }
+                let active_ids: BTreeSet<NodeId> =
+                    self.active_brokers().iter().map(|b| b.node_id).collect();
                 let Some(part) = self
                     .topics
                     .get_mut(&topic)
@@ -589,7 +717,17 @@ impl ClusterMetadata {
                         ),
                     );
                 }
-                // Preserve removed ISR member in ELR if ISR shrinks to 1 (KIP-966)
+                if !new_isr.contains(&part.leader)
+                    || new_isr.iter().any(|id| !part.replicas.contains(id))
+                    || new_isr.iter().any(|id| !active_ids.contains(id))
+                {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::IneligibleReplica,
+                        format!("invalid new_isr {new_isr:?} for {topic}-{partition}"),
+                    );
+                }
+                // Per KIP-966: preserve removed ISR member in ELR when ISR shrinks to 1, and
+                // clear stale ELR completely once ISR recovers to >= 2 replicas.
                 if new_isr.len() == 1 {
                     for &old in &part.isr {
                         if !new_isr.contains(&old) && !part.elr.contains(&old) {
@@ -598,7 +736,8 @@ impl ClusterMetadata {
                     }
                     part.last_known_elr = part.elr.clone();
                 } else {
-                    part.elr.retain(|id| !new_isr.contains(id));
+                    part.elr.clear();
+                    part.last_known_elr.clear();
                 }
                 part.isr = new_isr;
                 // Phase 3 of 3-phase partition reassignment: once all target replicas have
@@ -614,7 +753,11 @@ impl ClusterMetadata {
                         && target_replicas.iter().all(|id| part.isr.contains(id))
                     {
                         if !target_replicas.contains(&part.leader) {
-                            part.leader = target_replicas[0];
+                            part.leader = target_replicas
+                                .iter()
+                                .copied()
+                                .find(|id| active_ids.contains(id))
+                                .unwrap_or(target_replicas[0]);
                             part.leader_epoch += 1;
                         }
                         part.replicas = target_replicas;
@@ -710,12 +853,17 @@ impl ClusterMetadata {
                         "duplicate replica ids in reassignment".into(),
                     );
                 }
-                if new_replicas.iter().any(|id| !self.brokers.contains_key(id)) {
+                if new_replicas
+                    .iter()
+                    .any(|id| !self.brokers.get(id).is_some_and(|b| !b.fenced))
+                {
                     return MetadataApplyResult::Error(
                         ErrorCode::InvalidReplicaAssignment,
-                        "reassignment references unknown broker id".into(),
+                        "reassignment references unknown or fenced broker id".into(),
                     );
                 }
+                let active_ids: BTreeSet<NodeId> =
+                    self.active_brokers().iter().map(|b| b.node_id).collect();
                 let Some(part) = self
                     .topics
                     .get_mut(&topic)
@@ -727,8 +875,17 @@ impl ClusterMetadata {
                     );
                 };
 
-                let oar = part.replicas.clone();
+                // Preserve true original OAR when updating an already-in-progress reassignment
+                // by excluding previously uncompleted `adding_replicas`.
+                let oar: Vec<NodeId> = part
+                    .replicas
+                    .iter()
+                    .copied()
+                    .filter(|id| !part.adding_replicas.contains(id))
+                    .collect();
                 if oar == new_replicas {
+                    part.replicas = oar;
+                    part.isr.retain(|id| part.replicas.contains(id));
                     part.adding_replicas.clear();
                     part.removing_replicas.clear();
                     return MetadataApplyResult::Ok;
@@ -741,7 +898,11 @@ impl ClusterMetadata {
                     part.isr.retain(|id| new_replicas.contains(id));
                     part.elr.retain(|id| new_replicas.contains(id));
                     if !new_replicas.contains(&part.leader) {
-                        part.leader = new_replicas[0];
+                        part.leader = new_replicas
+                            .iter()
+                            .copied()
+                            .find(|id| active_ids.contains(id))
+                            .unwrap_or(new_replicas[0]);
                         part.leader_epoch += 1;
                     }
                     part.adding_replicas.clear();
@@ -774,6 +935,8 @@ impl ClusterMetadata {
                 MetadataApplyResult::Ok
             }
             MetadataCommand::CancelPartitionReassignment { topic, partition } => {
+                let active_ids: BTreeSet<NodeId> =
+                    self.active_brokers().iter().map(|b| b.node_id).collect();
                 let Some(part) = self
                     .topics
                     .get_mut(&topic)
@@ -793,6 +956,17 @@ impl ClusterMetadata {
                 let adding: BTreeSet<NodeId> = part.adding_replicas.iter().copied().collect();
                 part.replicas.retain(|id| !adding.contains(id));
                 part.isr.retain(|id| part.replicas.contains(id));
+                part.elr.retain(|id| part.replicas.contains(id));
+                if !part.replicas.contains(&part.leader) {
+                    part.leader = part
+                        .isr
+                        .iter()
+                        .copied()
+                        .find(|id| active_ids.contains(id))
+                        .or_else(|| part.elr.iter().copied().find(|id| active_ids.contains(id)))
+                        .unwrap_or(rk_common::NO_LEADER);
+                    part.leader_epoch += 1;
+                }
                 part.adding_replicas.clear();
                 part.removing_replicas.clear();
                 MetadataApplyResult::Ok
@@ -839,18 +1013,7 @@ impl ClusterMetadata {
             MetadataCommand::DeleteAcls { filter } => {
                 let mut removed = Vec::new();
                 self.acls.retain(|a| {
-                    let matches = (filter.resource_type == 1 || a.resource_type == filter.resource_type)
-                        && filter
-                            .resource_name
-                            .as_ref()
-                            .is_none_or(|n| &a.resource_name == n)
-                        && (filter.pattern_type == 1 || a.pattern_type == filter.pattern_type)
-                        && filter.principal.as_ref().is_none_or(|p| &a.principal == p)
-                        && filter.host.as_ref().is_none_or(|h| &a.host == h)
-                        && (filter.operation == 1 || a.operation == filter.operation)
-                        && (filter.permission_type == 1
-                            || a.permission_type == filter.permission_type);
-                    if matches {
+                    if filter.matches(a) {
                         removed.push(a.clone());
                         false
                     } else {
@@ -916,8 +1079,14 @@ impl ClusterMetadata {
             }
             MetadataCommand::AllocateProducerIdBlock { block_size } => {
                 let first = self.next_producer_id;
-                let size = block_size.max(1);
-                self.next_producer_id += size;
+                let size = block_size.clamp(1, MAX_PRODUCER_ID_BLOCK);
+                let Some(next) = self.next_producer_id.checked_add(size) else {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidRequest,
+                        "producer id space exhausted".into(),
+                    );
+                };
+                self.next_producer_id = next;
                 MetadataApplyResult::ProducerIdBlock {
                     first_producer_id: first,
                     block_size: size,
@@ -976,6 +1145,9 @@ impl ClusterMetadata {
                                 group_map.remove(&tp.topic);
                             }
                         }
+                    }
+                    if group_map.is_empty() {
+                        self.group_offsets.remove(&group_id);
                     }
                 }
                 MetadataApplyResult::Ok
@@ -1036,7 +1208,22 @@ impl ClusterMetadata {
                         format!("broker {node_id} is still active/unfenced; fence before unregistering"),
                     );
                 }
+                let still_assigned = self.topics.values().any(|t| {
+                    t.partitions.values().any(|p| {
+                        p.leader == node_id
+                            || p.replicas.contains(&node_id)
+                            || p.isr.contains(&node_id)
+                            || p.elr.contains(&node_id)
+                    })
+                });
+                if still_assigned {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidRequest,
+                        format!("broker {node_id} still owns partition replicas; reassign partitions before unregistering"),
+                    );
+                }
                 self.brokers.remove(&node_id);
+                self.broker_configs.remove(&node_id);
                 MetadataApplyResult::Ok
             }
             MetadataCommand::UnregisterController { controller_id } => {
@@ -1053,6 +1240,7 @@ impl ClusterMetadata {
                     );
                 }
                 self.brokers.remove(&controller_id);
+                self.broker_configs.remove(&controller_id);
                 MetadataApplyResult::Ok
             }
             MetadataCommand::UpsertStreamsGroup { group_id, payload } => {
@@ -1108,6 +1296,38 @@ impl ClusterMetadata {
                 }
                 MetadataApplyResult::Ok
             }
+            MetadataCommand::UpdateClusterBrokerConfigs { updates, deletes } => {
+                for (k, v) in updates {
+                    self.cluster_broker_configs.insert(k, v);
+                }
+                for k in deletes {
+                    self.cluster_broker_configs.remove(&k);
+                }
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::ExpireTransactions { cutoff_ms } => {
+                // Only prune terminal/empty transactions older than cutoff_ms; active Ongoing/Prepare*
+                // transactions are handled by timeout abort / recovery loops.
+                self.transactions.retain(|_, txn| {
+                    matches!(txn.state_code, 1..=3) || txn.last_update_ms >= cutoff_ms
+                });
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::ExpireGroupOffsets { cutoff_ms } => {
+                for gmap in self.group_offsets.values_mut() {
+                    for pmap in gmap.values_mut() {
+                        pmap.retain(|_, rec| rec.commit_timestamp_ms >= cutoff_ms);
+                    }
+                    gmap.retain(|_, pmap| !pmap.is_empty());
+                }
+                self.group_offsets.retain(|_, gmap| !gmap.is_empty());
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::ExpireDelegationTokens { now_ms } => {
+                self.delegation_tokens
+                    .retain(|_, tok| tok.expiry_timestamp_ms > now_ms);
+                MetadataApplyResult::Ok
+            }
         }
     }
 }
@@ -1121,6 +1341,45 @@ pub struct AclFilter {
     pub host: Option<String>,
     pub operation: i8,
     pub permission_type: i8,
+}
+
+impl AclFilter {
+    /// Evaluates Apache Kafka KIP-290 `AclBindingFilter.matches(AclBinding)`.
+    /// PatternType codes: 0=UNKNOWN, 1=ANY, 2=MATCH, 3=LITERAL, 4=PREFIXED.
+    pub fn matches(&self, a: &AclBinding) -> bool {
+        if self.resource_type != 1 && a.resource_type != self.resource_type {
+            return false;
+        }
+        let pattern_matches = match self.pattern_type {
+            1 => self
+                .resource_name
+                .as_ref()
+                .is_none_or(|n| &a.resource_name == n),
+            2 => match self.resource_name.as_deref() {
+                None => true,
+                Some(target) => match a.pattern_type {
+                    3 => a.resource_name == "*" || a.resource_name == target,
+                    4 => target.starts_with(&a.resource_name),
+                    _ => false,
+                },
+            },
+            3 | 4 => {
+                a.pattern_type == self.pattern_type
+                    && self
+                        .resource_name
+                        .as_ref()
+                        .is_none_or(|n| &a.resource_name == n)
+            }
+            _ => false,
+        };
+        if !pattern_matches {
+            return false;
+        }
+        self.principal.as_ref().is_none_or(|p| &a.principal == p)
+            && self.host.as_ref().is_none_or(|h| &a.host == h)
+            && (self.operation == 1 || a.operation == self.operation)
+            && (self.permission_type == 1 || a.permission_type == self.permission_type)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1265,6 +1524,19 @@ pub enum MetadataCommand {
         resource_name: String,
         updates: BTreeMap<String, String>,
         deletes: Vec<String>,
+    },
+    UpdateClusterBrokerConfigs {
+        updates: BTreeMap<String, String>,
+        deletes: Vec<String>,
+    },
+    ExpireTransactions {
+        cutoff_ms: TimestampMs,
+    },
+    ExpireGroupOffsets {
+        cutoff_ms: TimestampMs,
+    },
+    ExpireDelegationTokens {
+        now_ms: TimestampMs,
     },
 }
 
@@ -1556,6 +1828,8 @@ mod tests {
                 token_id: "tok-1".into(),
                 owner_principal_type: "User".into(),
                 owner_principal_name: "alice".into(),
+                requester_principal_type: Some("User".into()),
+                requester_principal_name: Some("alice".into()),
                 renewers: vec![],
                 issue_timestamp_ms: 100,
                 expiry_timestamp_ms: 200,
@@ -1646,5 +1920,167 @@ mod tests {
             segment_id: "seg-1".into(),
         });
         assert!(meta.remote_segments.is_empty());
+    }
+
+    #[test]
+    fn metadata_enterprise_guards_elr_unfence_cancel_and_gc() {
+        let mut meta = ClusterMetadata::new("c-ent");
+        meta.apply(MetadataCommand::RegisterBroker(broker(1, None)));
+        meta.apply(MetadataCommand::RegisterBroker(broker(2, None)));
+        meta.apply(MetadataCommand::RegisterBroker(broker(3, None)));
+
+        // Path traversal / invalid topic name rejected
+        for bad in ["", ".", "..", "../etc", "a/b", "a b"] {
+            assert!(matches!(
+                meta.apply(MetadataCommand::CreateTopic {
+                    name: bad.into(),
+                    topic_id: Uuid::new_v4(),
+                    num_partitions: 1,
+                    replication_factor: 1,
+                    manual_assignments: None,
+                    configs: BTreeMap::new(),
+                    is_internal: false,
+                }),
+                MetadataApplyResult::Error(ErrorCode::InvalidTopicException, _)
+            ));
+        }
+
+        // Invalid manual assignment (unknown broker / duplicate replica) rejected
+        assert!(matches!(
+            meta.apply(MetadataCommand::CreateTopic {
+                name: "bad-assign".into(),
+                topic_id: Uuid::new_v4(),
+                num_partitions: 1,
+                replication_factor: 2,
+                manual_assignments: Some(BTreeMap::from([(0, vec![1, 1])])),
+                configs: BTreeMap::new(),
+                is_internal: false,
+            }),
+            MetadataApplyResult::Error(ErrorCode::InvalidReplicaAssignment, _)
+        ));
+
+        // Create RF=3 topic, shrink ISR to [leader], then expand back to >= 2 -> ELR must be cleared
+        meta.apply(MetadataCommand::CreateTopic {
+            name: "elr-t".into(),
+            topic_id: Uuid::new_v4(),
+            num_partitions: 1,
+            replication_factor: 3,
+            manual_assignments: Some(BTreeMap::from([(0, vec![1, 2, 3])])),
+            configs: BTreeMap::new(),
+            is_internal: false,
+        });
+        assert_eq!(
+            meta.apply(MetadataCommand::AlterPartition {
+                topic: "elr-t".into(),
+                partition: 0,
+                leader_epoch: 0,
+                new_isr: vec![1],
+            }),
+            MetadataApplyResult::Ok
+        );
+        assert_eq!(meta.topics["elr-t"].partitions[&0].elr, vec![2, 3]);
+        assert_eq!(
+            meta.apply(MetadataCommand::AlterPartition {
+                topic: "elr-t".into(),
+                partition: 0,
+                leader_epoch: 0,
+                new_isr: vec![1, 2],
+            }),
+            MetadataApplyResult::Ok
+        );
+        assert!(
+            meta.topics["elr-t"].partitions[&0].elr.is_empty(),
+            "KIP-966: ELR must clear once ISR recovers to >= 2"
+        );
+
+        // Single-replica topic: fencing leaves NO_LEADER, unfencing auto-recovers leader
+        meta.apply(MetadataCommand::CreateTopic {
+            name: "rf1-t".into(),
+            topic_id: Uuid::new_v4(),
+            num_partitions: 1,
+            replication_factor: 1,
+            manual_assignments: Some(BTreeMap::from([(0, vec![3])])),
+            configs: BTreeMap::new(),
+            is_internal: false,
+        });
+        meta.apply(MetadataCommand::FenceBroker { node_id: 3 });
+        assert_eq!(meta.topics["rf1-t"].partitions[&0].leader, rk_common::NO_LEADER);
+        meta.apply(MetadataCommand::BrokerHeartbeat {
+            node_id: 3,
+            now_ms: 9000,
+        });
+        assert_eq!(meta.topics["rf1-t"].partitions[&0].leader, 3);
+
+        // KIP-455 CancelPartitionReassignment re-elects leader if leader was in adding_replicas
+        let p = meta.topics.get_mut("elr-t").unwrap().partitions.get_mut(&0).unwrap();
+        p.replicas = vec![1, 2, 3];
+        p.isr = vec![3, 1];
+        p.leader = 3;
+        p.adding_replicas = vec![3];
+        p.removing_replicas = vec![2];
+        assert_eq!(
+            meta.apply(MetadataCommand::CancelPartitionReassignment {
+                topic: "elr-t".into(),
+                partition: 0,
+            }),
+            MetadataApplyResult::Ok
+        );
+        let p = &meta.topics["elr-t"].partitions[&0];
+        assert_eq!(p.replicas, vec![1, 2]);
+        assert_ne!(p.leader, 3, "cancelled adding replica must not remain leader");
+        assert!(p.replicas.contains(&p.leader));
+
+        // UnregisterBroker rejected while hosting replicas
+        assert!(matches!(
+            meta.apply(MetadataCommand::UnregisterBroker { node_id: 3 }),
+            MetadataApplyResult::Error(ErrorCode::InvalidRequest, _)
+        ));
+
+        // GC commands clean up expired offsets, completed txns, and delegation tokens
+        meta.apply(MetadataCommand::CommitGroupOffsets {
+            group_id: "old-grp".into(),
+            offsets: vec![(
+                TopicPartition::new("elr-t", 0),
+                ReplicatedOffsetRecord {
+                    offset: 10,
+                    leader_epoch: 0,
+                    metadata: None,
+                    commit_timestamp_ms: 100,
+                },
+            )],
+        });
+        meta.apply(MetadataCommand::ExpireGroupOffsets { cutoff_ms: 500 });
+        assert!(meta.group_offsets.is_empty());
+
+        meta.apply(MetadataCommand::UpsertTransaction(ReplicatedTxnRecord {
+            transactional_id: "done-tx".into(),
+            producer_id: 1001,
+            producer_epoch: 0,
+            txn_timeout_ms: 1000,
+            state_code: 4, // CompleteCommit
+            partitions: vec![],
+            pending_group_offsets: BTreeMap::new(),
+            txn_start_ms: 100,
+            last_update_ms: 100,
+        }));
+        meta.apply(MetadataCommand::ExpireTransactions { cutoff_ms: 500 });
+        assert!(meta.transactions.is_empty());
+
+        meta.apply(MetadataCommand::CreateDelegationToken(
+            DelegationTokenRecord {
+                token_id: "exp-tok".into(),
+                owner_principal_type: "User".into(),
+                owner_principal_name: "u".into(),
+                requester_principal_type: None,
+                requester_principal_name: None,
+                renewers: vec![],
+                issue_timestamp_ms: 100,
+                expiry_timestamp_ms: 200,
+                max_timestamp_ms: 500,
+                hmac: vec![1],
+            },
+        ));
+        meta.apply(MetadataCommand::ExpireDelegationTokens { now_ms: 300 });
+        assert!(meta.delegation_tokens.is_empty());
     }
 }

@@ -96,6 +96,12 @@ pub struct PartitionLog {
     compacted_up_to_offset: Offset,
     earliest_compacted_tombstone_ts: Option<TimestampMs>,
     compacted_aborted_count: usize,
+    /// Monotonically incremented on `truncate_to`/`reset_to_offset` so stale background
+    /// compaction staging results cannot overwrite newly truncated/rebuilt segments.
+    generation: u64,
+    /// Set before deleting the on-disk partition directory so concurrent holders cannot
+    /// resurrect deleted directories.
+    deleted: bool,
 }
 
 const LOG_START_OFFSET_FILE: &str = "log-start-offset-checkpoint";
@@ -140,14 +146,18 @@ impl PartitionLog {
             let total = base_offsets.len();
             for (idx, base) in base_offsets.into_iter().enumerate() {
                 let is_active = idx + 1 == total;
-                // Only the active segment may truncate a torn tail after an unclean crash.
-                let allow_tail_truncate = is_active && !clean_shutdown;
-                let seg = Segment::open_and_recover_with_policy(
-                    &dir,
-                    base,
-                    io.as_ref(),
-                    allow_tail_truncate,
-                )?;
+                let seg = if !is_active && clean_shutdown {
+                    Segment::open_sealed_clean(&dir, base, io.as_ref())?
+                } else {
+                    // Only the active segment may truncate a torn tail after an unclean crash.
+                    let allow_tail_truncate = is_active && !clean_shutdown;
+                    Segment::open_and_recover_with_policy(
+                        &dir,
+                        base,
+                        io.as_ref(),
+                        allow_tail_truncate,
+                    )?
+                };
                 segments.insert(base, seg);
             }
         }
@@ -167,7 +177,8 @@ impl PartitionLog {
             .map(|hw| hw.clamp(log_start_offset, leo))
             .unwrap_or(leo);
         let epoch_path = dir.join("leader-epoch-checkpoint");
-        let epoch_index = LeaderEpochIndex::load(&epoch_path, io.as_ref())?;
+        let mut epoch_index = LeaderEpochIndex::load(&epoch_path, io.as_ref())?;
+        epoch_index.truncate_from_end(leo);
         let hot_tail = HotTailRing::with_global_budget(
             config.hot_tail_cache_bytes,
             config.global_hot_tail_budget.clone(),
@@ -190,6 +201,8 @@ impl PartitionLog {
             compacted_up_to_offset: 0,
             earliest_compacted_tombstone_ts: None,
             compacted_aborted_count: 0,
+            generation: 0,
+            deleted: false,
         })
     }
 
@@ -295,17 +308,45 @@ impl PartitionLog {
             .max(self.log_start_offset)
     }
 
+    pub fn mark_deleted(&mut self) {
+        self.deleted = true;
+        self.hot_tail.clear();
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.deleted
+    }
+
+    /// Atomically replaces this `PartitionLog`'s directory and internal state in-place
+    /// after a JBOD `AlterReplicaLogDirs` move so existing `Arc<RwLock<PartitionLog>>` holders
+    /// seamlessly direct subsequent operations to the new directory.
+    pub fn replace_in_place(&mut self, mut moved: PartitionLog) {
+        self.hot_tail.clear();
+        moved.generation = self.generation.saturating_add(1);
+        *self = moved;
+    }
+
     pub fn set_log_start_offset(&mut self, offset: Offset) {
         let clamped = offset.clamp(0, self.log_end_offset());
         if clamped != self.log_start_offset {
+            let prev = self.log_start_offset;
             self.log_start_offset = clamped;
             if let Err(err) = self.persist_log_start_offset() {
+                self.log_start_offset = prev;
                 tracing::error!(
                     dir = %self.dir.display(),
                     offset = clamped,
                     %err,
-                    "failed to persist log_start_offset checkpoint"
+                    "failed to persist log_start_offset checkpoint; reverting in-memory value"
                 );
+            } else {
+                if self.high_watermark < clamped {
+                    self.high_watermark = clamped;
+                    self.hw_dirty.store(true, Ordering::Release);
+                }
+                if self.last_stable_offset < clamped {
+                    self.last_stable_offset = clamped;
+                }
             }
         }
     }
@@ -372,7 +413,13 @@ impl PartitionLog {
         advance_hw_immediately: bool,
     ) -> RkResult<AppendResult> {
         let incoming = split_raw_batches(raw_payload)?;
-        self.append_validated_batches(incoming, leader_epoch, now_ms, advance_hw_immediately)
+        self.append_validated_batches_with_ts_override(
+            incoming,
+            leader_epoch,
+            now_ms,
+            advance_hw_immediately,
+            None,
+        )
     }
 
     /// Fast-path append for batches whose CRC32C & headers were already validated by the caller.
@@ -384,6 +431,30 @@ impl PartitionLog {
         now_ms: TimestampMs,
         advance_hw_immediately: bool,
     ) -> RkResult<AppendResult> {
+        self.append_validated_batches_with_ts_override(
+            incoming,
+            leader_epoch,
+            now_ms,
+            advance_hw_immediately,
+            None,
+        )
+    }
+
+    /// Append validated batches with an optional per-topic `LogAppendTime` override.
+    pub fn append_validated_batches_with_ts_override(
+        &mut self,
+        incoming: Vec<(RecordBatchHeader, Bytes)>,
+        leader_epoch: LeaderEpoch,
+        now_ms: TimestampMs,
+        advance_hw_immediately: bool,
+        log_append_time_override: Option<bool>,
+    ) -> RkResult<AppendResult> {
+        if self.deleted {
+            return Err(RkError::kafka(
+                ErrorCode::UnknownTopicOrPartition,
+                "partition log has been deleted",
+            ));
+        }
         if incoming.is_empty() {
             return Err(RkError::kafka(
                 ErrorCode::InvalidRecord,
@@ -395,7 +466,8 @@ impl PartitionLog {
         let mut cursor_offset = first_offset;
         let mut total_records = 0i32;
         let mut patched = Vec::with_capacity(incoming.len());
-        let log_ts = if self.config.log_append_time {
+        let use_log_append_time = log_append_time_override.unwrap_or(self.config.log_append_time);
+        let log_ts = if use_log_append_time {
             Some(now_ms)
         } else {
             None
@@ -404,18 +476,26 @@ impl PartitionLog {
         for (in_hdr, raw_frame) in incoming {
             let (hdr, frame) =
                 patch_validated_batch(in_hdr, raw_frame, cursor_offset, leader_epoch, log_ts)?;
-            cursor_offset = hdr.next_offset();
-            total_records += hdr.records_count;
+            cursor_offset = hdr
+                .base_offset
+                .checked_add(i64::from(hdr.last_offset_delta))
+                .and_then(|v| v.checked_add(1))
+                .ok_or_else(|| RkError::CorruptData("partition offset overflow".into()))?;
+            total_records = total_records
+                .checked_add(hdr.records_count)
+                .ok_or_else(|| RkError::CorruptData("batch total records overflow".into()))?;
             patched.push((hdr, frame));
         }
 
-        // Roll segment if active segment would exceed segment_size_bytes
+        // Roll segment proactively if active segment would exceed configured segment_size_bytes,
+        // 32-bit file position limit (4GB), or 32-bit relative offset limit.
         let incoming_bytes: u64 = patched.iter().map(|(_, b)| b.len() as u64).sum();
-        let need_roll = self
-            .segments
-            .values()
-            .next_back()
-            .is_some_and(|s| s.size_bytes > 0 && s.size_bytes + incoming_bytes > self.config.segment_size_bytes);
+        let max_seg_bytes = self.config.segment_size_bytes.min(u32::MAX as u64);
+        let need_roll = self.segments.values().next_back().is_some_and(|s| {
+            s.size_bytes > 0
+                && (s.size_bytes.saturating_add(incoming_bytes) > max_seg_bytes
+                    || cursor_offset.saturating_sub(s.base_offset) >= i64::from(i32::MAX))
+        });
         if need_roll {
             let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
             if let Some(prev) = self.segments.values().next_back() {
@@ -430,11 +510,6 @@ impl PartitionLog {
             self.segments.insert(first_offset, new_seg);
         }
 
-        if self.epoch_index.assign(leader_epoch, first_offset) {
-            self.epoch_index
-                .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
-        }
-
         let sync = matches!(self.config.flush_policy, FlushPolicy::StrictSync);
         let active = self
             .segments
@@ -444,6 +519,13 @@ impl PartitionLog {
         active.append_batches(&patched, self.io.as_ref(), sync)?;
         if !sync {
             self.dirty.store(true, Ordering::Release);
+        }
+
+        // Record & persist leader epoch AFTER batch append succeeds so failed appends never
+        // pollute leader-epoch-checkpoint.
+        if self.epoch_index.assign(leader_epoch, first_offset) {
+            self.epoch_index
+                .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
         }
 
         for (hdr, frame) in patched {
@@ -464,28 +546,49 @@ impl PartitionLog {
 
     /// Appends already-offset-assigned batches from a Leader on a Follower replica.
     pub fn append_follower_batches(&mut self, raw_payload: Bytes) -> RkResult<Offset> {
+        if self.deleted {
+            return Err(RkError::kafka(
+                ErrorCode::UnknownTopicOrPartition,
+                "partition log has been deleted",
+            ));
+        }
         let batches = split_raw_batches(raw_payload)?;
         if batches.is_empty() {
             return Ok(self.log_end_offset());
         }
         let first_hdr = batches[0].0;
         let expected_leo = self.log_end_offset();
-        if first_hdr.base_offset != expected_leo {
+        // Allow `first_hdr.base_offset >= expected_leo` so followers replicating compacted
+        // topics with offset gaps do not deadlock with OffsetOutOfRange.
+        if first_hdr.base_offset < expected_leo {
             return Err(RkError::kafka(
                 ErrorCode::OffsetOutOfRange,
                 format!(
-                    "follower append offset mismatch: got {}, expected {expected_leo}",
+                    "follower append offset behind local LEO: got {}, expected >= {expected_leo}",
                     first_hdr.base_offset
                 ),
             ));
         }
+        // Validate strict monotonic non-overlapping offsets across all incoming batches.
+        let mut prev_next = first_hdr.base_offset;
+        for (hdr, _) in &batches {
+            if hdr.base_offset < prev_next {
+                return Err(RkError::CorruptData(format!(
+                    "non-monotonic follower batch offsets: {} < {prev_next}",
+                    hdr.base_offset
+                )));
+            }
+            prev_next = hdr.next_offset();
+        }
 
+        let last_next = prev_next;
         let incoming_bytes: u64 = batches.iter().map(|(_, b)| b.len() as u64).sum();
-        let need_roll = self
-            .segments
-            .values()
-            .next_back()
-            .is_some_and(|s| s.size_bytes > 0 && s.size_bytes + incoming_bytes > self.config.segment_size_bytes);
+        let max_seg_bytes = self.config.segment_size_bytes.min(u32::MAX as u64);
+        let need_roll = self.segments.values().next_back().is_some_and(|s| {
+            s.size_bytes > 0
+                && (s.size_bytes.saturating_add(incoming_bytes) > max_seg_bytes
+                    || last_next.saturating_sub(s.base_offset) >= i64::from(i32::MAX))
+        });
         if need_roll {
             let was_dirty = self.dirty.swap(false, Ordering::AcqRel);
             if let Some(prev) = self.segments.values().next_back() {
@@ -500,16 +603,6 @@ impl PartitionLog {
             self.segments.insert(first_hdr.base_offset, new_seg);
         }
 
-        for (hdr, _) in &batches {
-            if self
-                .epoch_index
-                .assign(hdr.partition_leader_epoch, hdr.base_offset)
-            {
-                self.epoch_index
-                    .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
-            }
-        }
-
         let sync = matches!(self.config.flush_policy, FlushPolicy::StrictSync);
         let active = self
             .segments
@@ -519,6 +612,20 @@ impl PartitionLog {
         active.append_batches(&batches, self.io.as_ref(), sync)?;
         if !sync {
             self.dirty.store(true, Ordering::Release);
+        }
+
+        let mut epoch_changed = false;
+        for (hdr, _) in &batches {
+            if self
+                .epoch_index
+                .assign(hdr.partition_leader_epoch, hdr.base_offset)
+            {
+                epoch_changed = true;
+            }
+        }
+        if epoch_changed {
+            self.epoch_index
+                .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
         }
         for (hdr, frame) in &batches {
             self.hot_tail.push(*hdr, frame.clone());
@@ -606,17 +713,45 @@ impl PartitionLog {
             });
         }
 
-        // Cold path: locate segment via BTreeMap range and read using pooled zero-copy pread
-        let Some((_, seg)) = self.segments.range(..=fetch_offset).next_back() else {
+        // Cold path: locate segment via BTreeMap range. If the floor segment ends before
+        // `fetch_offset` (e.g., compacted-away tail records or removed empty compacted segment),
+        // advance to the next surviving segment below `upper_offset` instead of stalling.
+        let mut target_seg = self.segments.range(..=fetch_offset).next_back();
+        if let Some((&floor_base, seg)) = target_seg {
+            if seg.next_offset <= fetch_offset {
+                target_seg = self
+                    .segments
+                    .range((
+                        std::ops::Bound::Excluded(floor_base),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .find(|(_, s)| s.next_offset > fetch_offset && s.base_offset < upper_offset);
+            }
+        } else {
+            // No floor segment at or before fetch_offset: either evicted to tiered storage
+            // (when fetch_offset < first_base) or empty gap.
             return Err(RkError::kafka(
                 ErrorCode::OffsetMovedToTieredStorage,
                 format!("offset {fetch_offset} evicted locally; fetch from tiered remote storage"),
             ));
+        }
+
+        let Some((_, seg)) = target_seg else {
+            return Ok(FetchLogResult {
+                batches: Vec::new(),
+                contiguous_raw: None,
+                aborted_txns,
+                high_watermark: self.high_watermark,
+                log_start_offset: self.log_start_offset,
+                served_from_hot_tail: false,
+                file_slice: None,
+            });
         };
+        let eff_fetch = fetch_offset.max(seg.base_offset);
         let res = if raw_only {
-            seg.read_range_raw_only(fetch_offset, upper_offset, max_bytes, self.io.as_ref())?
+            seg.read_range_raw_only(eff_fetch, upper_offset, max_bytes, self.io.as_ref())?
         } else {
-            seg.read_range(fetch_offset, upper_offset, max_bytes, self.io.as_ref())?
+            seg.read_range(eff_fetch, upper_offset, max_bytes, self.io.as_ref())?
         };
         Ok(FetchLogResult {
             batches: res.batches,
@@ -659,6 +794,41 @@ impl PartitionLog {
         Ok(None)
     }
 
+    /// Finds the first record with the maximum timestamp visible below the caller's upper bound
+    /// (`LSO` for `read_committed`, `HW` for `read_uncommitted`, or `LEO` for followers).
+    pub fn find_max_timestamp(
+        &self,
+        read_committed: bool,
+        is_follower: bool,
+    ) -> RkResult<Option<(TimestampMs, Offset)>> {
+        let upper_offset = if is_follower {
+            self.log_end_offset()
+        } else if read_committed {
+            self.last_stable_offset
+        } else {
+            self.high_watermark
+        };
+        if upper_offset <= self.log_start_offset {
+            return Ok(None);
+        }
+        let mut best: Option<(TimestampMs, Offset)> = None;
+        for seg in self.segments.values() {
+            if seg.base_offset >= upper_offset {
+                break;
+            }
+            if seg.next_offset <= self.log_start_offset {
+                continue;
+            }
+            if let Some((ts, off)) = seg.find_max_timestamp(upper_offset, self.io.as_ref())?
+                && off >= self.log_start_offset
+                && best.is_none_or(|(best_ts, _)| ts > best_ts)
+            {
+                best = Some((ts, off));
+            }
+        }
+        Ok(best)
+    }
+
     /// Truncates the log back to `target_offset` (used by follower epoch fencing on leader change).
     pub fn truncate_to(&mut self, target_offset: Offset) -> RkResult<()> {
         if target_offset >= self.log_end_offset() {
@@ -670,16 +840,26 @@ impl PartitionLog {
             .segments
             .keys()
             .copied()
-            .filter(|&base| base > target_offset || (base == target_offset && self.segments.len() > 1 && base > self.log_start_offset))
+            .filter(|&base| {
+                base > target_offset
+                    || (base == target_offset && self.segments.len() > 1 && base > self.log_start_offset)
+            })
             .collect();
         for base in to_remove {
-            if let Some(seg) = self.segments.remove(&base) {
+            if let Some(seg) = self.segments.get(&base) {
                 seg.delete_files(self.io.as_ref())?;
             }
+            self.segments.remove(&base);
         }
-        if let Some((_, active)) = self.segments.iter_mut().next_back() {
+        if self.segments.is_empty() {
+            // Re-seed an empty active segment at `target_offset` so future appends never fail
+            // with "no active segment" (e.g., when tiered eviction left first_base > target_offset).
+            let fresh = Segment::create(&self.dir, target_offset, self.io.as_ref())?;
+            self.segments.insert(target_offset, fresh);
+        } else if let Some((_, active)) = self.segments.iter_mut().next_back() {
             active.truncate_to(target_offset, self.io.as_ref())?;
         }
+        self.generation = self.generation.saturating_add(1);
         self.hot_tail.truncate_from(target_offset);
         self.compacted_up_to_offset = self.compacted_up_to_offset.min(target_offset);
         self.earliest_compacted_tombstone_ts = None;
@@ -691,6 +871,36 @@ impl PartitionLog {
         self.high_watermark = self.high_watermark.min(leo);
         self.last_stable_offset = self.last_stable_offset.min(self.high_watermark);
         self.persist_high_watermark()?;
+        Ok(())
+    }
+
+    /// Resets a lagging/new follower log directly to `new_base` when the leader's
+    /// `log_start_offset` has moved ahead of this follower's `log_end_offset`, preventing
+    /// infinite `OffsetOutOfRange` fetch loops.
+    pub fn reset_to_offset(&mut self, new_base: Offset) -> RkResult<()> {
+        let new_base = new_base.max(0);
+        let bases: Vec<Offset> = self.segments.keys().copied().collect();
+        for base in bases {
+            if let Some(seg) = self.segments.get(&base) {
+                seg.delete_files(self.io.as_ref())?;
+            }
+            self.segments.remove(&base);
+        }
+        let fresh = Segment::create(&self.dir, new_base, self.io.as_ref())?;
+        self.segments.insert(new_base, fresh);
+        self.generation = self.generation.saturating_add(1);
+        self.hot_tail.clear();
+        self.epoch_index.clear();
+        self.epoch_index
+            .persist(&self.dir.join("leader-epoch-checkpoint"), self.io.as_ref())?;
+        self.log_start_offset = new_base;
+        self.persist_log_start_offset()?;
+        self.high_watermark = new_base;
+        self.last_stable_offset = new_base;
+        self.persist_high_watermark()?;
+        self.compacted_up_to_offset = new_base;
+        self.earliest_compacted_tombstone_ts = None;
+        self.compacted_aborted_count = 0;
         Ok(())
     }
 
@@ -751,14 +961,17 @@ impl PartitionLog {
             .map(|(base, _)| *base)
             .collect();
         for base in deletable {
-            if let Some(seg) = self.segments.remove(&base) {
+            if let Some(seg) = self.segments.get(&base) {
                 seg.delete_files(self.io.as_ref())?;
             }
+            self.segments.remove(&base);
         }
         Ok(self.log_start_offset)
     }
 
     /// Enforces time-based (`retention_ms`) and size-based (`retention_bytes`) segment deletion.
+    /// Deletes strictly contiguous oldest sealed prefixes strictly below `min(HW, LSO)` so
+    /// middle-segment holes and premature deletion of open transactions are impossible.
     pub fn enforce_retention(
         &mut self,
         retention_ms: i64,
@@ -770,13 +983,15 @@ impl PartitionLog {
         }
         let mut deleted = 0usize;
         let active_base = *self.segments.keys().next_back().unwrap_or(&0);
+        let safe_upper = self.last_stable_offset.min(self.high_watermark);
 
         if retention_ms >= 0 {
             let expired: Vec<Offset> = self
                 .segments
                 .iter()
-                .filter(|(base, seg)| {
+                .take_while(|(base, seg)| {
                     **base < active_base
+                        && seg.next_offset <= safe_upper
                         && (seg.size_bytes == 0
                             || (seg.max_timestamp >= 0
                                 && now_ms.saturating_sub(seg.max_timestamp) > retention_ms))
@@ -784,10 +999,11 @@ impl PartitionLog {
                 .map(|(base, _)| *base)
                 .collect();
             for base in expired {
-                if let Some(seg) = self.segments.remove(&base) {
+                if let Some(seg) = self.segments.get(&base) {
                     seg.delete_files(self.io.as_ref())?;
-                    deleted += 1;
                 }
+                self.segments.remove(&base);
+                deleted += 1;
             }
         }
 
@@ -798,10 +1014,14 @@ impl PartitionLog {
                 if oldest_base >= active_base {
                     break;
                 }
-                if let Some(seg) = self.segments.remove(&oldest_base) {
-                    seg.delete_files(self.io.as_ref())?;
-                    deleted += 1;
+                if self.segments[&oldest_base].next_offset > safe_upper {
+                    break;
                 }
+                if let Some(seg) = self.segments.get(&oldest_base) {
+                    seg.delete_files(self.io.as_ref())?;
+                }
+                self.segments.remove(&oldest_base);
+                deleted += 1;
             }
         }
 
@@ -810,6 +1030,13 @@ impl PartitionLog {
             if next_start != self.log_start_offset {
                 self.log_start_offset = next_start;
                 self.persist_log_start_offset()?;
+                if self.high_watermark < next_start {
+                    self.high_watermark = next_start;
+                    self.hw_dirty.store(true, Ordering::Release);
+                }
+                if self.last_stable_offset < next_start {
+                    self.last_stable_offset = next_start;
+                }
             }
         }
         Ok(deleted)
@@ -851,6 +1078,7 @@ impl PartitionLog {
                 next_offset: seg.next_offset,
                 log_path: seg.log_path.clone(),
                 txn_index: seg.txn_index.clone(),
+                log_generation: self.generation,
             })
             .collect();
         if inputs.is_empty() {
@@ -879,38 +1107,65 @@ impl PartitionLog {
     /// Atomically swaps pre-staged `.log.cleaned` files into sealed segments while NEVER
     /// removing the active segment or losing existing segments if an I/O error occurs.
     pub fn apply_staged_compaction(&mut self, staged: StagedCompaction) -> RkResult<CompactionStats> {
+        if staged.log_generation != self.generation {
+            // Log was truncated or reset while background compaction ran; discard stale staging files.
+            for st in &staged.segments {
+                let _ = self.io.remove_file(&st.tmp_log_path);
+            }
+            return Ok(CompactionStats {
+                segments_cleaned: 0,
+                records_in: 0,
+                records_out: 0,
+                tombstones_removed: 0,
+            });
+        }
         let Some(&active_base) = self.segments.keys().next_back() else {
+            for st in &staged.segments {
+                let _ = self.io.remove_file(&st.tmp_log_path);
+            }
             return Ok(staged.stats);
         };
         let mut applied_any = false;
-        for st in staged.segments {
+        let segs = staged.segments;
+        for idx in 0..segs.len() {
+            let st = &segs[idx];
             if st.base_offset >= active_base || !self.segments.contains_key(&st.base_offset) {
                 let _ = self.io.remove_file(&st.tmp_log_path);
                 continue;
             }
-            if st.is_empty {
+            let step_res: RkResult<()> = if st.is_empty {
                 let _ = self.io.remove_file(&st.tmp_log_path);
                 if let Some(seg) = self.segments.get(&st.base_offset) {
                     seg.delete_files(self.io.as_ref())?;
                 }
                 self.segments.remove(&st.base_offset);
                 applied_any = true;
+                Ok(())
             } else {
                 let log_path = self.segments[&st.base_offset].log_path.clone();
-                if let Err(err) = self.io.rename(&st.tmp_log_path, &log_path) {
-                    let _ = self.io.remove_file(&st.tmp_log_path);
-                    return Err(err);
-                }
+                self.io.rename(&st.tmp_log_path, &log_path)?;
                 self.io.sync_dir(&self.dir)?;
-                let rebuilt = Segment::open_and_recover_with_policy(
+                let mut rebuilt = Segment::open_and_recover_with_policy(
                     &self.dir,
                     st.base_offset,
                     self.io.as_ref(),
                     false,
                 )?;
+                let _ = rebuilt.txn_index.prune_below(
+                    rebuilt.base_offset,
+                    &rebuilt.txnindex_path,
+                    self.io.as_ref(),
+                );
                 rebuilt.release_write_handles(self.io.as_ref());
                 self.segments.insert(st.base_offset, rebuilt);
                 applied_any = true;
+                Ok(())
+            };
+            if let Err(err) = step_res {
+                for rem in &segs[idx..] {
+                    let _ = self.io.remove_file(&rem.tmp_log_path);
+                }
+                return Err(err);
             }
         }
         self.compacted_up_to_offset = self
@@ -999,6 +1254,14 @@ impl PartitionLog {
         self.dirty.store(true, Ordering::Release);
     }
 
+    pub fn requeue_failed_flush(&self, path: PathBuf) {
+        let mut guard = self.pending_sealed_flush.lock();
+        if !guard.contains(&path) {
+            guard.push(path);
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
     /// Reads all sealed (non-active) segments strictly below `min(LSO, HW)` not yet present in
     /// `already_uploaded_bases` so KIP-405 Tiered Storage never offloads or evicts an active open
     /// transaction before completion.
@@ -1053,7 +1316,7 @@ impl PartitionLog {
             let expired: Vec<Offset> = self
                 .segments
                 .iter()
-                .filter(|(base, seg)| {
+                .take_while(|(base, seg)| {
                     **base < active_base
                         && uploaded_bases.contains(*base)
                         && seg.max_timestamp >= 0
@@ -1062,28 +1325,28 @@ impl PartitionLog {
                 .map(|(base, _)| *base)
                 .collect();
             for base in expired {
-                if let Some(seg) = self.segments.remove(&base) {
+                if let Some(seg) = self.segments.get(&base) {
                     seg.delete_files(self.io.as_ref())?;
-                    evicted += 1;
                 }
+                self.segments.remove(&base);
+                evicted += 1;
             }
         }
 
         if local_retention_bytes >= 0 {
             let limit = local_retention_bytes as u64;
             while self.total_size_bytes() > limit && self.segments.len() > 1 {
-                let candidate = self
-                    .segments
-                    .keys()
-                    .copied()
-                    .find(|&b| b < active_base && uploaded_bases.contains(&b));
-                let Some(base) = candidate else {
+                let Some(&oldest_base) = self.segments.keys().next() else {
                     break;
                 };
-                if let Some(seg) = self.segments.remove(&base) {
-                    seg.delete_files(self.io.as_ref())?;
-                    evicted += 1;
+                if oldest_base >= active_base || !uploaded_bases.contains(&oldest_base) {
+                    break;
                 }
+                if let Some(seg) = self.segments.get(&oldest_base) {
+                    seg.delete_files(self.io.as_ref())?;
+                }
+                self.segments.remove(&oldest_base);
+                evicted += 1;
             }
         }
 

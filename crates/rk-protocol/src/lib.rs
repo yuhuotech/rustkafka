@@ -15,7 +15,9 @@ pub mod generated {
     include!(concat!(env!("OUT_DIR"), "/generated.rs"));
 }
 
-pub use compression::{CompressionType, compress, decompress};
+pub use compression::{
+    CompressionType, DEFAULT_MAX_DECOMPRESSED_BYTES, compress, decompress, decompress_bounded,
+};
 pub use frame::{
     DecodedRequest, FrameDecodeResult, decode_request_frame, decode_response_frame,
     encode_request_frame, encode_response_frame, encode_response_frame_vectored,
@@ -158,6 +160,35 @@ mod tests {
                 assert_eq!(r.body, meta);
             }
             _ => panic!("expected request"),
+        }
+    }
+
+    #[test]
+    fn librdkafka_metadata_v13_all_topics_trailing_bytes_compat() {
+        // Real wire bytes captured from librdkafka 2.16.0 (confluent-kafka / rdkafka)
+        // for MetadataRequest v13 with topics=null (all topics). librdkafka writes
+        // 00 00 00 00 instead of 00 for the compact null array, leaving 3 trailing
+        // bytes (01 00 00) that Apache Kafka accepts without closing the socket.
+        let wire: &[u8] = &[
+            0x00, 0x03, // api_key = Metadata (3)
+            0x00, 0x0d, // api_version = 13
+            0x00, 0x00, 0x00, 0x03, // correlation_id = 3
+            0x00, 0x07, b'r', b'd', b'k', b'a', b'f', b'k', b'a', // client_id = "rdkafka"
+            0x00, // header tagged fields = 0
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, // body + 3 librdkafka trailing bytes
+        ];
+        let decoded = decode_request_frame(Bytes::copy_from_slice(wire)).unwrap();
+        match decoded {
+            FrameDecodeResult::Request(r) => {
+                assert_eq!(r.api_key, ApiKey::Metadata);
+                assert_eq!(r.api_version, 13);
+                assert_eq!(r.correlation_id, 3);
+                match r.body {
+                    RequestBody::Metadata(m) => assert!(m.topics.is_none()),
+                    other => panic!("unexpected body: {other:?}"),
+                }
+            }
+            other => panic!("unexpected frame result: {other:?}"),
         }
     }
 }

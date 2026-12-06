@@ -654,18 +654,19 @@ fn format_generalized_time(unix_secs: i64) -> String {
 
 /// Parses Kerberos GeneralizedTime (`YYYYMMDDHHMMSSZ`) into UNIX seconds.
 fn parse_generalized_time(raw: &[u8]) -> RkResult<i64> {
+    // Strictly require 14 ASCII digits followed by 'Z' BEFORE slicing to eliminate UTF-8 boundary panics.
+    if raw.len() != 15 || raw[14] != b'Z' || !raw[..14].iter().all(u8::is_ascii_digit) {
+        return Err(RkError::kafka(
+            ErrorCode::SaslAuthenticationFailed,
+            "malformed Kerberos GeneralizedTime",
+        ));
+    }
     let s = std::str::from_utf8(raw).map_err(|_| {
         RkError::kafka(
             ErrorCode::SaslAuthenticationFailed,
             "invalid Kerberos GeneralizedTime UTF-8",
         )
     })?;
-    if s.len() < 15 || !s.ends_with('Z') {
-        return Err(RkError::kafka(
-            ErrorCode::SaslAuthenticationFailed,
-            format!("malformed Kerberos GeneralizedTime '{s}'"),
-        ));
-    }
     let year: i64 = s[0..4].parse().map_err(|_| {
         RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid year in time")
     })?;
@@ -684,6 +685,17 @@ fn parse_generalized_time(raw: &[u8]) -> RkResult<i64> {
     let second: i64 = s[12..14].parse().map_err(|_| {
         RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid sec in time")
     })?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return Err(RkError::kafka(
+            ErrorCode::SaslAuthenticationFailed,
+            "out-of-range Kerberos GeneralizedTime component",
+        ));
+    }
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
@@ -863,6 +875,18 @@ pub fn verify_gssapi_wrap_token(
             "invalid RFC 4121 GSS_Wrap TOK_ID",
         ));
     }
+    if token[3] != 0xff {
+        return Err(RkError::kafka(
+            ErrorCode::SaslAuthenticationFailed,
+            "invalid RFC 4121 GSS_Wrap Filler byte",
+        ));
+    }
+    if (token[2] & 0x02) != 0 {
+        return Err(RkError::kafka(
+            ErrorCode::SaslAuthenticationFailed,
+            "encrypted (Sealed=1) GSS_Wrap tokens are not supported",
+        ));
+    }
     let sent_by_acceptor = (token[2] & 0x01) != 0;
     if sent_by_acceptor != expect_from_acceptor {
         return Err(RkError::kafka(
@@ -934,6 +958,11 @@ enum GssapiStep {
     AwaitingClientSecurityLayer,
 }
 
+const MAX_GSSAPI_TOKEN_BYTES: usize = 64 * 1024;
+const MAX_REPLAY_CACHE_ENTRIES: usize = 100_000;
+/// RFC 4120 TicketFlags bit 6 (MSB-first): `invalid` ticket flag.
+const TICKET_FLAG_INVALID: u32 = 0x0200_0000;
+
 #[derive(Debug, Clone)]
 pub struct GssapiServerSession {
     step: GssapiStep,
@@ -941,6 +970,14 @@ pub struct GssapiServerSession {
     full_principal: String,
     session_key: EncryptionKey,
     seq_num: u64,
+    ticket_endtime_ms: i64,
+}
+
+impl GssapiServerSession {
+    /// Returns the authenticated Kerberos ticket expiration timestamp in Unix milliseconds.
+    pub fn ticket_endtime_ms(&self) -> i64 {
+        self.ticket_endtime_ms
+    }
 }
 
 impl KerberosAuthenticator {
@@ -982,6 +1019,12 @@ impl KerberosAuthenticator {
         initial_token: &[u8],
         now_ms: TimestampMs,
     ) -> RkResult<(GssapiServerSession, Vec<u8>)> {
+        if initial_token.len() > MAX_GSSAPI_TOKEN_BYTES {
+            return Err(RkError::kafka(
+                ErrorCode::SaslAuthenticationFailed,
+                "GSSAPI initial token exceeds 64 KiB limit",
+            ));
+        }
         // 1. Unwrap GSS-API InitialContextToken (APPLICATION 0 + KRB5 OID + TOK_ID 0x0100)
         let (outer, _) = read_der_tlv(initial_token)?;
         if outer.tag != 0x60 {
@@ -1125,12 +1168,25 @@ impl KerberosAuthenticator {
             ));
         }
         let (enc_tkt_seq, _) = read_der_tlv(enc_tkt_app.content)?;
+        let mut tkt_flags: u32 = 0;
         let mut session_key: Option<EncryptionKey> = None;
         let mut tkt_crealm = String::new();
         let mut tkt_cname: Vec<String> = Vec::new();
+        let mut tkt_starttime: Option<i64> = None;
         let mut tkt_endtime: Option<i64> = None;
         for ch in read_der_children(enc_tkt_seq.content)? {
             match ch.tag {
+                0xa0 => {
+                    let (bs, _) = read_der_tlv(ch.content)?;
+                    if bs.content.len() >= 5 {
+                        tkt_flags = u32::from_be_bytes([
+                            bs.content[1],
+                            bs.content[2],
+                            bs.content[3],
+                            bs.content[4],
+                        ]);
+                    }
+                }
                 0xa1 => session_key = Some(parse_encryption_key(ch.content)?),
                 0xa2 => {
                     let (r, _) = read_der_tlv(ch.content)?;
@@ -1141,6 +1197,10 @@ impl KerberosAuthenticator {
                         .to_string();
                 }
                 0xa3 => tkt_cname = parse_principal_name(ch.content)?,
+                0xa6 => {
+                    let (t, _) = read_der_tlv(ch.content)?;
+                    tkt_starttime = Some(parse_generalized_time(t.content)?);
+                }
                 0xa7 => {
                     let (t, _) = read_der_tlv(ch.content)?;
                     tkt_endtime = Some(parse_generalized_time(t.content)?);
@@ -1148,21 +1208,40 @@ impl KerberosAuthenticator {
                 _ => {}
             }
         }
+        if (tkt_flags & TICKET_FLAG_INVALID) != 0 {
+            return Err(RkError::kafka(
+                ErrorCode::SaslAuthenticationFailed,
+                "Kerberos ticket carries INVALID flag",
+            ));
+        }
         let session_key = session_key.ok_or_else(|| {
             RkError::kafka(
                 ErrorCode::SaslAuthenticationFailed,
                 "EncTicketPart missing session key",
             )
         })?;
+        let endtime = tkt_endtime.ok_or_else(|| {
+            RkError::kafka(
+                ErrorCode::SaslAuthenticationFailed,
+                "EncTicketPart missing mandatory endtime",
+            )
+        })?;
         let now_secs = now_ms / 1000;
-        if let Some(endtime) = tkt_endtime
-            && now_secs > endtime + self.allowed_clock_skew_secs
+        if let Some(starttime) = tkt_starttime
+            && now_secs + self.allowed_clock_skew_secs < starttime
         {
+            return Err(RkError::kafka(
+                ErrorCode::SaslAuthenticationFailed,
+                "Kerberos ticket not yet valid (starttime)",
+            ));
+        }
+        if now_secs > endtime + self.allowed_clock_skew_secs {
             return Err(RkError::kafka(
                 ErrorCode::SaslAuthenticationFailed,
                 "Kerberos ticket expired",
             ));
         }
+        let ticket_endtime_ms = endtime.saturating_mul(1000);
 
         // 5. Decrypt Authenticator using Ticket session key (usage 11)
         let auth_plain = krb5_decrypt(
@@ -1233,7 +1312,7 @@ impl KerberosAuthenticator {
             ));
         }
 
-        // 6. Replay cache check
+        // 6. Bounded replay cache check
         let replay_key = format!(
             "{}@{}:{}:{}",
             tkt_cname.join("/"),
@@ -1250,11 +1329,21 @@ impl KerberosAuthenticator {
                     "Kerberos AP-REQ replay detected",
                 ));
             }
+            if rc.len() >= MAX_REPLAY_CACHE_ENTRIES {
+                // Evict oldest 10% so memory stays strictly bounded under flood
+                let mut entries: Vec<(String, i64)> =
+                    rc.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                let evict_count = (MAX_REPLAY_CACHE_ENTRIES / 10).max(1);
+                for (k, _) in entries.into_iter().take(evict_count) {
+                    rc.remove(&k);
+                }
+            }
             rc.insert(replay_key, now_secs);
         }
 
         let effective_key = subkey.unwrap_or_else(|| session_key.clone());
-        let local_user = principal_to_local(&tkt_cname[0]);
+        let local_user = principal_to_local(&tkt_cname, &tkt_crealm, &service_key.realm);
         let full_principal = format!("{}@{}", tkt_cname.join("/"), tkt_crealm);
 
         // 7. If mutual auth requested, respond with GSS-API AP-REP; else jump straight to RFC 4752 GSS_Wrap
@@ -1301,6 +1390,7 @@ impl KerberosAuthenticator {
                     full_principal,
                     session_key: effective_key,
                     seq_num,
+                    ticket_endtime_ms,
                 },
                 response,
             ))
@@ -1319,6 +1409,7 @@ impl KerberosAuthenticator {
                     full_principal,
                     session_key: effective_key,
                     seq_num,
+                    ticket_endtime_ms,
                 },
                 server_wrap,
             ))
@@ -1333,6 +1424,12 @@ impl KerberosAuthenticator {
         session: &mut GssapiServerSession,
         client_bytes: &[u8],
     ) -> RkResult<(Option<String>, Vec<u8>)> {
+        if client_bytes.len() > MAX_GSSAPI_TOKEN_BYTES {
+            return Err(RkError::kafka(
+                ErrorCode::SaslAuthenticationFailed,
+                "GSSAPI continuation token exceeds 64 KiB limit",
+            ));
+        }
         match session.step {
             GssapiStep::AwaitingMutualFinish => {
                 // Client sends empty token after validating AP-REP; server now sends RFC 4752 security layer offer
@@ -1353,13 +1450,18 @@ impl KerberosAuthenticator {
                     false,
                     client_bytes,
                 )?;
-                if unwrapped.len() < 4 || (unwrapped[0] & 0x01) == 0 {
+                if unwrapped.len() < 4 || unwrapped[0] != 0x01 {
                     return Err(RkError::kafka(
                         ErrorCode::SaslAuthenticationFailed,
-                        "GSSAPI client security layer missing QOP=auth",
+                        "GSSAPI client security layer must negotiate exact QOP=auth (0x01)",
                     ));
                 }
-                let authzid = std::str::from_utf8(&unwrapped[4..]).unwrap_or("");
+                let authzid = std::str::from_utf8(&unwrapped[4..]).map_err(|_| {
+                    RkError::kafka(
+                        ErrorCode::SaslAuthenticationFailed,
+                        "GSSAPI authzid contains invalid UTF-8",
+                    )
+                })?;
                 let local_short = session.client_principal.trim_start_matches("User:");
                 if !authzid.is_empty()
                     && authzid != local_short
@@ -1380,11 +1482,16 @@ impl KerberosAuthenticator {
     }
 }
 
-/// Maps primary Kerberos principal name to Kafka `User:<local>` format.
-fn principal_to_local(primary: &str) -> String {
-    let short = primary.split('@').next().unwrap_or(primary);
-    let short = short.split('/').next().unwrap_or(short);
-    format!("User:{short}")
+/// Maps Kerberos principal to Kafka `User:<...>` format safely:
+/// - Single-component primary in the broker's own realm maps to `User:<primary>`.
+/// - Multi-component (`primary/instance`) or cross-realm principals retain their full qualified
+///   identity (`User:<components>@<REALM>`) so `admin/evil@UNTRUSTED.COM` can NEVER impersonate `User:admin`.
+fn principal_to_local(cname: &[String], client_realm: &str, service_realm: &str) -> String {
+    if cname.len() == 1 && client_realm == service_realm && !cname[0].contains('/') && !cname[0].contains('@') {
+        format!("User:{}", cname[0])
+    } else {
+        format!("User:{}@{client_realm}", cname.join("/"))
+    }
 }
 
 /// Constructs a genuine RFC 4120/4121 encrypted GSS-API `AP-REQ` token (for client tools & tests).

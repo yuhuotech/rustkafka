@@ -58,6 +58,12 @@ pub fn decode_request_frame(mut payload: Bytes) -> RkResult<FrameDecodeResult> {
     let hdr_version = api_key.request_header_version(api_version);
     let header = RequestHeader::decode(&mut payload, hdr_version)?;
     let body = RequestBody::decode(api_key, api_version, &mut payload)?;
+    // Match Apache Kafka's AbstractRequest.parseRequest: do NOT reject trailing
+    // bytes after decoding a length-prefixed request frame. Real-world clients
+    // (notably librdkafka 2.x writing a 4-byte zero i32 instead of a 1-byte
+    // compact null array for flexible MetadataRequest all-topics queries) emit
+    // unused trailing bytes that Apache Kafka silently ignores because TCP
+    // framing is already strictly delimited by the outer 4-byte frame length.
 
     Ok(FrameDecodeResult::Request(Box::new(DecodedRequest {
         api_key,
@@ -111,7 +117,12 @@ pub fn encode_response_frame(
     header.encode(&mut payload, hdr_version)?;
     body.encode(api_version, &mut payload)?;
 
-    let body_len = (payload.len() - 4) as i32;
+    let body_len = i32::try_from(payload.len() - 4).map_err(|_| {
+        RkError::Protocol(format!(
+            "encoded response exceeds i32::MAX: {} bytes",
+            payload.len() - 4
+        ))
+    })?;
     payload[0..4].copy_from_slice(&body_len.to_be_bytes());
     Ok(payload.freeze())
 }
@@ -136,7 +147,7 @@ pub fn encode_response_frame_vectored(
     };
     header.encode(&mut payload, hdr_version)?;
     body.encode(api_version, &mut payload)?;
-    Ok(payload.finish_vectored_frame())
+    payload.finish_vectored_frame()
 }
 
 /// Encodes a KIP-482 fallback `ApiVersionsResponse` (v0) for unsupported client versions.
@@ -174,7 +185,12 @@ pub fn encode_request_frame(
     header.encode(&mut payload, hdr_version)?;
     body.encode(api_version, &mut payload)?;
 
-    let body_len = (payload.len() - 4) as i32;
+    let body_len = i32::try_from(payload.len() - 4).map_err(|_| {
+        RkError::Protocol(format!(
+            "encoded request exceeds i32::MAX: {} bytes",
+            payload.len() - 4
+        ))
+    })?;
     payload[0..4].copy_from_slice(&body_len.to_be_bytes());
     Ok(payload.freeze())
 }

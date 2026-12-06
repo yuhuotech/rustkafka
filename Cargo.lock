@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "rk-admin-http"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "axum",
  "base64",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "rk-broker"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1438,24 +1438,28 @@ dependencies = [
 
 [[package]]
 name = "rk-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "clap",
+ "rcgen",
  "rk-admin-http",
  "rk-broker",
  "rk-common",
  "rk-config",
  "rk-protocol",
+ "rk-security",
  "serde_json",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
 ]
 
 [[package]]
 name = "rk-common"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1465,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "rk-config"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "rk-common",
  "serde",
@@ -1475,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "rk-coordinator"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "parking_lot",
@@ -1487,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "rk-metadata"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "arc-swap",
  "rk-common",
@@ -1499,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "rk-protocol"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1516,7 +1520,7 @@ dependencies = [
 
 [[package]]
 name = "rk-protocol-gen"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -1524,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "rk-raft"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bincode",
  "crc32c",
@@ -1546,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "rk-replication"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bytes",
  "dashmap",
@@ -1563,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "rk-security"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1589,7 +1593,7 @@ dependencies = [
 
 [[package]]
 name = "rk-server"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "clap",
  "mimalloc",
@@ -1600,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "rk-storage"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "axum",
  "bytes",

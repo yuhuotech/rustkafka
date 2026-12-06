@@ -30,25 +30,31 @@ use rk_protocol::messages::streams_group_topology_description_update_request::{
     StreamsGroupTopologyDescriptionUpdateRequest, TopologyDescriptionNode as ProtoUpdNode,
 };
 use rk_protocol::messages::streams_group_topology_description_update_response::StreamsGroupTopologyDescriptionUpdateResponse;
-use rk_security::{OP_DESCRIBE, OP_READ, RESOURCE_GROUP};
+use rk_security::{OP_DESCRIBE, OP_READ, RESOURCE_GROUP, RESOURCE_TOPIC};
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
 
-async fn persist_streams_group(inner: &Arc<BrokerInner>, group_id: &str) {
+async fn persist_streams_group(inner: &Arc<BrokerInner>, group_id: &str) -> ErrorCode {
     let payload = {
         let sc = inner.streams_coordinator.read();
         sc.export_group(group_id)
             .and_then(|g| serde_json::to_vec(g).ok())
     };
     if let Some(bytes) = payload {
-        let _ = inner
+        match inner
             .raft
             .propose(MetadataCommand::UpsertStreamsGroup {
                 group_id: group_id.to_string(),
                 payload: bytes,
             })
-            .await;
+            .await
+        {
+            Ok(_) => ErrorCode::None,
+            Err(_) => ErrorCode::CoordinatorNotAvailable,
+        }
+    } else {
+        ErrorCode::None
     }
 }
 
@@ -58,6 +64,17 @@ pub async fn handle_streams_group_heartbeat(
     client_id: Option<&str>,
     req: StreamsGroupHeartbeatRequest,
 ) -> StreamsGroupHeartbeatResponse {
+    if let Err(ec) = super::ensure_is_coordinator(inner).await {
+        return StreamsGroupHeartbeatResponse {
+            throttle_time_ms: 0,
+            error_code: ec.code(),
+            error_message: Some(ec.to_string()),
+            member_id: req.member_id,
+            member_epoch: req.member_epoch,
+            heartbeat_interval_ms: 5_000,
+            ..Default::default()
+        };
+    }
     inner.sync_coordinators_if_needed();
     let meta = inner.metadata_cache.load();
     if !inner.authorizer.is_allowed(
@@ -77,6 +94,31 @@ pub async fn handle_streams_group_heartbeat(
             heartbeat_interval_ms: 5_000,
             ..Default::default()
         };
+    }
+    // Enforce Topic READ ACL on declared topology source topics
+    if let Some(ref topo) = req.topology {
+        for st in &topo.subtopologies {
+            for src in &st.source_topics {
+                if !inner.authorizer.is_allowed(
+                    &conn.principal,
+                    &conn.peer_host,
+                    RESOURCE_TOPIC,
+                    src,
+                    OP_READ,
+                    &meta.acls,
+                ) {
+                    return StreamsGroupHeartbeatResponse {
+                        throttle_time_ms: 0,
+                        error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                        error_message: Some(format!("not authorized to read source topic '{src}'")),
+                        member_id: req.member_id,
+                        member_epoch: req.member_epoch,
+                        heartbeat_interval_ms: 5_000,
+                        ..Default::default()
+                    };
+                }
+            }
+        }
     }
 
     let topology = req.topology.map(|t| StreamsTopology {
@@ -147,8 +189,14 @@ pub async fn handle_streams_group_heartbeat(
             .collect()
     });
 
+    let owned_active_tasks = req.active_tasks.map(|v| {
+        v.into_iter()
+            .map(|t| (t.subtopology_id, t.partitions))
+            .collect::<BTreeMap<_, _>>()
+    });
+
     let group_id = req.group_id.clone();
-    let out = inner.streams_coordinator.write().heartbeat(
+    let mut out = inner.streams_coordinator.write().heartbeat(
         StreamsHeartbeatInput {
             group_id: req.group_id,
             member_id: req.member_id,
@@ -163,6 +211,7 @@ pub async fn handle_streams_group_heartbeat(
             client_tags,
             task_offsets,
             task_end_offsets,
+            owned_active_tasks,
             shutdown_application: req.shutdown_application,
             client_id: client_id.unwrap_or_default().to_string(),
             client_host: conn.peer_host.clone(),
@@ -172,7 +221,11 @@ pub async fn handle_streams_group_heartbeat(
     );
 
     if out.error_code == ErrorCode::None {
-        persist_streams_group(inner, &group_id).await;
+        let persist_ec = persist_streams_group(inner, &group_id).await;
+        if persist_ec != ErrorCode::None {
+            out.error_code = persist_ec;
+            out.error_message = Some(persist_ec.to_string());
+        }
     }
 
     let (active_tasks, standby_tasks, warmup_tasks) = match out.assignment {
@@ -562,6 +615,14 @@ pub async fn handle_streams_group_topology_description_update(
     conn: &ConnectionContext,
     req: StreamsGroupTopologyDescriptionUpdateRequest,
 ) -> StreamsGroupTopologyDescriptionUpdateResponse {
+    if let Err(ec) = super::ensure_is_coordinator(inner).await {
+        return StreamsGroupTopologyDescriptionUpdateResponse {
+            throttle_time_ms: 0,
+            error_code: ec.code(),
+            error_message: Some(ec.to_string()),
+            ..Default::default()
+        };
+    }
     inner.sync_coordinators_if_needed();
     let meta = inner.metadata_cache.load();
     if !inner.authorizer.is_allowed(
@@ -609,11 +670,11 @@ pub async fn handle_streams_group_topology_description_update(
     );
     match res {
         Ok(()) => {
-            persist_streams_group(inner, &req.group_id).await;
+            let persist_ec = persist_streams_group(inner, &req.group_id).await;
             StreamsGroupTopologyDescriptionUpdateResponse {
                 throttle_time_ms: 0,
-                error_code: ErrorCode::None.code(),
-                error_message: None,
+                error_code: persist_ec.code(),
+                error_message: (persist_ec != ErrorCode::None).then(|| persist_ec.to_string()),
                 ..Default::default()
             }
         }

@@ -330,7 +330,7 @@
           </svg>
         </div>
         <span class="brand-title">RustKafka</span>
-        <span class="brand-ver" id="sb-ver">v0.1.5</span>
+        <span class="brand-ver" id="sb-ver">v0.1.8</span>
       </div>
 
       <div class="nav-section" data-i18n="nav_cluster">集群监控</div>
@@ -400,6 +400,7 @@
             <option value="15000" data-i18n="poll_15s">自动刷新 15s</option>
             <option value="0" data-i18n="poll_off">暂停刷新</option>
           </select>
+          <button class="btn btn-ghost" onclick="openAuthModal()" id="auth-btn" title="Admin Authentication">🔑</button>
           <button class="btn btn-ghost" onclick="toggleLang()" id="lang-btn" title="Switch Language">EN</button>
           <button class="btn btn-ghost" onclick="toggleTheme()" id="theme-btn" title="Toggle Light/Dark Theme">🌙</button>
           <button class="btn" onclick="refreshAll(true)">
@@ -860,6 +861,45 @@
     </div>
   </div>
 
+  <!-- MODAL: ADMIN AUTHENTICATION -->
+  <div class="modal-backdrop" id="modal-auth">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 data-i18n="modal_auth_title">管理控制台身份认证</h3>
+        <button class="btn btn-sm btn-ghost" onclick="closeModal('modal-auth')">✕</button>
+      </div>
+      <div class="modal-body form-grid">
+        <div class="form-field">
+          <label class="form-label" data-i18n="lbl_auth_mode">认证方式</label>
+          <select class="select" id="auth-mode" onchange="toggleAuthModeFields()">
+            <option value="bearer">Bearer Token (admin_http_token)</option>
+            <option value="basic">HTTP Basic (SASL / SCRAM User)</option>
+          </select>
+        </div>
+        <div class="form-field" id="auth-bearer-wrap">
+          <label class="form-label">Bearer Token</label>
+          <input class="input mono" id="auth-token" type="password" placeholder="Enter admin_http_token..." />
+        </div>
+        <div class="form-grid" id="auth-basic-wrap" style="display:none;">
+          <div class="form-field">
+            <label class="form-label" data-i18n="lbl_username">用户名</label>
+            <input class="input mono" id="auth-user" placeholder="admin" />
+          </div>
+          <div class="form-field">
+            <label class="form-label" data-i18n="lbl_password">密码</label>
+            <input class="input mono" id="auth-pass" type="password" placeholder="password" />
+          </div>
+        </div>
+        <div class="form-hint" data-i18n="hint_auth_storage">凭据仅保存在当前标签页 sessionStorage，关闭标签页即自动清除。</div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" onclick="clearAuthCreds()" data-i18n="btn_logout">清除凭据</button>
+        <button class="btn" onclick="closeModal('modal-auth')" data-i18n="btn_cancel">取消</button>
+        <button class="btn btn-primary" onclick="saveAuthCreds()" data-i18n="btn_save_auth">应用并刷新</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast-stack" id="toasts"></div>
 
   <script>
@@ -893,6 +933,9 @@
         ops_endpoints: '运维探针与 API 端点', cfg_title: '当前生效运行配置（敏感凭据已脱敏）',
         prom_title: '实时 Prometheus 指标预览',
         modal_create_title: '创建新主题 (Topic)', modal_scale_title: '在线扩容分区', modal_del_title: '确认删除主题',
+        modal_auth_title: '管理控制台身份认证', lbl_auth_mode: '认证方式', lbl_username: '用户名', lbl_password: '密码',
+        hint_auth_storage: '凭据仅保存在当前标签页 sessionStorage，关闭标签页即自动清除。',
+        btn_logout: '清除凭据', btn_save_auth: '应用并刷新',
         hint_topic_name: '支持字母、数字、点(.)、下划线(_)与短横线(-)',
         ph_search_topic: '搜索主题名称...', ph_offset: '起始 Offset (可选)',
         ph_search_msg: '按 Key 或 Value 关键词过滤...', ph_search_group: '搜索 Group ID...',
@@ -930,6 +973,9 @@
         ops_endpoints: 'Health Probes & Endpoints', cfg_title: 'Effective Runtime Config (Secrets Redacted)',
         prom_title: 'Live Prometheus /metrics',
         modal_create_title: 'Create Topic', modal_scale_title: 'Scale Partitions', modal_del_title: 'Confirm Topic Deletion',
+        modal_auth_title: 'Admin Console Authentication', lbl_auth_mode: 'Auth Scheme', lbl_username: 'Username', lbl_password: 'Password',
+        hint_auth_storage: 'Stored in tab-scoped sessionStorage only and cleared when tab closes.',
+        btn_logout: 'Clear', btn_save_auth: 'Apply & Refresh',
         hint_topic_name: 'Alphanumeric, dot (.), underscore (_), or hyphen (-)',
         ph_search_topic: 'Filter topics...', ph_offset: 'Start offset...',
         ph_search_msg: 'Search key or value...', ph_search_group: 'Filter Group ID...',
@@ -1066,13 +1112,66 @@
       if (state.pollMs > 0) state.pollTimer = setInterval(() => refreshAll(false), state.pollMs);
     }
 
+    function getAuthHeader() {
+      return sessionStorage.getItem('rk_admin_auth') || '';
+    }
+
+    function openAuthModal() {
+      openModal('modal-auth');
+      toggleAuthModeFields();
+    }
+
+    function toggleAuthModeFields() {
+      const mode = document.getElementById('auth-mode').value;
+      document.getElementById('auth-bearer-wrap').style.display = mode === 'bearer' ? 'flex' : 'none';
+      document.getElementById('auth-basic-wrap').style.display = mode === 'basic' ? 'grid' : 'none';
+    }
+
+    function saveAuthCreds() {
+      const mode = document.getElementById('auth-mode').value;
+      if (mode === 'bearer') {
+        const tok = document.getElementById('auth-token').value.trim();
+        if (!tok) { toast('Bearer token required', 'err'); return; }
+        sessionStorage.setItem('rk_admin_auth', 'Bearer ' + tok);
+      } else {
+        const u = document.getElementById('auth-user').value.trim();
+        const p = document.getElementById('auth-pass').value;
+        if (!u) { toast('Username required', 'err'); return; }
+        sessionStorage.setItem('rk_admin_auth', 'Basic ' + btoa(u + ':' + p));
+      }
+      closeModal('modal-auth');
+      refreshAll(true);
+    }
+
+    function clearAuthCreds() {
+      sessionStorage.removeItem('rk_admin_auth');
+      document.getElementById('auth-token').value = '';
+      document.getElementById('auth-pass').value = '';
+      closeModal('modal-auth');
+      toast(state.lang === 'zh' ? '已清除当前会话凭据' : 'Session credentials cleared', 'info');
+    }
+
+    async function apiFetch(url, opts = {}) {
+      const headers = new Headers(opts.headers || {});
+      const auth = getAuthHeader();
+      if (auth && !headers.has('Authorization')) {
+        headers.set('Authorization', auth);
+      }
+      const res = await fetch(url, { ...opts, headers });
+      if (res.status === 401) {
+        openAuthModal();
+        throw new Error('Authentication required (401)');
+      }
+      return res;
+    }
+
     async function refreshAll(manual = false) {
       try {
         const [ov, topics, groups, txns] = await Promise.all([
-          fetch('/api/v1/overview').then(r => r.json()),
-          fetch('/api/v1/topics').then(r => r.json()),
-          fetch('/api/v1/groups').then(r => r.json()),
-          fetch('/api/v1/transactions').then(r => r.json())
+          apiFetch('/api/v1/overview').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }),
+          apiFetch('/api/v1/topics').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }),
+          apiFetch('/api/v1/groups').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }),
+          apiFetch('/api/v1/transactions').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
         ]);
         state.overview = ov;
         state.topics = topics;
@@ -1094,7 +1193,7 @@
 
         document.getElementById('sb-dot').className = ov.under_replicated_partitions > 0 ? 'dot warn' : 'dot';
         document.getElementById('sb-health').textContent = ov.under_replicated_partitions > 0 ? 'DEGRADED (URP)' : 'HEALTHY';
-        document.getElementById('sb-ver').textContent = 'v' + (ov.version || '0.1.5');
+        document.getElementById('sb-ver').textContent = 'v' + (ov.version || '0.1.8');
         document.getElementById('sb-meta').textContent = `Node ${ov.node_id} · ${ov.mode} · ${ov.flush_policy}`;
         document.getElementById('sb-updated').textContent = (state.lang === 'zh' ? '更新于 ' : 'Updated ') + new Date().toLocaleTimeString();
         document.getElementById('cluster-id-short').textContent = (ov.cluster_id || '-').slice(0, 16);
@@ -1178,10 +1277,10 @@
       renderSparkline();
       renderLatencyBars(m);
 
-      // Top 6 topics
+      // Top 6 topics (strictly data-* attributes + delegated listener; zero inline JS interpolation)
       const top = [...state.topics].filter(x => !x.is_internal).sort((a, b) => b.total_messages - a.total_messages).slice(0, 6);
       document.getElementById('ov-topics-body').innerHTML = top.map(tp => `
-        <tr class="clickable" onclick="openTopicDetail('${esc(tp.name)}')">
+        <tr class="clickable" data-action="open-topic" data-topic="${esc(tp.name)}">
           <td><strong class="mono" style="color:var(--primary);">${esc(tp.name)}</strong></td>
           <td class="mono">${tp.partitions.length}</td>
           <td class="mono">${fmtNum(tp.total_messages)}</td>
@@ -1271,7 +1370,7 @@
         return `
           <tr>
             <td>
-              <a href="javascript:void(0)" class="mono" style="font-weight:700;" onclick="openTopicDetail('${esc(tp.name)}')">${esc(tp.name)}</a>
+              <a href="#" class="mono" style="font-weight:700;" data-action="open-topic" data-topic="${esc(tp.name)}">${esc(tp.name)}</a>
               ${tp.is_internal ? '<span class="pill pill-neutral" style="margin-left:6px;">internal</span>' : ''}
             </td>
             <td class="mono">${tp.partitions.length}</td>
@@ -1280,9 +1379,9 @@
             <td class="mono">${fmtBytes(tp.size_bytes)}</td>
             <td>${health}</td>
             <td style="text-align:right;white-space:nowrap;">
-              <button class="btn btn-sm" onclick="openTopicDetail('${esc(tp.name)}','messages')">${state.lang === 'zh' ? '消息' : 'Messages'}</button>
-              <button class="btn btn-sm" onclick="openTopicDetail('${esc(tp.name)}','produce')">${state.lang === 'zh' ? '发消息' : 'Produce'}</button>
-              <button class="btn btn-sm btn-danger" onclick="openDeleteModal('${esc(tp.name)}')">${state.lang === 'zh' ? '删除' : 'Delete'}</button>
+              <button class="btn btn-sm" data-action="open-topic" data-topic="${esc(tp.name)}" data-tab="messages">${state.lang === 'zh' ? '消息' : 'Messages'}</button>
+              <button class="btn btn-sm" data-action="open-topic" data-topic="${esc(tp.name)}" data-tab="produce">${state.lang === 'zh' ? '发消息' : 'Produce'}</button>
+              <button class="btn btn-sm btn-danger" data-action="delete-topic" data-topic="${esc(tp.name)}">${state.lang === 'zh' ? '删除' : 'Delete'}</button>
             </td>
           </tr>`;
       }).join('') || `<tr><td colspan="7" class="empty-state">${t('no_topics')}</td></tr>`;
@@ -1376,7 +1475,13 @@
       if (off !== '') qs.set('offset', off);
       if (search !== '') qs.set('search', search);
 
-      const msgs = await fetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/messages?${qs}`).then(r => r.json());
+      const res = await apiFetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/messages?${qs}`);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        toast(errData.error || ('HTTP ' + res.status), 'err');
+        return;
+      }
+      const msgs = await res.json();
       state.messages = msgs;
       state.selectedMsgIdx = msgs.length ? 0 : -1;
       renderMessagesList();
@@ -1392,7 +1497,7 @@
         const activeStyle = i === state.selectedMsgIdx ? 'background:var(--primary-soft);' : '';
         const valPreview = (m.value ?? '<null>').slice(0, 72);
         return `
-          <tr class="clickable" style="${activeStyle}" onclick="inspectMessage(${i})">
+          <tr class="clickable" style="${activeStyle}" data-action="inspect-msg" data-idx="${i}">
             <td class="mono"><span class="pill pill-neutral">P${m.partition}</span></td>
             <td class="mono"><strong>${m.offset}</strong></td>
             <td class="mono" style="font-size:11.5px;color:var(--muted);white-space:nowrap;">${esc(fmtTime(m.timestamp))}</td>
@@ -1441,7 +1546,7 @@
       div.innerHTML = `
         <input class="input mono hdr-k" placeholder="header-key" style="flex:1;" />
         <input class="input mono hdr-v" placeholder="header-value" style="flex:1;" />
-        <button class="btn btn-sm btn-ghost" onclick="this.parentElement.remove()">✕</button>`;
+        <button class="btn btn-sm btn-ghost" data-action="remove-parent">✕</button>`;
       wrap.appendChild(div);
     }
 
@@ -1467,7 +1572,7 @@
         value,
         headers
       };
-      const res = await fetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/messages`, {
+      const res = await apiFetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/messages`, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
       });
       const data = await res.json();
@@ -1499,7 +1604,7 @@
         const stCls = g.state === 'Stable' ? 'pill-ok' : (g.state === 'Empty' ? 'pill-neutral' : 'pill-warn');
         const lagCls = g.total_lag > 0 ? 'pill-warn' : 'pill-ok';
         rows.push(`
-          <tr class="clickable" onclick="toggleGroupExpand('${esc(g.group_id)}')">
+          <tr class="clickable" data-action="toggle-group" data-group="${esc(g.group_id)}">
             <td class="mono"><strong>${esc(g.group_id)}</strong></td>
             <td><span class="pill pill-info">${esc(g.group_type)}</span> <span style="color:var(--muted);font-size:12px;">${esc(g.protocol_type)}</span></td>
             <td><span class="pill ${stCls}">${esc(g.state)}</span></td>
@@ -1574,13 +1679,17 @@
     }
 
     async function loadMetricsView() {
-      const [cfg, prom] = await Promise.all([
-        fetch('/api/v1/config').then(r => r.json()),
-        fetch('/metrics').then(r => r.text())
-      ]);
-      document.getElementById('cfg-pre').textContent = JSON.stringify(cfg, null, 2);
-      state.rawProm = prom;
-      renderPromMetrics();
+      try {
+        const [cfg, prom] = await Promise.all([
+          apiFetch('/api/v1/config').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }),
+          fetch('/metrics').then(r => r.text())
+        ]);
+        document.getElementById('cfg-pre').textContent = JSON.stringify(cfg, null, 2);
+        state.rawProm = prom;
+        renderPromMetrics();
+      } catch (e) {
+        toast(e.message, 'err');
+      }
     }
 
     function renderPromMetrics() {
@@ -1611,7 +1720,7 @@
       const configs = {};
       if (cleanup) configs['cleanup.policy'] = cleanup;
 
-      const res = await fetch('/api/v1/topics', {
+      const res = await apiFetch('/api/v1/topics', {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ name, num_partitions, replication_factor, configs })
       });
@@ -1641,7 +1750,7 @@
     async function submitScalePartitions() {
       if (!state.selectedTopic) return;
       const new_total_count = parseInt(document.getElementById('scale-count').value, 10);
-      const res = await fetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/partitions`, {
+      const res = await apiFetch(`/api/v1/topics/${encodeURIComponent(state.selectedTopic)}/partitions`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ new_total_count })
       });
@@ -1667,7 +1776,7 @@
     async function submitDeleteTopic() {
       const name = state.deleteTarget;
       if (!name) return;
-      const res = await fetch(`/api/v1/topics/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      const res = await apiFetch(`/api/v1/topics/${encodeURIComponent(name)}`, { method: 'DELETE' });
       const data = await res.json();
       if (res.ok) {
         closeModal('modal-delete');
@@ -1679,9 +1788,29 @@
       }
     }
 
+    // Delegated click handler for all dynamically rendered rows & action buttons (zero inline XSS)
+    document.addEventListener('click', e => {
+      const target = e.target.closest('[data-action]');
+      if (!target) return;
+      const action = target.dataset.action;
+      if (action === 'open-topic') {
+        e.preventDefault();
+        openTopicDetail(target.dataset.topic, target.dataset.tab || 'partitions');
+      } else if (action === 'delete-topic') {
+        e.stopPropagation();
+        openDeleteModal(target.dataset.topic);
+      } else if (action === 'inspect-msg') {
+        inspectMessage(parseInt(target.dataset.idx, 10));
+      } else if (action === 'toggle-group') {
+        toggleGroupExpand(target.dataset.group);
+      } else if (action === 'remove-parent') {
+        target.parentElement?.remove();
+      }
+    });
+
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape') {
-        ['modal-create', 'modal-scale', 'modal-delete'].forEach(closeModal);
+        ['modal-create', 'modal-scale', 'modal-delete', 'modal-auth'].forEach(closeModal);
       }
     });
 

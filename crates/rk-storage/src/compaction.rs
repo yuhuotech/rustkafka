@@ -33,6 +33,7 @@ pub struct SealedSegmentCompactInput {
     pub next_offset: Offset,
     pub log_path: PathBuf,
     pub txn_index: TxnIndex,
+    pub log_generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,7 @@ pub struct StagedCompaction {
     pub cleaned_up_to_offset: Offset,
     pub earliest_kept_tombstone_ts: Option<TimestampMs>,
     pub aborted_txns_count: usize,
+    pub log_generation: u64,
 }
 
 /// Runs Kafka-compatible Log Compaction into `.log.cleaned` staging files without touching
@@ -75,9 +77,11 @@ pub fn prepare_compaction(
             cleaned_up_to_offset: 0,
             earliest_kept_tombstone_ts: None,
             aborted_txns_count: aborted_txns.len(),
+            log_generation: 0,
         });
     }
 
+    let log_generation = sealed_inputs[0].log_generation;
     let cleaned_up_to_offset = sealed_inputs
         .iter()
         .map(|s| s.next_offset)
@@ -146,8 +150,12 @@ pub fn prepare_compaction(
                 stats.records_in += batch_in_len;
                 let mut kept_records: Vec<Record> = Vec::new();
                 for rec in records {
-                    let abs_offset = hdr.base_offset + i64::from(rec.offset_delta);
-                    let rec_ts = hdr.base_timestamp + rec.timestamp_delta;
+                    let abs_offset = hdr.base_offset.saturating_add(i64::from(rec.offset_delta));
+                    let rec_ts = if hdr.is_log_append_time() {
+                        hdr.max_timestamp
+                    } else {
+                        hdr.base_timestamp.saturating_add(rec.timestamp_delta)
+                    };
                     let keep = match &rec.key {
                         None => true,
                         Some(k) => {
@@ -166,7 +174,9 @@ pub fn prepare_compaction(
                         }
                     };
                     if keep {
-                        if rec.value.is_none() {
+                        // Only keyed tombstones can expire on future ticks; keyless null-value
+                        // records are always kept and must not trigger endless re-compaction.
+                        if rec.key.is_some() && rec.value.is_none() {
                             earliest_kept_tombstone_ts = Some(
                                 earliest_kept_tombstone_ts
                                     .map_or(rec_ts, |prev| prev.min(rec_ts)),
@@ -186,16 +196,24 @@ pub fn prepare_compaction(
                     kept_batches.push((hdr, frame));
                     continue;
                 }
-                let first_offset = hdr.base_offset + i64::from(kept_records[0].offset_delta);
+                let first_offset = hdr.base_offset.saturating_add(i64::from(kept_records[0].offset_delta));
                 let mut builder = RecordBatchBuilder::new(first_offset, hdr.base_timestamp);
                 builder.partition_leader_epoch = hdr.partition_leader_epoch;
                 builder.compression = hdr.compression()?;
+                builder.is_log_append_time = hdr.is_log_append_time();
                 builder.producer_id = hdr.producer_id;
                 builder.producer_epoch = hdr.producer_epoch;
-                builder.base_sequence = hdr.base_sequence;
+                // Advance base_sequence by the number of leading records compacted away so
+                // ProducerStateManager recovery after restart reconstructs the exact last sequence.
+                builder.base_sequence = if hdr.base_sequence >= 0 {
+                    let seq_delta = first_offset - hdr.base_offset;
+                    (i64::from(hdr.base_sequence) + seq_delta).rem_euclid(i64::from(i32::MAX)) as i32
+                } else {
+                    hdr.base_sequence
+                };
                 builder.is_transactional = hdr.is_transactional();
                 for mut r in kept_records {
-                    let abs_off = hdr.base_offset + i64::from(r.offset_delta);
+                    let abs_off = hdr.base_offset.saturating_add(i64::from(r.offset_delta));
                     r.offset_delta = (abs_off - first_offset) as i32;
                     builder.records.push(r);
                 }
@@ -243,6 +261,7 @@ pub fn prepare_compaction(
         cleaned_up_to_offset,
         earliest_kept_tombstone_ts,
         aborted_txns_count: aborted_txns.len(),
+        log_generation,
     })
 }
 
@@ -262,6 +281,7 @@ pub fn compact_sealed_segments(
             next_offset: s.next_offset,
             log_path: s.log_path.clone(),
             txn_index: s.txn_index.clone(),
+            log_generation: 0,
         })
         .collect();
     let mut all_aborted = Vec::new();
