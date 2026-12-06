@@ -6,12 +6,16 @@ tests/compat/ecosystem/*/target
 tests/compat/python/.venv
 tests/compat/python/__pycache__
 tests/compat/node/node_modules
+website/node_modules
+website/dist
+website/.vercel
 .pytest_cache
 *.profraw
 *.profdata
 lcov.info
 coverage/
 data/
+!website/src/data/
 .local-cluster-3node/
 .DS_Store
 *.swp
