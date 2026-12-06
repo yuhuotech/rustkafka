@@ -648,4 +648,34 @@ mod tests {
         assert!(mgr.hot_tail_used_bytes() > 0);
         assert!(mgr.resident_memory_bytes() >= mgr.hot_tail_used_bytes());
     }
+
+    #[test]
+    fn concurrent_write_atomic_durable_never_races_on_tmp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("high-watermark-checkpoint");
+        let io = Arc::new(PosixIo::new());
+
+        std::thread::scope(|s| {
+            for worker in 0..8usize {
+                let io = Arc::clone(&io);
+                let target = target.clone();
+                s.spawn(move || {
+                    for iter in 0..25usize {
+                        let payload = format!("{}\n", worker * 1000 + iter);
+                        io.write_atomic_durable(&target, payload.as_bytes())
+                            .expect("concurrent atomic write must not race on .tmp");
+                    }
+                });
+            }
+        });
+
+        let final_text = std::fs::read_to_string(&target).unwrap();
+        assert!(final_text.trim().parse::<usize>().is_ok());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
 }

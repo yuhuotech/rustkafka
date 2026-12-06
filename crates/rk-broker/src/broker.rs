@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rk_common::{
     Clock, ErrorCode, MemoryBudget, NO_PRODUCER_ID, RkError, RkResult, SystemClock, TopicId,
     TopicPartition,
@@ -79,6 +79,7 @@ pub struct BrokerInner {
     pub tls_connector: Option<TlsConnector>,
     pub remote_storage: Option<Arc<dyn RemoteStorageManager>>,
     pub offsets_path: Option<PathBuf>,
+    offsets_persist_lock: Mutex<()>,
     pub last_synced_meta_version: AtomicU64,
 }
 
@@ -507,6 +508,10 @@ impl BrokerInner {
         let Some(path) = &self.offsets_path else {
             return;
         };
+        // Serialize backup writes and snapshot export under a lock so concurrent
+        // OffsetCommits never race on the shared `.tmp` file or overwrite newer
+        // snapshots with stale ones.
+        let _guard = self.offsets_persist_lock.lock();
         let snapshot = self.group_coordinator.read().export_all_offsets();
         match serde_json::to_vec(&snapshot) {
             Ok(bytes) => {
@@ -529,6 +534,7 @@ impl BrokerInner {
                     Ok(())
                 })();
                 if let Err(err) = res {
+                    let _ = std::fs::remove_file(&tmp);
                     tracing::warn!(path = %path.display(), %err, "failed to persist local offsets backup");
                 }
             }
@@ -910,6 +916,7 @@ impl Broker {
             tls_connector,
             remote_storage,
             offsets_path,
+            offsets_persist_lock: Mutex::new(()),
             last_synced_meta_version: AtomicU64::new(0),
             config,
         });

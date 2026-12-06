@@ -8319,4 +8319,62 @@ mod tests {
 
         broker.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn concurrent_persist_offsets_is_serialized_and_preserves_valid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::standalone();
+        cfg.listen_addr = "127.0.0.1:0".into();
+        cfg.cluster_addr = "127.0.0.1:0".into();
+        cfg.http_addr = "127.0.0.1:0".into();
+        cfg.data_dirs = vec![dir.path().to_path_buf()];
+
+        let broker = Broker::start(cfg).await.unwrap();
+        let inner = std::sync::Arc::clone(broker.inner());
+        let offsets_path = inner.offsets_path.clone().expect("standalone has offsets_path");
+
+        let mut handles = Vec::new();
+        for g in 0..8i64 {
+            let inner = std::sync::Arc::clone(&inner);
+            handles.push(tokio::task::spawn_blocking(move || {
+                let gid = format!("cg-race-{g}");
+                for step in 1..=20i64 {
+                    inner.group_coordinator.write().commit_offsets(
+                        &gid,
+                        vec![(
+                            rk_common::TopicPartition::new("t-offsets", g as i32),
+                            rk_coordinator::CommittedOffset {
+                                offset: step * 10,
+                                leader_epoch: 0,
+                                metadata: None,
+                                commit_timestamp_ms: 1000 + step,
+                            },
+                        )],
+                    );
+                    inner.persist_offsets();
+                }
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let raw = std::fs::read(&offsets_path).expect("consumer_offsets.json must exist");
+        let parsed: std::collections::BTreeMap<
+            String,
+            Vec<(String, i32, rk_coordinator::CommittedOffset)>,
+        > = serde_json::from_slice(&raw).expect("consumer_offsets.json must be valid JSON");
+        assert_eq!(parsed.len(), 8);
+        for g in 0..8i64 {
+            let gid = format!("cg-race-{g}");
+            let entries = parsed.get(&gid).expect("group offsets persisted");
+            assert_eq!(entries[0].2.offset, 200, "latest offset for {gid} must not be overwritten by stale snapshot");
+        }
+        assert!(
+            !offsets_path.with_extension("json.tmp").exists(),
+            "temporary offsets file must not remain after persist"
+        );
+
+        broker.shutdown().await.unwrap();
+    }
 }

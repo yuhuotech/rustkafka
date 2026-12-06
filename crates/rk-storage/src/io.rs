@@ -74,14 +74,22 @@ pub trait StorageIo: Send + Sync + std::fmt::Debug {
         Ok(())
     }
     fn write_atomic_durable(&self, path: &Path, data: &[u8]) -> RkResult<()> {
+        static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut tmp_name = path
             .file_name()
             .map(|n| n.to_os_string())
             .unwrap_or_default();
-        tmp_name.push(".tmp");
+        tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp = path.with_file_name(tmp_name);
-        self.write_all_overwrite(&tmp, data)?;
-        self.rename(&tmp, path)?;
+        if let Err(err) = self.write_all_overwrite(&tmp, data) {
+            let _ = self.remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = self.rename(&tmp, path) {
+            let _ = self.remove_file(&tmp);
+            return Err(err);
+        }
         if let Some(parent) = path.parent() {
             self.sync_dir(parent)?;
         }
