@@ -32,18 +32,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install native build prerequisites
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake
+      - name: Setup Java 21 for Kafka Java client compatibility suites
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
       - name: Run Clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run workspace unit, persistence, security & cluster tests
         run: cargo test --workspace --locked
-      - name: Build release binary & run Python/Node client compatibility gate
+      - name: Build release binary & run full 8-stack client compatibility gate
         run: |
           set -euo pipefail
           cargo build --release --locked --bin rustkafka
           python3 -m venv tests/compat/python/.venv
           tests/compat/python/.venv/bin/pip install -q -r tests/compat/python/requirements.txt
           (cd tests/compat/node && npm ci --no-audit --no-fund)
-          SKIP_BUILD=1 TARGETS=rustkafka SUITES="python python-ng node" bash tests/compat/run_matrix.sh
+          SKIP_BUILD=1 TARGETS=rustkafka LANGS="java java44 go go-sarama python python-ng rust node" bash tests/compat/run_matrix.sh
 
   build:
     name: Build (${{ matrix.target }})

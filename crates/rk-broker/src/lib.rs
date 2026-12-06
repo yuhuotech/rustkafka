@@ -7611,4 +7611,712 @@ mod tests {
 
         broker.shutdown().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn e2e_kafka_4_4_full_77_apis_jbod_raft_share_streams_and_kip890() {
+        use rk_protocol::messages::add_raft_voter_request::{
+            AddRaftVoterRequest, Listener as VoterListener,
+        };
+        use rk_protocol::messages::alter_partition_reassignments_request::{
+            AlterPartitionReassignmentsRequest, ReassignablePartition, ReassignableTopic,
+        };
+        use rk_protocol::messages::alter_replica_log_dirs_request::{
+            AlterReplicaLogDir, AlterReplicaLogDirTopic, AlterReplicaLogDirsRequest,
+        };
+        use rk_protocol::messages::alter_share_group_offsets_request::{
+            AlterShareGroupOffsetsRequest, AlterShareGroupOffsetsRequestPartition,
+            AlterShareGroupOffsetsRequestTopic,
+        };
+        use rk_protocol::messages::delete_share_group_offsets_request::{
+            DeleteShareGroupOffsetsRequest, DeleteShareGroupOffsetsRequestTopic,
+        };
+        use rk_protocol::messages::delete_share_group_state_request::{
+            DeleteShareGroupStateRequest, DeleteStateData, PartitionData as DelSharePart,
+        };
+        use rk_protocol::messages::describe_share_group_offsets_request::{
+            DescribeShareGroupOffsetsRequest, DescribeShareGroupOffsetsRequestGroup,
+            DescribeShareGroupOffsetsRequestTopic,
+        };
+        use rk_protocol::messages::initialize_share_group_state_request::{
+            InitializeShareGroupStateRequest, InitializeStateData, PartitionData as InitSharePart,
+        };
+        use rk_protocol::messages::read_share_group_state_request::{
+            PartitionData as ReadSharePart, ReadShareGroupStateRequest, ReadStateData,
+        };
+        use rk_protocol::messages::read_share_group_state_summary_request::{
+            PartitionData as SumSharePart, ReadShareGroupStateSummaryRequest, ReadStateSummaryData,
+        };
+        use rk_protocol::messages::remove_raft_voter_request::RemoveRaftVoterRequest;
+        use rk_protocol::messages::streams_group_describe_request::StreamsGroupDescribeRequest;
+        use rk_protocol::messages::streams_group_heartbeat_request::{
+            Endpoint as StreamsReqEndpoint, StreamsGroupHeartbeatRequest,
+            Subtopology as StreamsReqSub, Topology as StreamsReqTopo,
+        };
+        use rk_protocol::messages::streams_group_topology_description_update_request::{
+            StreamsGroupTopologyDescriptionUpdateRequest, TopologyDescription as UpdTopoDesc,
+            TopologyDescriptionNode as UpdTopoNode, TopologyDescriptionSubtopology as UpdTopoSub,
+        };
+        use rk_protocol::messages::unregister_controller_request::UnregisterControllerRequest;
+        use rk_protocol::messages::write_share_group_state_request::{
+            PartitionData as WriteSharePart, StateBatch as WriteShareBatch,
+            WriteShareGroupStateRequest, WriteStateData,
+        };
+
+        let d0 = tempfile::tempdir().unwrap();
+        let d1 = tempfile::tempdir().unwrap();
+        let mut cfg = Config::standalone();
+        cfg.listen_addr = "127.0.0.1:0".into();
+        cfg.cluster_addr = "127.0.0.1:0".into();
+        cfg.http_addr = "127.0.0.1:0".into();
+        cfg.data_dirs = vec![d0.path().to_path_buf(), d1.path().to_path_buf()];
+
+        let broker = Broker::start(cfg).await.unwrap();
+        let mut s = TcpStream::connect(broker.kafka_addr()).await.unwrap();
+
+        // 1. ApiVersions v5: exact 77 broker-listener APIs with Kafka 4.4.0 ceilings
+        let ResponseBody::ApiVersions(av) = rpc(
+            &mut s,
+            5,
+            1,
+            &RequestBody::ApiVersions(ApiVersionsRequest {
+                client_software_name: "kafka-4.4-test".into(),
+                client_software_version: "4.4.0".into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(av.error_code, 0);
+        assert_eq!(av.api_keys.len(), 77, "expected all 77 Kafka 4.4.0 broker APIs");
+        let max_v = |key: i16| -> i16 {
+            av.api_keys
+                .iter()
+                .find(|a| a.api_key == key)
+                .unwrap_or_else(|| panic!("missing API key {key}"))
+                .max_version
+        };
+        assert_eq!(max_v(0), 13);
+        assert_eq!(max_v(1), 18);
+        assert_eq!(max_v(2), 11);
+        assert_eq!(max_v(3), 13);
+        assert_eq!(max_v(8), 10);
+        assert_eq!(max_v(9), 10);
+        assert_eq!(max_v(18), 5);
+        assert_eq!(max_v(22), 6);
+        assert_eq!(max_v(26), 5);
+        assert_eq!(max_v(28), 6);
+        assert_eq!(max_v(34), 2);
+        assert_eq!(max_v(57), 2);
+        assert_eq!(max_v(74), 1);
+        assert_eq!(max_v(78), 2);
+        assert_eq!(max_v(79), 2);
+        assert_eq!(max_v(80), 1);
+        assert_eq!(max_v(88), 1);
+        assert_eq!(max_v(90), 1);
+        assert_eq!(max_v(93), 0);
+        assert_eq!(max_v(94), 0);
+
+        // 2. Create topic and produce via Produce v13 (TopicId-only, no Name!)
+        let ResponseBody::CreateTopics(ct) = rpc(
+            &mut s,
+            7,
+            2,
+            &RequestBody::CreateTopics(CreateTopicsRequest {
+                topics: vec![CreatableTopic {
+                    name: "k44-topic".into(),
+                    num_partitions: 2,
+                    replication_factor: 1,
+                    ..Default::default()
+                }],
+                timeout_ms: 5000,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(ct.topics[0].error_code, 0);
+        let tid = ct.topics[0].topic_id;
+
+        let mut pb = RecordBatchBuilder::new(0, 1000);
+        pb.push_record(Some(Bytes::from_static(b"k")), Some(Bytes::from_static(b"v13-by-id")));
+        let ResponseBody::Produce(pr13) = rpc(
+            &mut s,
+            13,
+            3,
+            &RequestBody::Produce(ProduceRequest {
+                acks: -1,
+                timeout_ms: 5000,
+                topic_data: vec![TopicProduceData {
+                    topic_id: tid,
+                    partition_data: vec![PartitionProduceData {
+                        index: 0,
+                        records: Some(pb.build().unwrap()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(pr13.responses[0].topic_id, tid);
+        assert_eq!(pr13.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(pr13.responses[0].partition_responses[0].base_offset, 0);
+
+        // 3. OffsetCommit v10 & OffsetFetch v10 by TopicId
+        let ResponseBody::OffsetCommit(oc10) = rpc(
+            &mut s,
+            10,
+            4,
+            &RequestBody::OffsetCommit(OffsetCommitRequest {
+                group_id: "g44".into(),
+                generation_id_or_member_epoch: -1,
+                topics: vec![OffsetCommitRequestTopic {
+                    topic_id: tid,
+                    partitions: vec![OffsetCommitRequestPartition {
+                        partition_index: 0,
+                        committed_offset: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(oc10.topics[0].topic_id, tid);
+        assert_eq!(oc10.topics[0].partitions[0].error_code, 0);
+
+        let ResponseBody::OffsetFetch(of10) = rpc(
+            &mut s,
+            10,
+            5,
+            &RequestBody::OffsetFetch(OffsetFetchRequest {
+                groups: vec![
+                    rk_protocol::messages::offset_fetch_request::OffsetFetchRequestGroup {
+                        group_id: "g44".into(),
+                        topics: Some(vec![
+                            rk_protocol::messages::offset_fetch_request::OffsetFetchRequestTopics {
+                                topic_id: tid,
+                                partition_indexes: vec![0],
+                                ..Default::default()
+                            },
+                        ]),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(of10.groups[0].topics[0].topic_id, tid);
+        assert_eq!(of10.groups[0].topics[0].partitions[0].committed_offset, 1);
+
+        // 4. AlterReplicaLogDirs (API 34): move k44-topic-0 across JBOD data_dirs & verify readable
+        let target_dir_str = d1.path().to_string_lossy().to_string();
+        let ResponseBody::AlterReplicaLogDirs(arld) = rpc(
+            &mut s,
+            2,
+            6,
+            &RequestBody::AlterReplicaLogDirs(AlterReplicaLogDirsRequest {
+                dirs: vec![AlterReplicaLogDir {
+                    path: target_dir_str,
+                    topics: vec![AlterReplicaLogDirTopic {
+                        name: "k44-topic".into(),
+                        partitions: vec![0],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(arld.results[0].partitions[0].error_code, 0);
+        let ResponseBody::Fetch(fr_jbod) = rpc(
+            &mut s,
+            18,
+            7,
+            &RequestBody::Fetch(FetchRequest {
+                replica_id: -1,
+                max_wait_ms: 50,
+                min_bytes: 1,
+                max_bytes: 65536,
+                topics: vec![FetchTopic {
+                    topic_id: tid,
+                    partitions: vec![FetchPartition {
+                        partition: 0,
+                        fetch_offset: 0,
+                        partition_max_bytes: 65536,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(fr_jbod.responses[0].partitions[0].error_code, 0);
+        assert!(!fr_jbod.responses[0].partitions[0].records.as_ref().unwrap().is_empty());
+
+        // 5. KIP-890 EndTxn v5 bumps producer_epoch & ListTransactions v2 pattern filter
+        let ResponseBody::InitProducerId(ip) = rpc(
+            &mut s,
+            6,
+            8,
+            &RequestBody::InitProducerId(InitProducerIdRequest {
+                transactional_id: Some("kip890-tx".into()),
+                transaction_timeout_ms: 30_000,
+                producer_id: -1,
+                producer_epoch: -1,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        let _ = rpc(
+            &mut s,
+            3,
+            9,
+            &RequestBody::AddPartitionsToTxn(AddPartitionsToTxnRequest {
+                v3_and_below_transactional_id: "kip890-tx".into(),
+                v3_and_below_producer_id: ip.producer_id,
+                v3_and_below_producer_epoch: ip.producer_epoch,
+                v3_and_below_topics: vec![AddPartitionsToTxnTopic {
+                    name: "k44-topic".into(),
+                    partitions: vec![0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await;
+        let ResponseBody::EndTxn(et5) = rpc(
+            &mut s,
+            5,
+            10,
+            &RequestBody::EndTxn(EndTxnRequest {
+                transactional_id: "kip890-tx".into(),
+                producer_id: ip.producer_id,
+                producer_epoch: ip.producer_epoch,
+                committed: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(et5.error_code, 0);
+        assert_eq!(et5.producer_id, ip.producer_id);
+        assert_eq!(et5.producer_epoch, ip.producer_epoch + 1);
+
+        let ResponseBody::ListTransactions(lt2) = rpc(
+            &mut s,
+            2,
+            11,
+            &RequestBody::ListTransactions(ListTransactionsRequest {
+                transactional_id_pattern: Some("^kip890-.*$".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(lt2.error_code, 0);
+        assert_eq!(lt2.transaction_states.len(), 1);
+
+        // 6. Share Group State & Offsets APIs (83-87, 90-92)
+        let ResponseBody::InitializeShareGroupState(isgs) = rpc(
+            &mut s,
+            0,
+            12,
+            &RequestBody::InitializeShareGroupState(InitializeShareGroupStateRequest {
+                group_id: "sg-admin".into(),
+                topics: vec![InitializeStateData {
+                    topic_id: tid,
+                    partitions: vec![InitSharePart {
+                        partition: 0,
+                        state_epoch: 1,
+                        start_offset: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(isgs.results[0].partitions[0].error_code, 0);
+
+        let ResponseBody::WriteShareGroupState(wsgs) = rpc(
+            &mut s,
+            1,
+            13,
+            &RequestBody::WriteShareGroupState(WriteShareGroupStateRequest {
+                group_id: "sg-admin".into(),
+                topics: vec![WriteStateData {
+                    topic_id: tid,
+                    partitions: vec![WriteSharePart {
+                        partition: 0,
+                        state_epoch: 2,
+                        start_offset: 0,
+                        delivery_complete_count: 1,
+                        state_batches: vec![WriteShareBatch {
+                            first_offset: 0,
+                            last_offset: 0,
+                            delivery_state: 0,
+                            delivery_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(wsgs.results[0].partitions[0].error_code, 0);
+
+        let ResponseBody::ReadShareGroupState(rsgs) = rpc(
+            &mut s,
+            0,
+            14,
+            &RequestBody::ReadShareGroupState(ReadShareGroupStateRequest {
+                group_id: "sg-admin".into(),
+                topics: vec![ReadStateData {
+                    topic_id: tid,
+                    partitions: vec![ReadSharePart {
+                        partition: 0,
+                        leader_epoch: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(rsgs.results[0].partitions[0].state_epoch, 2);
+        assert_eq!(rsgs.results[0].partitions[0].state_batches.len(), 1);
+
+        let ResponseBody::ReadShareGroupStateSummary(rsgss) = rpc(
+            &mut s,
+            1,
+            15,
+            &RequestBody::ReadShareGroupStateSummary(ReadShareGroupStateSummaryRequest {
+                group_id: "sg-admin".into(),
+                topics: vec![ReadStateSummaryData {
+                    topic_id: tid,
+                    partitions: vec![SumSharePart {
+                        partition: 0,
+                        leader_epoch: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(rsgss.results[0].partitions[0].delivery_complete_count, 1);
+
+        let ResponseBody::AlterShareGroupOffsets(asgo) = rpc(
+            &mut s,
+            0,
+            16,
+            &RequestBody::AlterShareGroupOffsets(AlterShareGroupOffsetsRequest {
+                group_id: "sg-admin".into(),
+                topics: vec![AlterShareGroupOffsetsRequestTopic {
+                    topic_name: "k44-topic".into(),
+                    partitions: vec![AlterShareGroupOffsetsRequestPartition {
+                        partition_index: 0,
+                        start_offset: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(asgo.error_code, 0);
+        assert_eq!(asgo.responses[0].partitions[0].error_code, 0);
+
+        let ResponseBody::DescribeShareGroupOffsets(dsgo) = rpc(
+            &mut s,
+            1,
+            17,
+            &RequestBody::DescribeShareGroupOffsets(DescribeShareGroupOffsetsRequest {
+                groups: vec![DescribeShareGroupOffsetsRequestGroup {
+                    group_id: "sg-admin".into(),
+                    topics: Some(vec![DescribeShareGroupOffsetsRequestTopic {
+                        topic_name: "k44-topic".into(),
+                        partitions: vec![0],
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(dsgo.groups[0].topics[0].partitions[0].start_offset, 1);
+
+        let ResponseBody::DeleteShareGroupOffsets(delsgo) = rpc(
+            &mut s,
+            0,
+            18,
+            &RequestBody::DeleteShareGroupOffsets(DeleteShareGroupOffsetsRequest {
+                group_id: "sg-admin".into(),
+                topics: vec![DeleteShareGroupOffsetsRequestTopic {
+                    topic_name: "k44-topic".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(delsgo.responses[0].error_code, 0);
+
+        let ResponseBody::DeleteShareGroupState(delst) = rpc(
+            &mut s,
+            0,
+            19,
+            &RequestBody::DeleteShareGroupState(DeleteShareGroupStateRequest {
+                group_id: "sg-admin".into(),
+                topics: vec![DeleteStateData {
+                    topic_id: tid,
+                    partitions: vec![DelSharePart {
+                        partition: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(delst.results[0].partitions[0].error_code, 0);
+
+        // 7. KIP-1071 Streams Group Protocol APIs (88, 93, 89)
+        let ResponseBody::StreamsGroupHeartbeat(shb) = rpc(
+            &mut s,
+            1,
+            20,
+            &RequestBody::StreamsGroupHeartbeat(StreamsGroupHeartbeatRequest {
+                group_id: "streams-app-1".into(),
+                member_id: String::new(),
+                member_epoch: 0,
+                endpoint_information_epoch: 0,
+                rebalance_timeout_ms: 30_000,
+                topology: Some(StreamsReqTopo {
+                    epoch: 1,
+                    subtopologies: vec![StreamsReqSub {
+                        subtopology_id: "0".into(),
+                        source_topics: vec!["k44-topic".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                user_endpoint: Some(StreamsReqEndpoint {
+                    host: "app-1.local".into(),
+                    port: 8080,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(shb.error_code, 0);
+        assert!(shb.topology_description_required);
+        assert_eq!(shb.active_tasks.as_ref().unwrap()[0].partitions, vec![0, 1]);
+        assert_eq!(shb.partitions_by_user_endpoint.as_ref().unwrap().len(), 1);
+
+        let ResponseBody::StreamsGroupTopologyDescriptionUpdate(stdu) = rpc(
+            &mut s,
+            0,
+            21,
+            &RequestBody::StreamsGroupTopologyDescriptionUpdate(
+                StreamsGroupTopologyDescriptionUpdateRequest {
+                    group_id: "streams-app-1".into(),
+                    member_id: shb.member_id.clone(),
+                    topology_epoch: 1,
+                    topology_description: UpdTopoDesc {
+                        subtopologies: vec![UpdTopoSub {
+                            subtopology_id: "0".into(),
+                            nodes: vec![UpdTopoNode {
+                                name: "KSTREAM-SOURCE-0".into(),
+                                node_type: 1,
+                                source_topics: vec!["k44-topic".into()],
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        global_stores: Vec::new(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(stdu.error_code, 0);
+
+        let ResponseBody::StreamsGroupDescribe(sgd) = rpc(
+            &mut s,
+            1,
+            22,
+            &RequestBody::StreamsGroupDescribe(StreamsGroupDescribeRequest {
+                group_ids: vec!["streams-app-1".into()],
+                include_authorized_operations: false,
+                include_topology_description: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(sgd.groups[0].error_code, 0);
+        assert_eq!(sgd.groups[0].group_state, "Stable");
+        assert!(sgd.groups[0].topology_description.is_some());
+
+        // 8. AlterPartitionReassignments v1 (allow_replication_factor_change=false rejects RF change)
+        let ResponseBody::AlterPartitionReassignments(apr1) = rpc(
+            &mut s,
+            1,
+            23,
+            &RequestBody::AlterPartitionReassignments(AlterPartitionReassignmentsRequest {
+                timeout_ms: 5000,
+                allow_replication_factor_change: false,
+                topics: vec![ReassignableTopic {
+                    name: "k44-topic".into(),
+                    partitions: vec![ReassignablePartition {
+                        partition_index: 0,
+                        replicas: Some(vec![1, 2]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(
+            apr1.responses[0].partitions[0].error_code,
+            ErrorCode::InvalidReplicaAssignment.code()
+        );
+
+        // 9. Raft Voter & Controller Unregister guards (80, 81, 94)
+        let ResponseBody::AddRaftVoter(arv) = rpc(
+            &mut s,
+            1,
+            24,
+            &RequestBody::AddRaftVoter(AddRaftVoterRequest {
+                voter_id: 1,
+                listeners: vec![VoterListener {
+                    name: "CONTROLLER".into(),
+                    host: "127.0.0.1".into(),
+                    port: 9093,
+                    ..Default::default()
+                }],
+                ack_when_committed: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(arv.error_code, ErrorCode::DuplicateVoter.code());
+
+        let ResponseBody::RemoveRaftVoter(rrv) = rpc(
+            &mut s,
+            0,
+            25,
+            &RequestBody::RemoveRaftVoter(RemoveRaftVoterRequest {
+                voter_id: 99,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(rrv.error_code, ErrorCode::VoterNotFound.code());
+
+        let ResponseBody::UnregisterController(uc) = rpc(
+            &mut s,
+            0,
+            26,
+            &RequestBody::UnregisterController(UnregisterControllerRequest {
+                controller_id: 99,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(uc.error_code, ErrorCode::ControllerIdNotRegistered.code());
+
+        broker.shutdown().await.unwrap();
+    }
 }

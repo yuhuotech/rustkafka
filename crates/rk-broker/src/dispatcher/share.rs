@@ -2,10 +2,43 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use rk_common::{ErrorCode, Offset, TopicPartition};
 use rk_coordinator::{AcquiredRange, ShareAckBatch, ShareHeartbeatInput};
 use rk_metadata::MetadataCommand;
+use rk_protocol::messages::alter_share_group_offsets_request::AlterShareGroupOffsetsRequest;
+use rk_protocol::messages::alter_share_group_offsets_response::{
+    AlterShareGroupOffsetsResponse, AlterShareGroupOffsetsResponsePartition,
+    AlterShareGroupOffsetsResponseTopic,
+};
+use rk_protocol::messages::delete_share_group_offsets_request::DeleteShareGroupOffsetsRequest;
+use rk_protocol::messages::delete_share_group_offsets_response::{
+    DeleteShareGroupOffsetsResponse, DeleteShareGroupOffsetsResponseTopic,
+};
+use rk_protocol::messages::delete_share_group_state_request::DeleteShareGroupStateRequest;
+use rk_protocol::messages::delete_share_group_state_response::{
+    DeleteShareGroupStateResponse, DeleteStateResult, PartitionResult as DeleteSharePartResult,
+};
+use rk_protocol::messages::describe_share_group_offsets_request::DescribeShareGroupOffsetsRequest;
+use rk_protocol::messages::describe_share_group_offsets_response::{
+    DescribeShareGroupOffsetsResponse, DescribeShareGroupOffsetsResponseGroup,
+    DescribeShareGroupOffsetsResponsePartition, DescribeShareGroupOffsetsResponseTopic,
+};
+use rk_protocol::messages::initialize_share_group_state_request::InitializeShareGroupStateRequest;
+use rk_protocol::messages::initialize_share_group_state_response::{
+    InitializeShareGroupStateResponse, InitializeStateResult,
+    PartitionResult as InitSharePartResult,
+};
+use rk_protocol::messages::read_share_group_state_request::ReadShareGroupStateRequest;
+use rk_protocol::messages::read_share_group_state_response::{
+    PartitionResult as ReadSharePartResult, ReadShareGroupStateResponse, ReadStateResult,
+    StateBatch as ReadStateBatch,
+};
+use rk_protocol::messages::read_share_group_state_summary_request::ReadShareGroupStateSummaryRequest;
+use rk_protocol::messages::read_share_group_state_summary_response::{
+    PartitionResult as SummarySharePartResult, ReadShareGroupStateSummaryResponse,
+    ReadStateSummaryResult,
+};
 use rk_protocol::messages::share_acknowledge_request::ShareAcknowledgeRequest;
 use rk_protocol::messages::share_acknowledge_response::{
     LeaderIdAndEpoch as AckLeader, PartitionData as AckPartData, ShareAcknowledgeResponse,
@@ -25,8 +58,15 @@ use rk_protocol::messages::share_group_heartbeat_request::ShareGroupHeartbeatReq
 use rk_protocol::messages::share_group_heartbeat_response::{
     Assignment as HbAssignment, ShareGroupHeartbeatResponse, TopicPartitions as HbTopicPartitions,
 };
+use rk_protocol::messages::write_share_group_state_request::WriteShareGroupStateRequest;
+use rk_protocol::messages::write_share_group_state_response::{
+    PartitionResult as WriteSharePartResult, WriteShareGroupStateResponse, WriteStateResult,
+};
 use rk_protocol::{Record, RecordBatchBuilder, decode_batch_records};
-use rk_security::{OP_DESCRIBE, OP_READ, RESOURCE_GROUP, RESOURCE_TOPIC};
+use rk_security::{
+    OP_ALTER, OP_CLUSTER_ACTION, OP_DELETE, OP_DESCRIBE, OP_READ, RESOURCE_CLUSTER, RESOURCE_GROUP,
+    RESOURCE_TOPIC,
+};
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
@@ -424,6 +464,7 @@ async fn execute_share_fetch_pass(
                     partition_index: pid,
                     error_code: ErrorCode::UnknownTopicId.code(),
                     acknowledge_error_code: ack_ec.code(),
+                    records: Some(Bytes::new()),
                     ..Default::default()
                 });
             continue;
@@ -443,6 +484,7 @@ async fn execute_share_fetch_pass(
                     partition_index: pid,
                     error_code: ErrorCode::TopicAuthorizationFailed.code(),
                     acknowledge_error_code: ack_ec.code(),
+                    records: Some(Bytes::new()),
                     ..Default::default()
                 });
             continue;
@@ -455,6 +497,7 @@ async fn execute_share_fetch_pass(
                     partition_index: pid,
                     error_code: ErrorCode::UnknownTopicOrPartition.code(),
                     acknowledge_error_code: ack_ec.code(),
+                    records: Some(Bytes::new()),
                     ..Default::default()
                 });
             continue;
@@ -472,6 +515,7 @@ async fn execute_share_fetch_pass(
                         leader_epoch: pmeta.leader_epoch,
                         ..Default::default()
                     },
+                    records: Some(Bytes::new()),
                     ..Default::default()
                 });
             continue;
@@ -490,6 +534,7 @@ async fn execute_share_fetch_pass(
                     partition_index: pid,
                     error_code: ErrorCode::None.code(),
                     acknowledge_error_code: ack_ec.code(),
+                    records: Some(Bytes::new()),
                     ..Default::default()
                 });
             continue;
@@ -503,6 +548,7 @@ async fn execute_share_fetch_pass(
                     partition_index: pid,
                     error_code: ErrorCode::KafkaStorageError.code(),
                     acknowledge_error_code: ack_ec.code(),
+                    records: Some(Bytes::new()),
                     ..Default::default()
                 });
             continue;
@@ -525,11 +571,14 @@ async fn execute_share_fetch_pass(
         );
 
         let records_bytes = if ranges.is_empty() {
-            None
+            Some(Bytes::new())
         } else {
             total_acquired += ranges.len();
             let _ = persist_share_partition_state(inner, group_id, &tp).await;
-            read_acquired_records(&log_arc.read(), &ranges, part_max_bytes as usize)
+            Some(
+                read_acquired_records(&log_arc.read(), &ranges, part_max_bytes as usize)
+                    .unwrap_or_default(),
+            )
         };
 
         let acquired_records = ranges
@@ -770,7 +819,747 @@ pub async fn handle_share_acknowledge(
     ShareAcknowledgeResponse {
         throttle_time_ms: 0,
         error_code: ErrorCode::None.code(),
+        acquisition_lock_timeout_ms: 30_000,
         responses: topic_resps,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_initialize_share_group_state(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: InitializeShareGroupStateRequest,
+) -> InitializeShareGroupStateResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    let allowed = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_CLUSTER_ACTION,
+        &meta.acls,
+    );
+    let mut results = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let tmeta = meta.topic_by_id(&t.topic_id);
+        let mut partitions = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            if !allowed {
+                partitions.push(InitSharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                    error_message: Some("not authorized for InitializeShareGroupState".into()),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(tm) = tmeta else {
+                partitions.push(InitSharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::UnknownTopicId.code(),
+                    error_message: Some("unknown topic_id".into()),
+                    ..Default::default()
+                });
+                continue;
+            };
+            let tp = TopicPartition::new(&tm.name, p.partition);
+            let mut ec = inner.share_coordinator.write().initialize_partition_state(
+                &req.group_id,
+                &tp,
+                p.state_epoch,
+                p.start_offset,
+            );
+            if ec == ErrorCode::None {
+                ec = persist_share_partition_state(inner, &req.group_id, &tp).await;
+            }
+            partitions.push(InitSharePartResult {
+                partition: p.partition,
+                error_code: ec.code(),
+                error_message: (ec != ErrorCode::None).then(|| ec.to_string()),
+                ..Default::default()
+            });
+        }
+        results.push(InitializeStateResult {
+            topic_id: t.topic_id,
+            partitions,
+            ..Default::default()
+        });
+    }
+    InitializeShareGroupStateResponse {
+        results,
+        ..Default::default()
+    }
+}
+
+pub fn handle_read_share_group_state(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: ReadShareGroupStateRequest,
+) -> ReadShareGroupStateResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    let allowed = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_CLUSTER_ACTION,
+        &meta.acls,
+    );
+    let sc = inner.share_coordinator.read();
+    let mut results = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let tmeta = meta.topic_by_id(&t.topic_id);
+        let mut partitions = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            if !allowed {
+                partitions.push(ReadSharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                    error_message: Some("not authorized for ReadShareGroupState".into()),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(tm) = tmeta else {
+                partitions.push(ReadSharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::UnknownTopicId.code(),
+                    error_message: Some("unknown topic_id".into()),
+                    ..Default::default()
+                });
+                continue;
+            };
+            let tp = TopicPartition::new(&tm.name, p.partition);
+            let leader_epoch = tm
+                .partitions
+                .get(&p.partition)
+                .map_or(p.leader_epoch, |pm| pm.leader_epoch);
+            let (state_epoch, start_offset, batches) = match sc.export_state_batches(&req.group_id, &tp) {
+                Some((se, so, _, b)) => (se, so, b),
+                None => (0, -1, Vec::new()),
+            };
+            partitions.push(ReadSharePartResult {
+                partition: p.partition,
+                error_code: ErrorCode::None.code(),
+                error_message: None,
+                state_epoch,
+                start_offset,
+                state_batches: batches
+                    .into_iter()
+                    .map(|(first_offset, last_offset, delivery_state, delivery_count)| {
+                        ReadStateBatch {
+                            first_offset,
+                            last_offset,
+                            delivery_state,
+                            delivery_count,
+                            ..Default::default()
+                        }
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            let _ = leader_epoch;
+        }
+        results.push(ReadStateResult {
+            topic_id: t.topic_id,
+            partitions,
+            ..Default::default()
+        });
+    }
+    ReadShareGroupStateResponse {
+        results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_write_share_group_state(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: WriteShareGroupStateRequest,
+) -> WriteShareGroupStateResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    let allowed = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_CLUSTER_ACTION,
+        &meta.acls,
+    );
+    let mut results = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let tmeta = meta.topic_by_id(&t.topic_id);
+        let mut partitions = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            if !allowed {
+                partitions.push(WriteSharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                    error_message: Some("not authorized for WriteShareGroupState".into()),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(tm) = tmeta else {
+                partitions.push(WriteSharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::UnknownTopicId.code(),
+                    error_message: Some("unknown topic_id".into()),
+                    ..Default::default()
+                });
+                continue;
+            };
+            let tp = TopicPartition::new(&tm.name, p.partition);
+            let batches: Vec<(Offset, Offset, i8, i16)> = p
+                .state_batches
+                .into_iter()
+                .map(|b| (b.first_offset, b.last_offset, b.delivery_state, b.delivery_count))
+                .collect();
+            let mut ec = inner.share_coordinator.write().write_partition_state(
+                &req.group_id,
+                &tp,
+                p.state_epoch,
+                p.start_offset,
+                p.delivery_complete_count,
+                &batches,
+            );
+            if ec == ErrorCode::None {
+                ec = persist_share_partition_state(inner, &req.group_id, &tp).await;
+            }
+            partitions.push(WriteSharePartResult {
+                partition: p.partition,
+                error_code: ec.code(),
+                error_message: (ec != ErrorCode::None).then(|| ec.to_string()),
+                ..Default::default()
+            });
+        }
+        results.push(WriteStateResult {
+            topic_id: t.topic_id,
+            partitions,
+            ..Default::default()
+        });
+    }
+    WriteShareGroupStateResponse {
+        results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_delete_share_group_state(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: DeleteShareGroupStateRequest,
+) -> DeleteShareGroupStateResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    let allowed = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_CLUSTER_ACTION,
+        &meta.acls,
+    );
+    let mut results = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let tmeta = meta.topic_by_id(&t.topic_id);
+        let mut partitions = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            if !allowed {
+                partitions.push(DeleteSharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                    error_message: Some("not authorized for DeleteShareGroupState".into()),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(tm) = tmeta else {
+                partitions.push(DeleteSharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::UnknownTopicId.code(),
+                    error_message: Some("unknown topic_id".into()),
+                    ..Default::default()
+                });
+                continue;
+            };
+            let tp = TopicPartition::new(&tm.name, p.partition);
+            inner
+                .share_coordinator
+                .write()
+                .delete_partition_state(&req.group_id, &tp);
+            let ec = match inner
+                .raft
+                .propose(MetadataCommand::DeleteSharePartitionState {
+                    group_id: req.group_id.clone(),
+                    topic: tm.name.clone(),
+                    partition: p.partition,
+                })
+                .await
+            {
+                Ok(_) => ErrorCode::None,
+                Err(_) => ErrorCode::CoordinatorNotAvailable,
+            };
+            partitions.push(DeleteSharePartResult {
+                partition: p.partition,
+                error_code: ec.code(),
+                error_message: (ec != ErrorCode::None).then(|| ec.to_string()),
+                ..Default::default()
+            });
+        }
+        results.push(DeleteStateResult {
+            topic_id: t.topic_id,
+            partitions,
+            ..Default::default()
+        });
+    }
+    DeleteShareGroupStateResponse {
+        results,
+        ..Default::default()
+    }
+}
+
+pub fn handle_read_share_group_state_summary(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: ReadShareGroupStateSummaryRequest,
+) -> ReadShareGroupStateSummaryResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    let allowed = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_CLUSTER_ACTION,
+        &meta.acls,
+    );
+    let sc = inner.share_coordinator.read();
+    let mut results = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let tmeta = meta.topic_by_id(&t.topic_id);
+        let mut partitions = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            if !allowed {
+                partitions.push(SummarySharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                    error_message: Some("not authorized for ReadShareGroupStateSummary".into()),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(tm) = tmeta else {
+                partitions.push(SummarySharePartResult {
+                    partition: p.partition,
+                    error_code: ErrorCode::UnknownTopicId.code(),
+                    error_message: Some("unknown topic_id".into()),
+                    ..Default::default()
+                });
+                continue;
+            };
+            let tp = TopicPartition::new(&tm.name, p.partition);
+            let leader_epoch = tm
+                .partitions
+                .get(&p.partition)
+                .map_or(p.leader_epoch, |pm| pm.leader_epoch);
+            let (state_epoch, start_offset, delivery_complete_count) =
+                match sc.read_partition_state(&req.group_id, &tp) {
+                    Some(st) => (st.state_epoch, st.start_offset, st.delivery_complete_count),
+                    None => (0, -1, -1),
+                };
+            partitions.push(SummarySharePartResult {
+                partition: p.partition,
+                error_code: ErrorCode::None.code(),
+                error_message: None,
+                state_epoch,
+                leader_epoch,
+                start_offset,
+                delivery_complete_count,
+                ..Default::default()
+            });
+        }
+        results.push(ReadStateSummaryResult {
+            topic_id: t.topic_id,
+            partitions,
+            ..Default::default()
+        });
+    }
+    ReadShareGroupStateSummaryResponse {
+        results,
+        ..Default::default()
+    }
+}
+
+pub fn handle_describe_share_group_offsets(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: DescribeShareGroupOffsetsRequest,
+) -> DescribeShareGroupOffsetsResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    let sc = inner.share_coordinator.read();
+    let mut groups = Vec::with_capacity(req.groups.len());
+
+    for g in req.groups {
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_GROUP,
+            &g.group_id,
+            OP_DESCRIBE,
+            &meta.acls,
+        ) {
+            groups.push(DescribeShareGroupOffsetsResponseGroup {
+                group_id: g.group_id,
+                error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                error_message: Some("not authorized to describe share group offsets".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+
+        // If `topics` is None, enumerate all topics currently tracked by this share group.
+        let requested_topics: Vec<(String, Vec<i32>)> = match g.topics {
+            Some(ts) => ts
+                .into_iter()
+                .map(|t| (t.topic_name, t.partitions))
+                .collect(),
+            None => {
+                let mut grouped: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+                for (tp, _) in sc.list_group_partitions(&g.group_id) {
+                    grouped.entry(tp.topic).or_default().push(tp.partition);
+                }
+                grouped.into_iter().collect()
+            }
+        };
+
+        let mut resp_topics = Vec::with_capacity(requested_topics.len());
+        for (tname, pids) in requested_topics {
+            let topic_ok = inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                &tname,
+                OP_DESCRIBE,
+                &meta.acls,
+            );
+            let tmeta = meta.topics.get(&tname);
+            let topic_id = tmeta.map_or(uuid::Uuid::nil(), |tm| tm.topic_id);
+            let mut resp_parts = Vec::with_capacity(pids.len());
+            for pid in pids {
+                if !topic_ok {
+                    resp_parts.push(DescribeShareGroupOffsetsResponsePartition {
+                        partition_index: pid,
+                        start_offset: -1,
+                        leader_epoch: -1,
+                        lag: -1,
+                        error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                        error_message: Some("not authorized to describe topic".into()),
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                let Some(tm) = tmeta else {
+                    resp_parts.push(DescribeShareGroupOffsetsResponsePartition {
+                        partition_index: pid,
+                        start_offset: -1,
+                        leader_epoch: -1,
+                        lag: -1,
+                        error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                        error_message: Some(format!("unknown topic '{tname}'")),
+                        ..Default::default()
+                    });
+                    continue;
+                };
+                let Some(pm) = tm.partitions.get(&pid) else {
+                    resp_parts.push(DescribeShareGroupOffsetsResponsePartition {
+                        partition_index: pid,
+                        start_offset: -1,
+                        leader_epoch: -1,
+                        lag: -1,
+                        error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                        error_message: Some(format!("unknown partition {tname}-{pid}")),
+                        ..Default::default()
+                    });
+                    continue;
+                };
+                let tp = TopicPartition::new(&tname, pid);
+                let (start_offset, lag) = match sc.read_partition_state(&g.group_id, &tp) {
+                    Some(st) => {
+                        let hw = inner
+                            .storage
+                            .get_partition(&tp)
+                            .map_or(st.start_offset, |l| l.read().high_watermark());
+                        let completed_above = st
+                            .records
+                            .values()
+                            .filter(|r| {
+                                matches!(
+                                    r,
+                                    rk_coordinator::ShareRecordState::Acknowledged
+                                        | rk_coordinator::ShareRecordState::Archived
+                                )
+                            })
+                            .count() as i64;
+                        let lag = (hw - st.start_offset - completed_above).max(0);
+                        (st.start_offset, lag)
+                    }
+                    None => (-1, -1),
+                };
+                resp_parts.push(DescribeShareGroupOffsetsResponsePartition {
+                    partition_index: pid,
+                    start_offset,
+                    leader_epoch: pm.leader_epoch,
+                    lag,
+                    error_code: ErrorCode::None.code(),
+                    error_message: None,
+                    ..Default::default()
+                });
+            }
+            resp_topics.push(DescribeShareGroupOffsetsResponseTopic {
+                topic_name: tname,
+                topic_id,
+                partitions: resp_parts,
+                ..Default::default()
+            });
+        }
+
+        groups.push(DescribeShareGroupOffsetsResponseGroup {
+            group_id: g.group_id,
+            topics: resp_topics,
+            error_code: ErrorCode::None.code(),
+            error_message: None,
+            ..Default::default()
+        });
+    }
+
+    DescribeShareGroupOffsetsResponse {
+        throttle_time_ms: 0,
+        groups,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_alter_share_group_offsets(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: AlterShareGroupOffsetsRequest,
+) -> AlterShareGroupOffsetsResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        &req.group_id,
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        return AlterShareGroupOffsetsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            error_message: Some("not authorized to alter share group offsets".into()),
+            ..Default::default()
+        };
+    }
+    if !inner.share_coordinator.read().is_group_empty(&req.group_id) {
+        return AlterShareGroupOffsetsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::NonEmptyGroup.code(),
+            error_message: Some(format!("share group '{}' is not empty", req.group_id)),
+            ..Default::default()
+        };
+    }
+
+    let mut responses = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let topic_ok = inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &t.topic_name,
+            OP_READ,
+            &meta.acls,
+        );
+        let tmeta = meta.topics.get(&t.topic_name);
+        let topic_id = tmeta.map_or(uuid::Uuid::nil(), |tm| tm.topic_id);
+        let mut resp_parts = Vec::with_capacity(t.partitions.len());
+        for p in t.partitions {
+            if !topic_ok {
+                resp_parts.push(AlterShareGroupOffsetsResponsePartition {
+                    partition_index: p.partition_index,
+                    error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                    error_message: Some("not authorized on topic".into()),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let Some(tm) = tmeta else {
+                resp_parts.push(AlterShareGroupOffsetsResponsePartition {
+                    partition_index: p.partition_index,
+                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    error_message: Some(format!("unknown topic '{}'", t.topic_name)),
+                    ..Default::default()
+                });
+                continue;
+            };
+            if !tm.partitions.contains_key(&p.partition_index) {
+                resp_parts.push(AlterShareGroupOffsetsResponsePartition {
+                    partition_index: p.partition_index,
+                    error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                    error_message: Some(format!("unknown partition {}", p.partition_index)),
+                    ..Default::default()
+                });
+                continue;
+            }
+            if p.start_offset < 0 {
+                resp_parts.push(AlterShareGroupOffsetsResponsePartition {
+                    partition_index: p.partition_index,
+                    error_code: ErrorCode::InvalidRequest.code(),
+                    error_message: Some("start_offset must be non-negative".into()),
+                    ..Default::default()
+                });
+                continue;
+            }
+            let tp = TopicPartition::new(&t.topic_name, p.partition_index);
+            let next_epoch = inner
+                .share_coordinator
+                .read()
+                .read_partition_state(&req.group_id, &tp)
+                .map_or(1, |s| s.state_epoch + 1);
+            let mut ec = inner.share_coordinator.write().initialize_partition_state(
+                &req.group_id,
+                &tp,
+                next_epoch,
+                p.start_offset,
+            );
+            if ec == ErrorCode::None {
+                ec = persist_share_partition_state(inner, &req.group_id, &tp).await;
+            }
+            resp_parts.push(AlterShareGroupOffsetsResponsePartition {
+                partition_index: p.partition_index,
+                error_code: ec.code(),
+                error_message: (ec != ErrorCode::None).then(|| ec.to_string()),
+                ..Default::default()
+            });
+        }
+        responses.push(AlterShareGroupOffsetsResponseTopic {
+            topic_name: t.topic_name,
+            topic_id,
+            partitions: resp_parts,
+            ..Default::default()
+        });
+    }
+
+    AlterShareGroupOffsetsResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        error_message: None,
+        responses,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_delete_share_group_offsets(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: DeleteShareGroupOffsetsRequest,
+) -> DeleteShareGroupOffsetsResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        &req.group_id,
+        OP_DELETE,
+        &meta.acls,
+    ) {
+        return DeleteShareGroupOffsetsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            error_message: Some("not authorized to delete share group offsets".into()),
+            ..Default::default()
+        };
+    }
+    if !inner.share_coordinator.read().is_group_empty(&req.group_id) {
+        return DeleteShareGroupOffsetsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::NonEmptyGroup.code(),
+            error_message: Some(format!("share group '{}' is not empty", req.group_id)),
+            ..Default::default()
+        };
+    }
+
+    let mut responses = Vec::with_capacity(req.topics.len());
+    for t in req.topics {
+        let topic_ok = inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &t.topic_name,
+            OP_READ,
+            &meta.acls,
+        );
+        let tmeta = meta.topics.get(&t.topic_name);
+        let topic_id = tmeta.map_or(uuid::Uuid::nil(), |tm| tm.topic_id);
+        if !topic_ok {
+            responses.push(DeleteShareGroupOffsetsResponseTopic {
+                topic_name: t.topic_name,
+                topic_id,
+                error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                error_message: Some("not authorized on topic".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        if tmeta.is_none() {
+            responses.push(DeleteShareGroupOffsetsResponseTopic {
+                topic_name: t.topic_name,
+                topic_id,
+                error_code: ErrorCode::UnknownTopicOrPartition.code(),
+                error_message: Some("unknown topic".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        let deleted_pids = inner
+            .share_coordinator
+            .write()
+            .delete_topic_states(&req.group_id, &t.topic_name);
+        let mut ec = ErrorCode::None;
+        for pid in deleted_pids {
+            if inner
+                .raft
+                .propose(MetadataCommand::DeleteSharePartitionState {
+                    group_id: req.group_id.clone(),
+                    topic: t.topic_name.clone(),
+                    partition: pid,
+                })
+                .await
+                .is_err()
+            {
+                ec = ErrorCode::CoordinatorNotAvailable;
+            }
+        }
+        responses.push(DeleteShareGroupOffsetsResponseTopic {
+            topic_name: t.topic_name,
+            topic_id,
+            error_code: ec.code(),
+            error_message: (ec != ErrorCode::None).then(|| ec.to_string()),
+            ..Default::default()
+        });
+    }
+
+    DeleteShareGroupOffsetsResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        error_message: None,
+        responses,
         ..Default::default()
     }
 }

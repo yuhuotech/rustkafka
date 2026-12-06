@@ -9,7 +9,7 @@ if [[ -d /opt/homebrew/opt/openssl@3 ]]; then
 fi
 
 TARGETS="${TARGETS:-kafka-3.9 kafka-4.0 kafka-4.1 kafka-4.2 kafka-4.3 kafka-4.4 rustkafka}"
-LANGS="${LANGS:-java go go-sarama python python-ng rust node}"
+LANGS="${LANGS:-${SUITES:-java java44 go go-sarama python python-ng rust node}}"
 
 bootstrap_for() {
   case "$1" in
@@ -33,10 +33,15 @@ kip848_for() {
 }
 
 RK_PID=""
+RK_TMP_DIR=""
+RK_JBOD_TARGET_DIR=""
 cleanup() {
   if [[ -n "$RK_PID" ]]; then
     kill -INT "$RK_PID" 2>/dev/null || true
     wait "$RK_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$RK_TMP_DIR" && -d "$RK_TMP_DIR" ]]; then
+    rm -rf "$RK_TMP_DIR"
   fi
 }
 trap cleanup EXIT
@@ -52,7 +57,22 @@ if [[ " $TARGETS " == *" rustkafka "* ]]; then
   GIT_REV="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   BIN_SHA="$(shasum -a 256 "$BIN" 2>/dev/null | awk '{print $1}' || sha256sum "$BIN" | awk '{print $1}')"
   echo ">>> Testing RustKafka binary commit=${GIT_REV} sha256=${BIN_SHA}"
-  "$BIN" start --ephemeral --listen 127.0.0.1:29098 --cluster-addr 127.0.0.1:29099 --http-addr 127.0.0.1:28080 >/tmp/rustkafka-compat.log 2>&1 &
+  RK_TMP_DIR="$(mktemp -d)"
+  mkdir -p "$RK_TMP_DIR/d0" "$RK_TMP_DIR/d1"
+  RK_JBOD_TARGET_DIR="$RK_TMP_DIR/d1"
+  cat > "$RK_TMP_DIR/rustkafka.toml" <<EOF
+mode = "standalone"
+node_id = 1
+listen_addr = "127.0.0.1:29098"
+advertise_host = "127.0.0.1"
+cluster_addr = "127.0.0.1:29099"
+http_addr = "127.0.0.1:28080"
+data_dirs = ["$RK_TMP_DIR/d0", "$RK_TMP_DIR/d1"]
+
+[advanced]
+flush_policy = "replicated-async"
+EOF
+  "$BIN" start --config "$RK_TMP_DIR/rustkafka.toml" >/tmp/rustkafka-compat.log 2>&1 &
   RK_PID=$!
   for _ in $(seq 1 40); do
     if curl -fsS http://127.0.0.1:28080/readyz >/dev/null 2>&1; then break; fi
@@ -93,6 +113,17 @@ run_one() {
   case "$lang" in
     java)
       (cd "$COMPAT_DIR/java" && run_with_timeout 180 mvn -B -q test -Dtest=KafkaCompatTest "-Dbootstrap=${bs}" "-Dtarget.label=${target}" "-Denable.kip848=${k848}") >"$log_file" 2>&1 || rc=$?
+      ;;
+    java44)
+      if [[ "$target" != "rustkafka" && "$target" != "kafka-4.4" ]]; then
+        echo "    [SKIP] ${target} x ${lang} (Kafka 4.4.0 protocol suite)"
+        return 0
+      fi
+      local jbod_arg=""
+      if [[ "$target" == "rustkafka" && -n "$RK_JBOD_TARGET_DIR" ]]; then
+        jbod_arg="-Djbod.target.dir=${RK_JBOD_TARGET_DIR}"
+      fi
+      (cd "$COMPAT_DIR/java44" && run_with_timeout 180 mvn -B -q test -Dtest=Kafka44CompatTest "-Dbootstrap=${bs}" ${jbod_arg}) >"$log_file" 2>&1 || rc=$?
       ;;
     go)
       (cd "$COMPAT_DIR/go" && KAFKA_BOOTSTRAP="$bs" ENABLE_KIP848="$k848" run_with_timeout 150 go test -v -count=1 -timeout 140s ./...) >"$log_file" 2>&1 || rc=$?

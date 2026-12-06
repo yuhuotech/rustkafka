@@ -1164,7 +1164,7 @@ mod tests {
         let specs = manifest.join("../../specs/kafka-3.9");
         let tmp = std::env::temp_dir().join("rk_pgen_test_out.rs");
         let count = generate_from_specs_dir(&specs, &tmp).unwrap();
-        assert_eq!(count, 186);
+        assert_eq!(count, 200);
         let generated = std::fs::read_to_string(&tmp).unwrap();
         assert!(generated.contains("pub enum ApiKey"));
         assert!(generated.contains("ApiVersionsRequest"));

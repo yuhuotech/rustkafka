@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -8,6 +9,8 @@ use rk_metadata::{
     AclBinding, AclFilter, ClientQuotaEntry, DelegationTokenRecord, MetadataApplyResult,
     MetadataCommand,
 };
+use rk_protocol::messages::add_raft_voter_request::AddRaftVoterRequest;
+use rk_protocol::messages::add_raft_voter_response::AddRaftVoterResponse;
 use rk_protocol::messages::alter_client_quotas_request::AlterClientQuotasRequest;
 use rk_protocol::messages::alter_client_quotas_response::{
     AlterClientQuotasResponse, EntityData as AlterQuotaEntity, EntryData as AlterQuotaEntryResp,
@@ -19,6 +22,10 @@ use rk_protocol::messages::alter_configs_response::{
 use rk_protocol::messages::alter_partition_reassignments_request::AlterPartitionReassignmentsRequest;
 use rk_protocol::messages::alter_partition_reassignments_response::{
     AlterPartitionReassignmentsResponse, ReassignablePartitionResponse, ReassignableTopicResponse,
+};
+use rk_protocol::messages::alter_replica_log_dirs_request::AlterReplicaLogDirsRequest;
+use rk_protocol::messages::alter_replica_log_dirs_response::{
+    AlterReplicaLogDirPartitionResult, AlterReplicaLogDirTopicResult, AlterReplicaLogDirsResponse,
 };
 use rk_protocol::messages::alter_user_scram_credentials_request::AlterUserScramCredentialsRequest;
 use rk_protocol::messages::alter_user_scram_credentials_response::{
@@ -78,6 +85,8 @@ use rk_protocol::messages::list_client_metrics_resources_response::{
 use rk_protocol::messages::list_partition_reassignments_response::{
     ListPartitionReassignmentsResponse, OngoingPartitionReassignment, OngoingTopicReassignment,
 };
+use rk_protocol::messages::remove_raft_voter_request::RemoveRaftVoterRequest;
+use rk_protocol::messages::remove_raft_voter_response::RemoveRaftVoterResponse;
 use rk_protocol::messages::renew_delegation_token_request::RenewDelegationTokenRequest;
 use rk_protocol::messages::renew_delegation_token_response::RenewDelegationTokenResponse;
 use rk_protocol::messages::sasl_authenticate_request::SaslAuthenticateRequest;
@@ -86,6 +95,8 @@ use rk_protocol::messages::sasl_handshake_request::SaslHandshakeRequest;
 use rk_protocol::messages::sasl_handshake_response::SaslHandshakeResponse;
 use rk_protocol::messages::unregister_broker_request::UnregisterBrokerRequest;
 use rk_protocol::messages::unregister_broker_response::UnregisterBrokerResponse;
+use rk_protocol::messages::unregister_controller_request::UnregisterControllerRequest;
+use rk_protocol::messages::unregister_controller_response::UnregisterControllerResponse;
 use rk_protocol::messages::update_features_request::UpdateFeaturesRequest;
 use rk_protocol::messages::update_features_response::{
     UpdatableFeatureResult, UpdateFeaturesResponse,
@@ -956,24 +967,37 @@ pub async fn handle_alter_partition_reassignments(
             ..Default::default()
         };
     }
+    let allow_rf_change = req.allow_replication_factor_change;
     let mut responses = Vec::with_capacity(req.topics.len());
     for t in req.topics {
         let mut pres = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
             let code = if let Some(replicas) = p.replicas {
-                match inner
-                    .raft
-                    .propose(MetadataCommand::ReassignPartition {
-                        topic: t.name.clone(),
-                        partition: p.partition_index,
-                        new_replicas: replicas,
-                    })
-                    .await
+                let current_rf = meta
+                    .topics
+                    .get(&t.name)
+                    .and_then(|tm| tm.partitions.get(&p.partition_index))
+                    .map(|pm| pm.replicas.len());
+                if !allow_rf_change
+                    && let Some(rf) = current_rf
+                    && replicas.len() != rf
                 {
-                    Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
-                    Ok(MetadataApplyResult::Error(c, _)) => c.code(),
-                    Err(e) => e.to_error_code().code(),
-                    _ => ErrorCode::None.code(),
+                    ErrorCode::InvalidReplicaAssignment.code()
+                } else {
+                    match inner
+                        .raft
+                        .propose(MetadataCommand::ReassignPartition {
+                            topic: t.name.clone(),
+                            partition: p.partition_index,
+                            new_replicas: replicas,
+                        })
+                        .await
+                    {
+                        Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
+                        Ok(MetadataApplyResult::Error(c, _)) => c.code(),
+                        Err(e) => e.to_error_code().code(),
+                        _ => ErrorCode::None.code(),
+                    }
                 }
             } else {
                 match inner
@@ -1004,6 +1028,7 @@ pub async fn handle_alter_partition_reassignments(
     }
     AlterPartitionReassignmentsResponse {
         throttle_time_ms: 0,
+        allow_replication_factor_change: allow_rf_change,
         error_code: ErrorCode::None.code(),
         responses,
         ..Default::default()
@@ -2189,10 +2214,19 @@ pub async fn handle_update_features(
         }
     }
 
+    let (top_err, top_msg) = if api_version >= 2 {
+        match results.iter().find(|r| r.error_code != ErrorCode::None.code()) {
+            Some(first_err) => (first_err.error_code, first_err.error_message.clone()),
+            None => (ErrorCode::None.code(), None),
+        }
+    } else {
+        (ErrorCode::None.code(), None)
+    };
+
     UpdateFeaturesResponse {
         throttle_time_ms: 0,
-        error_code: ErrorCode::None.code(),
-        error_message: None,
+        error_code: top_err,
+        error_message: top_msg,
         results,
         ..Default::default()
     }
@@ -2239,6 +2273,237 @@ pub async fn handle_unregister_broker(
             ..Default::default()
         },
         _ => UnregisterBrokerResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::UnknownServerError.code(),
+            error_message: Some("raft proposal failed".into()),
+            ..Default::default()
+        },
+    }
+}
+
+pub fn handle_alter_replica_log_dirs(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: AlterReplicaLogDirsRequest,
+) -> AlterReplicaLogDirsResponse {
+    inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
+    let cluster_ok = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    );
+
+    let mut by_topic: BTreeMap<String, Vec<AlterReplicaLogDirPartitionResult>> = BTreeMap::new();
+    for dir_req in req.dirs {
+        let target_path = Path::new(&dir_req.path);
+        for t in dir_req.topics {
+            let tmeta = meta.topics.get(&t.name);
+            for pid in t.partitions {
+                let code = if !cluster_ok {
+                    ErrorCode::ClusterAuthorizationFailed.code()
+                } else {
+                    match tmeta.and_then(|tm| tm.partitions.get(&pid)) {
+                        None => ErrorCode::UnknownTopicOrPartition.code(),
+                        Some(pmeta) if !pmeta.replicas.contains(&inner.config.node_id) => {
+                            ErrorCode::NotLeaderOrFollower.code()
+                        }
+                        Some(_) => {
+                            let tp = TopicPartition::new(&t.name, pid);
+                            match inner.storage.alter_replica_log_dir(&tp, target_path) {
+                                Ok(()) => ErrorCode::None.code(),
+                                Err(err) => err.to_error_code().code(),
+                            }
+                        }
+                    }
+                };
+                by_topic
+                    .entry(t.name.clone())
+                    .or_default()
+                    .push(AlterReplicaLogDirPartitionResult {
+                        partition_index: pid,
+                        error_code: code,
+                        ..Default::default()
+                    });
+            }
+        }
+    }
+
+    let results = by_topic
+        .into_iter()
+        .map(|(topic_name, partitions)| AlterReplicaLogDirTopicResult {
+            topic_name,
+            partitions,
+            ..Default::default()
+        })
+        .collect();
+    AlterReplicaLogDirsResponse {
+        throttle_time_ms: 0,
+        results,
+        ..Default::default()
+    }
+}
+
+pub async fn handle_add_raft_voter(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: AddRaftVoterRequest,
+) -> AddRaftVoterResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        return AddRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to add raft voter".into()),
+            ..Default::default()
+        };
+    }
+    if let Some(cid) = &req.cluster_id
+        && !cid.is_empty()
+        && cid != &meta.cluster_id
+    {
+        return AddRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::InconsistentClusterId.code(),
+            error_message: Some(format!("cluster_id mismatch: got {cid}")),
+            ..Default::default()
+        };
+    }
+    let Some(listener) = req.listeners.first() else {
+        return AddRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::InvalidRequest.code(),
+            error_message: Some("AddRaftVoter requires at least one listener".into()),
+            ..Default::default()
+        };
+    };
+    let addr = format!("{}:{}", listener.host, listener.port);
+    match inner.raft.add_raft_voter(req.voter_id, addr).await {
+        Ok(()) => AddRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::None.code(),
+            error_message: None,
+            ..Default::default()
+        },
+        Err(err) => AddRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: err.to_error_code().code(),
+            error_message: Some(err.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+pub async fn handle_remove_raft_voter(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: RemoveRaftVoterRequest,
+) -> RemoveRaftVoterResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        return RemoveRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to remove raft voter".into()),
+            ..Default::default()
+        };
+    }
+    if let Some(cid) = &req.cluster_id
+        && !cid.is_empty()
+        && cid != &meta.cluster_id
+    {
+        return RemoveRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::InconsistentClusterId.code(),
+            error_message: Some(format!("cluster_id mismatch: got {cid}")),
+            ..Default::default()
+        };
+    }
+    match inner.raft.remove_raft_voter(req.voter_id).await {
+        Ok(()) => RemoveRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::None.code(),
+            error_message: None,
+            ..Default::default()
+        },
+        Err(err) => RemoveRaftVoterResponse {
+            throttle_time_ms: 0,
+            error_code: err.to_error_code().code(),
+            error_message: Some(err.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+pub async fn handle_unregister_controller(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: UnregisterControllerRequest,
+) -> UnregisterControllerResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        return UnregisterControllerResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to unregister controller".into()),
+            ..Default::default()
+        };
+    }
+    if inner.raft.voter_ids().contains(&req.controller_id) {
+        return UnregisterControllerResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::InvalidRequest.code(),
+            error_message: Some(format!(
+                "controller {} is still an active Raft voter; remove voter first",
+                req.controller_id
+            )),
+            ..Default::default()
+        };
+    }
+    match inner
+        .raft
+        .propose(MetadataCommand::UnregisterController {
+            controller_id: req.controller_id,
+        })
+        .await
+    {
+        Ok(MetadataApplyResult::Ok) => UnregisterControllerResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::None.code(),
+            error_message: None,
+            ..Default::default()
+        },
+        Ok(MetadataApplyResult::Error(code, msg)) => UnregisterControllerResponse {
+            throttle_time_ms: 0,
+            error_code: code.code(),
+            error_message: Some(msg),
+            ..Default::default()
+        },
+        _ => UnregisterControllerResponse {
             throttle_time_ms: 0,
             error_code: ErrorCode::UnknownServerError.code(),
             error_message: Some("raft proposal failed".into()),

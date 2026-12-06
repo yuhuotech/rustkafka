@@ -143,8 +143,12 @@ pub struct ReplicatedTxnRecord {
 /// retaining `delivery_counts` and permanently completed `start_offset` / `Acknowledged` / `Archived`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplicatedSharePartitionState {
+    #[serde(default)]
+    pub state_epoch: i32,
     pub start_offset: Offset,
     pub next_acquire_offset: Offset,
+    #[serde(default)]
+    pub delivery_complete_count: i32,
     pub record_states: BTreeMap<Offset, u8>,
     pub delivery_counts: BTreeMap<Offset, i16>,
     pub max_delivery_count: i16,
@@ -180,6 +184,8 @@ pub struct ClusterMetadata {
     #[serde(default)]
     pub share_states:
         BTreeMap<String, BTreeMap<String, BTreeMap<PartitionId, ReplicatedSharePartitionState>>>,
+    #[serde(default)]
+    pub streams_groups: BTreeMap<String, Vec<u8>>,
     pub next_producer_id: i64,
 }
 
@@ -210,6 +216,7 @@ impl ClusterMetadata {
             group_offsets: BTreeMap::new(),
             transactions: BTreeMap::new(),
             share_states: BTreeMap::new(),
+            streams_groups: BTreeMap::new(),
             next_producer_id: 1000,
         }
     }
@@ -1032,6 +1039,30 @@ impl ClusterMetadata {
                 self.brokers.remove(&node_id);
                 MetadataApplyResult::Ok
             }
+            MetadataCommand::UnregisterController { controller_id } => {
+                let Some(b) = self.brokers.get(&controller_id) else {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::ControllerIdNotRegistered,
+                        format!("controller {controller_id} not registered"),
+                    );
+                };
+                if !b.fenced {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidRequest,
+                        format!("controller {controller_id} is still active; remove/fence before unregistering"),
+                    );
+                }
+                self.brokers.remove(&controller_id);
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::UpsertStreamsGroup { group_id, payload } => {
+                self.streams_groups.insert(group_id, payload);
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::DeleteStreamsGroup { group_id } => {
+                self.streams_groups.remove(&group_id);
+                MetadataApplyResult::Ok
+            }
             MetadataCommand::UpdateFeature { name, max_version } => {
                 if name.is_empty() {
                     return MetadataApplyResult::Error(
@@ -1210,6 +1241,16 @@ pub enum MetadataCommand {
     },
     UnregisterBroker {
         node_id: NodeId,
+    },
+    UnregisterController {
+        controller_id: NodeId,
+    },
+    UpsertStreamsGroup {
+        group_id: String,
+        payload: Vec<u8>,
+    },
+    DeleteStreamsGroup {
+        group_id: String,
     },
     UpdateFeature {
         name: String,

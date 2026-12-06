@@ -2,6 +2,7 @@ pub mod admin;
 pub mod data;
 pub mod groups;
 pub mod share;
+pub mod streams;
 pub mod txn;
 
 use std::collections::BTreeMap;
@@ -69,6 +70,7 @@ pub const SUPPORTED_APIS: &[ApiKey] = &[
     ApiKey::DeleteAcls,
     ApiKey::DescribeConfigs,
     ApiKey::AlterConfigs,
+    ApiKey::AlterReplicaLogDirs,
     ApiKey::DescribeLogDirs,
     ApiKey::SaslAuthenticate,
     ApiKey::CreatePartitions,
@@ -101,6 +103,20 @@ pub const SUPPORTED_APIS: &[ApiKey] = &[
     ApiKey::ShareGroupDescribe,
     ApiKey::ShareFetch,
     ApiKey::ShareAcknowledge,
+    ApiKey::AddRaftVoter,
+    ApiKey::RemoveRaftVoter,
+    ApiKey::InitializeShareGroupState,
+    ApiKey::ReadShareGroupState,
+    ApiKey::WriteShareGroupState,
+    ApiKey::DeleteShareGroupState,
+    ApiKey::ReadShareGroupStateSummary,
+    ApiKey::StreamsGroupHeartbeat,
+    ApiKey::StreamsGroupDescribe,
+    ApiKey::DescribeShareGroupOffsets,
+    ApiKey::AlterShareGroupOffsets,
+    ApiKey::DeleteShareGroupOffsets,
+    ApiKey::StreamsGroupTopologyDescriptionUpdate,
+    ApiKey::UnregisterController,
 ];
 
 pub fn build_api_versions_response() -> ApiVersionsResponse {
@@ -157,8 +173,8 @@ pub async fn dispatch_request(
         RequestBody::Metadata(m) => Ok(Some(ResponseBody::Metadata(
             handle_metadata(inner, conn, m).await,
         ))),
-        RequestBody::DescribeCluster(_) => Ok(Some(ResponseBody::DescribeCluster(
-            handle_describe_cluster(inner, conn).await,
+        RequestBody::DescribeCluster(r) => Ok(Some(ResponseBody::DescribeCluster(
+            handle_describe_cluster(inner, conn, r).await,
         ))),
         RequestBody::DescribeQuorum(_) => Ok(Some(ResponseBody::DescribeQuorum(
             handle_describe_quorum(inner, conn).await,
@@ -207,7 +223,7 @@ pub async fn dispatch_request(
             groups::handle_leave_group(inner, conn, r),
         ))),
         RequestBody::OffsetCommit(r) => Ok(Some(ResponseBody::OffsetCommit(
-            groups::handle_offset_commit(inner, conn, r).await,
+            groups::handle_offset_commit(inner, conn, api_version, r).await,
         ))),
         RequestBody::OffsetFetch(r) => Ok(Some(ResponseBody::OffsetFetch(
             groups::handle_offset_fetch(inner, conn, api_version, r),
@@ -242,6 +258,49 @@ pub async fn dispatch_request(
         RequestBody::ShareAcknowledge(r) => Ok(Some(ResponseBody::ShareAcknowledge(
             share::handle_share_acknowledge(inner, conn, r).await,
         ))),
+        RequestBody::InitializeShareGroupState(r) => Ok(Some(
+            ResponseBody::InitializeShareGroupState(
+                share::handle_initialize_share_group_state(inner, conn, r).await,
+            ),
+        )),
+        RequestBody::ReadShareGroupState(r) => Ok(Some(ResponseBody::ReadShareGroupState(
+            share::handle_read_share_group_state(inner, conn, r),
+        ))),
+        RequestBody::WriteShareGroupState(r) => Ok(Some(ResponseBody::WriteShareGroupState(
+            share::handle_write_share_group_state(inner, conn, r).await,
+        ))),
+        RequestBody::DeleteShareGroupState(r) => Ok(Some(ResponseBody::DeleteShareGroupState(
+            share::handle_delete_share_group_state(inner, conn, r).await,
+        ))),
+        RequestBody::ReadShareGroupStateSummary(r) => Ok(Some(
+            ResponseBody::ReadShareGroupStateSummary(
+                share::handle_read_share_group_state_summary(inner, conn, r),
+            ),
+        )),
+        RequestBody::DescribeShareGroupOffsets(r) => Ok(Some(
+            ResponseBody::DescribeShareGroupOffsets(
+                share::handle_describe_share_group_offsets(inner, conn, r),
+            ),
+        )),
+        RequestBody::AlterShareGroupOffsets(r) => Ok(Some(ResponseBody::AlterShareGroupOffsets(
+            share::handle_alter_share_group_offsets(inner, conn, r).await,
+        ))),
+        RequestBody::DeleteShareGroupOffsets(r) => Ok(Some(ResponseBody::DeleteShareGroupOffsets(
+            share::handle_delete_share_group_offsets(inner, conn, r).await,
+        ))),
+
+        // KIP-1071 Streams Groups
+        RequestBody::StreamsGroupHeartbeat(r) => Ok(Some(ResponseBody::StreamsGroupHeartbeat(
+            streams::handle_streams_group_heartbeat(inner, conn, client_id.as_deref(), r).await,
+        ))),
+        RequestBody::StreamsGroupDescribe(r) => Ok(Some(ResponseBody::StreamsGroupDescribe(
+            streams::handle_streams_group_describe(inner, conn, r),
+        ))),
+        RequestBody::StreamsGroupTopologyDescriptionUpdate(r) => Ok(Some(
+            ResponseBody::StreamsGroupTopologyDescriptionUpdate(
+                streams::handle_streams_group_topology_description_update(inner, conn, r).await,
+            ),
+        )),
 
         // Transactions & Idempotency (EOS)
         RequestBody::InitProducerId(r) => Ok(Some(ResponseBody::InitProducerId(
@@ -254,7 +313,7 @@ pub async fn dispatch_request(
             txn::handle_add_offsets_to_txn(inner, conn, api_version, r).await,
         ))),
         RequestBody::TxnOffsetCommit(r) => Ok(Some(ResponseBody::TxnOffsetCommit(
-            txn::handle_txn_offset_commit(inner, conn, r).await,
+            txn::handle_txn_offset_commit(inner, conn, api_version, r).await,
         ))),
         RequestBody::EndTxn(r) => Ok(Some(ResponseBody::EndTxn(
             txn::handle_end_txn(inner, conn, api_version, r).await,
@@ -359,6 +418,18 @@ pub async fn dispatch_request(
         ))),
         RequestBody::UnregisterBroker(r) => Ok(Some(ResponseBody::UnregisterBroker(
             admin::handle_unregister_broker(inner, conn, r).await,
+        ))),
+        RequestBody::AlterReplicaLogDirs(r) => Ok(Some(ResponseBody::AlterReplicaLogDirs(
+            admin::handle_alter_replica_log_dirs(inner, conn, r),
+        ))),
+        RequestBody::AddRaftVoter(r) => Ok(Some(ResponseBody::AddRaftVoter(
+            admin::handle_add_raft_voter(inner, conn, r).await,
+        ))),
+        RequestBody::RemoveRaftVoter(r) => Ok(Some(ResponseBody::RemoveRaftVoter(
+            admin::handle_remove_raft_voter(inner, conn, r).await,
+        ))),
+        RequestBody::UnregisterController(r) => Ok(Some(ResponseBody::UnregisterController(
+            admin::handle_unregister_controller(inner, conn, r).await,
         ))),
         other => Err(rk_common::RkError::kafka(
             ErrorCode::UnsupportedVersion,
@@ -558,6 +629,7 @@ async fn handle_metadata(
 async fn handle_describe_cluster(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
+    req: rk_protocol::messages::describe_cluster_request::DescribeClusterRequest,
 ) -> DescribeClusterResponse {
     let meta = inner.metadata_cache.load();
     if !inner.authorizer.is_allowed(
@@ -581,13 +653,15 @@ async fn handle_describe_cluster(
         .filter(|id| meta.brokers.get(id).is_some_and(|b| !b.fenced))
         .unwrap_or(-1);
     let brokers = meta
-        .active_brokers()
-        .into_iter()
+        .brokers
+        .values()
+        .filter(|b| req.include_fenced_brokers || !b.fenced)
         .map(|b| DescribeClusterBroker {
             broker_id: b.node_id,
             host: b.host.clone(),
             port: b.port,
             rack: b.rack.clone(),
+            is_fenced: b.fenced,
             ..Default::default()
         })
         .collect();
@@ -596,7 +670,7 @@ async fn handle_describe_cluster(
         cluster_id: meta.cluster_id.clone(),
         controller_id,
         brokers,
-        endpoint_type: 1,
+        endpoint_type: if req.endpoint_type > 0 { req.endpoint_type } else { 1 },
         cluster_authorized_operations: -2_147_483_648,
         ..Default::default()
     }
@@ -696,22 +770,45 @@ fn handle_describe_log_dirs(
             ..Default::default()
         };
     }
+    let configured_dirs = inner.storage.data_dirs();
+    let default_dir = configured_dirs
+        .first()
+        .cloned()
+        .unwrap_or_else(|| std::path::PathBuf::from("./data"));
+
+    // Group partitions by their actual JBOD log directory so DescribeLogDirs reflects
+    // multi-dir placement and live AlterReplicaLogDirs moves.
+    let mut by_dir: BTreeMap<std::path::PathBuf, BTreeMap<String, Vec<DescribeLogDirsPartition>>> =
+        BTreeMap::new();
+    for dir in configured_dirs {
+        by_dir.entry(dir.clone()).or_default();
+    }
+    if by_dir.is_empty() {
+        by_dir.entry(default_dir.clone()).or_default();
+    }
+
     let all_tps = inner.storage.list_partitions();
-    let mut by_topic: BTreeMap<String, Vec<DescribeLogDirsPartition>> = BTreeMap::new();
     for tp in all_tps {
         if let Some(filter) = &req.topics
-            && !filter
-                .iter()
-                .any(|f| f.topic == tp.topic && (f.partitions.is_empty() || f.partitions.contains(&tp.partition)))
+            && !filter.iter().any(|f| {
+                f.topic == tp.topic
+                    && (f.partitions.is_empty() || f.partitions.contains(&tp.partition))
+            })
         {
             continue;
         }
+        let dir = inner
+            .storage
+            .partition_dir(&tp)
+            .unwrap_or_else(|| default_dir.clone());
         let size = inner
             .storage
             .get_partition(&tp)
             .map(|l| l.read().total_size_bytes() as i64)
             .unwrap_or(0);
-        by_topic
+        by_dir
+            .entry(dir)
+            .or_default()
             .entry(tp.topic)
             .or_default()
             .push(DescribeLogDirsPartition {
@@ -723,32 +820,36 @@ fn handle_describe_log_dirs(
             });
     }
 
-    let topics: Vec<DescribeLogDirsTopic> = by_topic
+    let results: Vec<DescribeLogDirsResult> = by_dir
         .into_iter()
-        .map(|(name, partitions)| DescribeLogDirsTopic {
-            name,
-            partitions,
-            ..Default::default()
+        .map(|(dir, by_topic)| {
+            let err_code = if inner.storage.is_dir_offline(&dir) {
+                ErrorCode::KafkaStorageError.code()
+            } else {
+                ErrorCode::None.code()
+            };
+            let topics = by_topic
+                .into_iter()
+                .map(|(name, partitions)| DescribeLogDirsTopic {
+                    name,
+                    partitions,
+                    ..Default::default()
+                })
+                .collect();
+            DescribeLogDirsResult {
+                error_code: err_code,
+                log_dir: dir.display().to_string(),
+                topics,
+                total_bytes: -1,
+                usable_bytes: -1,
+                ..Default::default()
+            }
         })
         .collect();
 
-    let log_dir = inner
-        .storage
-        .data_dirs()
-        .first()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "./data".into());
-
     DescribeLogDirsResponse {
         error_code: ErrorCode::None.code(),
-        results: vec![DescribeLogDirsResult {
-            error_code: ErrorCode::None.code(),
-            log_dir,
-            topics,
-            total_bytes: -1,
-            usable_bytes: -1,
-            ..Default::default()
-        }],
+        results,
         ..Default::default()
     }
 }

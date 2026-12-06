@@ -131,6 +131,19 @@ pub enum ErrorCode {
     InvalidRecordState = 121,
     ShareSessionNotFound = 122,
     InvalidShareSessionEpoch = 123,
+    FencedStateEpoch = 124,
+    InvalidVoterKey = 125,
+    DuplicateVoter = 126,
+    VoterNotFound = 127,
+    InvalidRegularExpression = 128,
+    RebootstrapRequired = 129,
+    StreamsInvalidTopology = 130,
+    StreamsInvalidTopologyEpoch = 131,
+    StreamsTopologyFenced = 132,
+    ShareSessionLimitReached = 133,
+    GroupDeletionFailed = 134,
+    StreamsTopologyDescriptionUpdateFailed = 135,
+    ControllerIdNotRegistered = 136,
 }
 
 impl ErrorCode {
@@ -264,6 +277,19 @@ impl ErrorCode {
             121 => Self::InvalidRecordState,
             122 => Self::ShareSessionNotFound,
             123 => Self::InvalidShareSessionEpoch,
+            124 => Self::FencedStateEpoch,
+            125 => Self::InvalidVoterKey,
+            126 => Self::DuplicateVoter,
+            127 => Self::VoterNotFound,
+            128 => Self::InvalidRegularExpression,
+            129 => Self::RebootstrapRequired,
+            130 => Self::StreamsInvalidTopology,
+            131 => Self::StreamsInvalidTopologyEpoch,
+            132 => Self::StreamsTopologyFenced,
+            133 => Self::ShareSessionLimitReached,
+            134 => Self::GroupDeletionFailed,
+            135 => Self::StreamsTopologyDescriptionUpdateFailed,
+            136 => Self::ControllerIdNotRegistered,
             _ => Self::UnknownServerError,
         }
     }
@@ -319,7 +345,7 @@ mod tests {
         assert_eq!(ErrorCode::from_code(-1), ErrorCode::UnknownServerError);
         assert_eq!(ErrorCode::from_code(-999), ErrorCode::UnknownServerError);
         assert_eq!(ErrorCode::from_code(999), ErrorCode::UnknownServerError);
-        for code in 0..=123 {
+        for code in 0..=136 {
             let err = ErrorCode::from_code(code);
             assert_eq!(err.code(), code);
             assert!(!err.to_string().is_empty());

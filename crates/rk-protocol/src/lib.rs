@@ -42,11 +42,11 @@ mod tests {
     use messages::metadata_request::{MetadataRequest, MetadataRequestTopic};
 
     #[test]
-    fn all_186_kafka_3_9_schemas_roundtrip_every_version() {
+    fn all_200_kafka_3_9_to_4_4_schemas_roundtrip_every_version() {
         let count = generated::verify_all_generated_schemas_roundtrip();
         assert!(
-            count >= 650,
-            "expected >= 650 schema-version roundtrips across 186 Kafka specs, got {count}"
+            count >= 750,
+            "expected >= 750 schema-version roundtrips across 200 Kafka 3.9-4.4 specs, got {count}"
         );
     }
 

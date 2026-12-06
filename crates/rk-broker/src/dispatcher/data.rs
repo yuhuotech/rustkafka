@@ -83,16 +83,29 @@ pub async fn handle_produce(
 
     for topic_req in req.topic_data {
         let mut part_resps = Vec::with_capacity(topic_req.partition_data.len());
-        let authorized = inner.authorizer.is_allowed(
-            &conn.principal,
-            &conn.peer_host,
-            RESOURCE_TOPIC,
-            &topic_req.name,
-            OP_WRITE,
-            &meta.acls,
-        );
+        // Produce v13 (KIP-516) identifies topics by TopicId instead of Name.
+        let (resolved_name, resolved_tid, topic_meta, missing_by_id) =
+            if api_version >= 13 || (topic_req.name.is_empty() && !topic_req.topic_id.is_nil()) {
+                match meta.topic_by_id(&topic_req.topic_id) {
+                    Some(tm) => (tm.name.clone(), tm.topic_id, Some(tm), false),
+                    None => (String::new(), topic_req.topic_id, None, true),
+                }
+            } else {
+                let tm = meta.topics.get(&topic_req.name);
+                let tid = tm.map_or(topic_req.topic_id, |t| t.topic_id);
+                (topic_req.name.clone(), tid, tm, false)
+            };
 
-        let topic_meta = meta.topics.get(&topic_req.name);
+        let authorized = !missing_by_id
+            && inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                &resolved_name,
+                OP_WRITE,
+                &meta.acls,
+            );
+
         let min_isr: i16 = topic_meta
             .and_then(|t| t.configs.get("min.insync.replicas"))
             .and_then(|v| v.parse().ok())
@@ -100,6 +113,17 @@ pub async fn handle_produce(
 
         for part_req in topic_req.partition_data {
             let pid = part_req.index;
+            if missing_by_id {
+                part_resps.push(PartitionProduceResponse {
+                    index: pid,
+                    error_code: ErrorCode::UnknownTopicId.code(),
+                    base_offset: -1,
+                    log_append_time_ms: -1,
+                    log_start_offset: -1,
+                    ..Default::default()
+                });
+                continue;
+            }
             if !authorized {
                 part_resps.push(PartitionProduceResponse {
                     index: pid,
@@ -167,7 +191,7 @@ pub async fn handle_produce(
                 continue;
             }
 
-            let tp = TopicPartition::new(&topic_req.name, pid);
+            let tp = TopicPartition::new(&resolved_name, pid);
 
             // Enforce min.insync.replicas for acks=all
             if acks == Acks::All && (pmeta.isr.len() as i16) < min_isr {
@@ -416,7 +440,8 @@ pub async fn handle_produce(
         }
 
         topic_responses.push(TopicProduceResponse {
-            name: topic_req.name,
+            name: resolved_name,
+            topic_id: resolved_tid,
             partition_responses: part_resps,
             ..Default::default()
         });

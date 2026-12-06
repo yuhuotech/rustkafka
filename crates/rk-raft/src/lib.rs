@@ -17,7 +17,7 @@ use openraft::raft::{
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{BasicNode, Entry, EntryPayload, LogId, OptionalSend, Raft, Snapshot, SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote};
 use parking_lot::{Mutex, RwLock};
-use rk_common::{NodeId, RkError, RkResult};
+use rk_common::{ErrorCode, NodeId, RkError, RkResult};
 use rk_metadata::{BrokerInfo, ClusterMetadata, MetadataApplyResult, MetadataCache, MetadataCommand};
 use rk_security::resolve_tls_server_name;
 use serde::{Deserialize, Serialize};
@@ -1272,6 +1272,96 @@ impl ControllerRaftNode {
             .voter_ids()
             .map(|id| id as NodeId)
             .collect()
+    }
+
+    /// Dynamically adds a voter to the OpenRaft controller quorum (`AddRaftVoter`, API 80).
+    pub async fn add_raft_voter(&self, node_id: NodeId, addr: String) -> RkResult<()> {
+        if node_id < 0 || addr.is_empty() {
+            return Err(RkError::kafka(
+                ErrorCode::InvalidRequest,
+                "voter_id must be non-negative and listener address non-empty",
+            ));
+        }
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.current_leader != Some(self.node_id as RaftNodeId) {
+            return Err(RkError::kafka(
+                ErrorCode::NotController,
+                "AddRaftVoter must be handled by the active controller",
+            ));
+        }
+        let rid = node_id as RaftNodeId;
+        let current_voters: BTreeSet<RaftNodeId> = metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        if current_voters.contains(&rid) {
+            return Err(RkError::kafka(
+                ErrorCode::DuplicateVoter,
+                format!("voter {node_id} is already in the controller quorum"),
+            ));
+        }
+        self.raft
+            .add_learner(rid, BasicNode { addr }, true)
+            .await
+            .map_err(|e| {
+                RkError::kafka(
+                    ErrorCode::InconsistentVoterSet,
+                    format!("add_learner({node_id}) failed: {e}"),
+                )
+            })?;
+        let mut next_voters = current_voters;
+        next_voters.insert(rid);
+        self.raft
+            .change_membership(next_voters, true)
+            .await
+            .map_err(|e| {
+                RkError::kafka(
+                    ErrorCode::InconsistentVoterSet,
+                    format!("change_membership add({node_id}) failed: {e}"),
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Dynamically removes a voter from the OpenRaft controller quorum (`RemoveRaftVoter`, API 81).
+    pub async fn remove_raft_voter(&self, node_id: NodeId) -> RkResult<()> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.current_leader != Some(self.node_id as RaftNodeId) {
+            return Err(RkError::kafka(
+                ErrorCode::NotController,
+                "RemoveRaftVoter must be handled by the active controller",
+            ));
+        }
+        let rid = node_id as RaftNodeId;
+        let mut voters: BTreeSet<RaftNodeId> = metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        if !voters.contains(&rid) {
+            return Err(RkError::kafka(
+                ErrorCode::VoterNotFound,
+                format!("voter {node_id} is not part of the controller quorum"),
+            ));
+        }
+        if voters.len() <= 1 {
+            return Err(RkError::kafka(
+                ErrorCode::InvalidRequest,
+                "cannot remove the last remaining controller voter",
+            ));
+        }
+        voters.remove(&rid);
+        self.raft
+            .change_membership(voters, false)
+            .await
+            .map_err(|e| {
+                RkError::kafka(
+                    ErrorCode::InconsistentVoterSet,
+                    format!("change_membership remove({node_id}) failed: {e}"),
+                )
+            })?;
+        Ok(())
     }
 
     /// Returns real OpenRaft term, committed log index, and per-voter replication progress.

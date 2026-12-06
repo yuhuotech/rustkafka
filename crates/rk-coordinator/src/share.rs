@@ -1,5 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+/// `(first_offset, last_offset, delivery_state, delivery_count)` for KIP-932 `ReadShareGroupState`.
+pub type ShareStateBatch = (Offset, Offset, i8, i16);
+
+/// `(state_epoch, start_offset, delivery_complete_count, batches)` exported by `export_state_batches`.
+pub type SharePartitionStateExport = (i32, Offset, i32, Vec<ShareStateBatch>);
+
 use rk_common::{ErrorCode, Offset, PartitionId, TimestampMs, TopicId, TopicPartition};
 use rk_metadata::{ClusterMetadata, ReplicatedSharePartitionState};
 use serde::{Deserialize, Serialize};
@@ -10,13 +16,14 @@ pub const DEFAULT_SHARE_RECORD_LOCK_MS: i64 = 30_000;
 /// Default maximum delivery attempts before a record transitions to Archived.
 pub const DEFAULT_SHARE_MAX_DELIVERY_COUNT: i16 = 5;
 
-/// KIP-932 record-level acknowledgement type codes.
+/// KIP-932 / KIP-1222 record-level acknowledgement type codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareAckType {
     Gap = 0,
     Accept = 1,
     Release = 2,
     Reject = 3,
+    Renew = 4,
 }
 
 impl ShareAckType {
@@ -26,6 +33,7 @@ impl ShareAckType {
             1 => Some(Self::Accept),
             2 => Some(Self::Release),
             3 => Some(Self::Reject),
+            4 => Some(Self::Renew),
             _ => None,
         }
     }
@@ -60,10 +68,14 @@ pub struct ShareAckBatch {
 /// Per-(ShareGroup, TopicPartition) record-level acquisition & acknowledgement state machine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SharePartitionState {
+    #[serde(default)]
+    pub state_epoch: i32,
     /// Share Partition Start Offset (SPSO): all offsets < start_offset are permanently completed.
     pub start_offset: Offset,
     /// Next never-before-acquired offset in the partition log.
     pub next_acquire_offset: Offset,
+    #[serde(default)]
+    pub delivery_complete_count: i32,
     /// Active in-flight window `[start_offset, next_acquire_offset)`.
     pub records: BTreeMap<Offset, ShareRecordState>,
     /// Cumulative delivery count per offset within the active window.
@@ -81,8 +93,10 @@ impl Default for SharePartitionState {
 impl SharePartitionState {
     pub fn new(start_offset: Offset, lock_duration_ms: i64, max_delivery_count: i16) -> Self {
         Self {
+            state_epoch: 0,
             start_offset,
             next_acquire_offset: start_offset,
+            delivery_complete_count: 0,
             records: BTreeMap::new(),
             delivery_counts: BTreeMap::new(),
             max_delivery_count: max_delivery_count.max(1),
@@ -245,23 +259,32 @@ impl SharePartitionState {
                 match self.records.get_mut(&off) {
                     Some(ShareRecordState::Acquired {
                         member_id: holder,
+                        lock_deadline_ms,
                         delivery_count,
-                        ..
                     }) if holder == member_id => {
                         let dc = *delivery_count;
                         match ack_type {
                             ShareAckType::Accept => {
                                 self.records.insert(off, ShareRecordState::Acknowledged);
+                                self.delivery_complete_count =
+                                    self.delivery_complete_count.saturating_add(1);
                             }
                             ShareAckType::Release => {
                                 if dc >= self.max_delivery_count {
                                     self.records.insert(off, ShareRecordState::Archived);
+                                    self.delivery_complete_count =
+                                        self.delivery_complete_count.saturating_add(1);
                                 } else {
                                     self.records.insert(off, ShareRecordState::Available);
                                 }
                             }
                             ShareAckType::Reject | ShareAckType::Gap => {
                                 self.records.insert(off, ShareRecordState::Archived);
+                                self.delivery_complete_count =
+                                    self.delivery_complete_count.saturating_add(1);
+                            }
+                            ShareAckType::Renew => {
+                                *lock_deadline_ms = now_ms + self.lock_duration_ms;
                             }
                         }
                     }
@@ -672,8 +695,10 @@ impl ShareGroupCoordinator {
             })
             .collect();
         Some(ReplicatedSharePartitionState {
+            state_epoch: pstate.state_epoch,
             start_offset: pstate.start_offset,
             next_acquire_offset: pstate.next_acquire_offset,
+            delivery_complete_count: pstate.delivery_complete_count,
             record_states,
             delivery_counts: pstate.delivery_counts.clone(),
             max_delivery_count: pstate.max_delivery_count,
@@ -728,8 +753,10 @@ impl ShareGroupCoordinator {
                         group.partitions.insert(
                             tp,
                             SharePartitionState {
+                                state_epoch: rep.state_epoch,
                                 start_offset: rep.start_offset,
                                 next_acquire_offset: rep.next_acquire_offset,
+                                delivery_complete_count: rep.delivery_complete_count,
                                 records,
                                 delivery_counts: rep.delivery_counts.clone(),
                                 max_delivery_count: rep.max_delivery_count.max(1),
@@ -746,17 +773,143 @@ impl ShareGroupCoordinator {
         &mut self,
         group_id: &str,
         tp: &TopicPartition,
+        state_epoch: i32,
         start_offset: Offset,
-    ) {
+    ) -> ErrorCode {
         let lock_ms = self.record_lock_duration_ms;
         let max_dc = self.max_delivery_count;
         let group = self
             .groups
             .entry(group_id.to_string())
             .or_insert_with(|| ShareGroup::new(group_id.to_string()));
-        group
+        if let Some(existing) = group.partitions.get(tp)
+            && state_epoch < existing.state_epoch
+        {
+            return ErrorCode::FencedStateEpoch;
+        }
+        let mut st = SharePartitionState::new(start_offset.max(0), lock_ms, max_dc);
+        st.state_epoch = state_epoch;
+        group.partitions.insert(tp.clone(), st);
+        ErrorCode::None
+    }
+
+    pub fn write_partition_state(
+        &mut self,
+        group_id: &str,
+        tp: &TopicPartition,
+        state_epoch: i32,
+        start_offset: Offset,
+        delivery_complete_count: i32,
+        batches: &[(Offset, Offset, i8, i16)],
+    ) -> ErrorCode {
+        let lock_ms = self.record_lock_duration_ms;
+        let max_dc = self.max_delivery_count;
+        let group = self
+            .groups
+            .entry(group_id.to_string())
+            .or_insert_with(|| ShareGroup::new(group_id.to_string()));
+        let entry = group
             .partitions
-            .insert(tp.clone(), SharePartitionState::new(start_offset, lock_ms, max_dc));
+            .entry(tp.clone())
+            .or_insert_with(|| SharePartitionState::new(start_offset.max(0), lock_ms, max_dc));
+        if state_epoch < entry.state_epoch {
+            return ErrorCode::FencedStateEpoch;
+        }
+        entry.state_epoch = state_epoch;
+        if start_offset >= 0 {
+            entry.start_offset = start_offset;
+            if entry.next_acquire_offset < start_offset {
+                entry.next_acquire_offset = start_offset;
+            }
+            entry.records.retain(|&o, _| o >= start_offset);
+            entry.delivery_counts.retain(|&o, _| o >= start_offset);
+        }
+        if delivery_complete_count >= 0 {
+            entry.delivery_complete_count = delivery_complete_count;
+        }
+        for &(first, last, state_code, dc) in batches {
+            if last < first {
+                return ErrorCode::InvalidRequest;
+            }
+            let st = match state_code {
+                0 => ShareRecordState::Available,
+                2 => ShareRecordState::Acknowledged,
+                4 => ShareRecordState::Archived,
+                _ => ShareRecordState::Available,
+            };
+            for off in first..=last {
+                entry.records.insert(off, st.clone());
+                if dc > 0 {
+                    entry.delivery_counts.insert(off, dc);
+                }
+                if off + 1 > entry.next_acquire_offset {
+                    entry.next_acquire_offset = off + 1;
+                }
+            }
+        }
+        entry.advance_start_offset();
+        ErrorCode::None
+    }
+
+    /// Exports KIP-932 `StateBatch` tuples `(first_offset, last_offset, delivery_state, delivery_count)`
+    /// for `ReadShareGroupState` (API 84).
+    pub fn export_state_batches(
+        &self,
+        group_id: &str,
+        tp: &TopicPartition,
+    ) -> Option<SharePartitionStateExport> {
+        let p = self.groups.get(group_id)?.partitions.get(tp)?;
+        let mut batches: Vec<ShareStateBatch> = Vec::new();
+        for (&off, st) in &p.records {
+            let code: i8 = match st {
+                ShareRecordState::Available => 0,
+                ShareRecordState::Acquired { .. } => 1,
+                ShareRecordState::Acknowledged => 2,
+                ShareRecordState::Archived => 4,
+            };
+            let dc = p.delivery_counts.get(&off).copied().unwrap_or(0);
+            if let Some(last) = batches.last_mut()
+                && off == last.1 + 1
+                && last.2 == code
+                && last.3 == dc
+            {
+                last.1 = off;
+            } else {
+                batches.push((off, off, code, dc));
+            }
+        }
+        Some((p.state_epoch, p.start_offset, p.delivery_complete_count, batches))
+    }
+
+    pub fn is_group_empty(&self, group_id: &str) -> bool {
+        self.groups
+            .get(group_id)
+            .is_none_or(|g| g.members.is_empty())
+    }
+
+    pub fn list_group_partitions(&self, group_id: &str) -> Vec<(TopicPartition, &SharePartitionState)> {
+        let Some(g) = self.groups.get(group_id) else {
+            return Vec::new();
+        };
+        g.partitions.iter().map(|(tp, st)| (tp.clone(), st)).collect()
+    }
+
+    pub fn delete_topic_states(&mut self, group_id: &str, topic: &str) -> Vec<PartitionId> {
+        let Some(g) = self.groups.get_mut(group_id) else {
+            return Vec::new();
+        };
+        let keys: Vec<TopicPartition> = g
+            .partitions
+            .keys()
+            .filter(|tp| tp.topic == topic)
+            .cloned()
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for tp in keys {
+            g.partitions.remove(&tp);
+            removed.push(tp.partition);
+        }
+        removed
     }
 
     pub fn read_partition_state(

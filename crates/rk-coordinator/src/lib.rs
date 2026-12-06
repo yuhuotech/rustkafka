@@ -1,6 +1,7 @@
 pub mod group;
 pub mod idempotent;
 pub mod share;
+pub mod streams;
 pub mod transaction;
 
 pub use group::{
@@ -13,6 +14,13 @@ pub use share::{
     AcquiredRange, DEFAULT_SHARE_MAX_DELIVERY_COUNT, DEFAULT_SHARE_RECORD_LOCK_MS, ShareAckBatch,
     ShareAckType, ShareGroup, ShareGroupCoordinator, ShareGroupMember, ShareHeartbeatInput,
     ShareHeartbeatOutput, SharePartitionState, ShareRecordState,
+};
+pub use streams::{
+    StreamsAssignment, StreamsEndpoint, StreamsEndpointPartitions, StreamsGroup,
+    StreamsGroupCoordinator, StreamsHeartbeatInput, StreamsHeartbeatOutput, StreamsMember,
+    StreamsSubtopology, StreamsTaskOffset, StreamsTopicInfo, StreamsTopology,
+    StreamsTopologyDescGlobalStore, StreamsTopologyDescNode, StreamsTopologyDescSubtopology,
+    StreamsTopologyDescription,
 };
 pub use transaction::{EndTxnPlan, InitProducerAction, TransactionCoordinator, TxnMetadata, TxnState};
 

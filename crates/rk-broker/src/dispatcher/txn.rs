@@ -539,6 +539,7 @@ pub async fn handle_add_offsets_to_txn(
 pub async fn handle_txn_offset_commit(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
+    api_version: i16,
     req: TxnOffsetCommitRequest,
 ) -> TxnOffsetCommitResponse {
     let meta = inner.metadata_cache.load();
@@ -567,18 +568,26 @@ pub async fn handle_txn_offset_commit(
         let topics = req
             .topics
             .into_iter()
-            .map(|t| TxnOffsetCommitResponseTopic {
-                name: t.name,
-                partitions: t
-                    .partitions
-                    .into_iter()
-                    .map(|p| TxnOffsetCommitResponsePartition {
-                        partition_index: p.partition_index,
-                        error_code: ec,
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
+            .map(|t| {
+                let tid = if !t.topic_id.is_nil() {
+                    t.topic_id
+                } else {
+                    meta.topics.get(&t.name).map_or(uuid::Uuid::nil(), |tm| tm.topic_id)
+                };
+                TxnOffsetCommitResponseTopic {
+                    name: t.name,
+                    topic_id: tid,
+                    partitions: t
+                        .partitions
+                        .into_iter()
+                        .map(|p| TxnOffsetCommitResponsePartition {
+                            partition_index: p.partition_index,
+                            error_code: ec,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }
             })
             .collect();
         return TxnOffsetCommitResponse {
@@ -590,29 +599,49 @@ pub async fn handle_txn_offset_commit(
     inner.sync_coordinators_if_needed();
     let now_ms = inner.clock.now_ms();
     let mut staged = Vec::new();
+    let mut resolved_topics: Vec<(String, uuid::Uuid, Vec<i32>, bool)> =
+        Vec::with_capacity(req.topics.len());
     for t in &req.topics {
-        for p in &t.partitions {
-            staged.push((
-                TopicPartition::new(&t.name, p.partition_index),
-                CommittedOffset {
-                    offset: p.committed_offset,
-                    leader_epoch: p.committed_leader_epoch,
-                    metadata: p.committed_metadata.clone(),
-                    commit_timestamp_ms: now_ms,
-                },
-            ));
+        let (tname, tid, unknown_id) =
+            if api_version >= 6 || (t.name.is_empty() && !t.topic_id.is_nil()) {
+                match meta.topic_by_id(&t.topic_id) {
+                    Some(tm) => (tm.name.clone(), tm.topic_id, false),
+                    None => (String::new(), t.topic_id, true),
+                }
+            } else {
+                let id = meta.topics.get(&t.name).map_or(t.topic_id, |tm| tm.topic_id);
+                (t.name.clone(), id, false)
+            };
+        let pids: Vec<i32> = t.partitions.iter().map(|p| p.partition_index).collect();
+        if !unknown_id {
+            for p in &t.partitions {
+                staged.push((
+                    TopicPartition::new(&tname, p.partition_index),
+                    CommittedOffset {
+                        offset: p.committed_offset,
+                        leader_epoch: p.committed_leader_epoch,
+                        metadata: p.committed_metadata.clone(),
+                        commit_timestamp_ms: now_ms,
+                    },
+                ));
+            }
         }
+        resolved_topics.push((tname, tid, pids, unknown_id));
     }
-    let mut code = match inner.txn_coordinator.write().stage_txn_offsets(
-        &req.transactional_id,
-        req.producer_id,
-        req.producer_epoch,
-        &req.group_id,
-        staged,
-        now_ms,
-    ) {
-        Ok(()) => ErrorCode::None.code(),
-        Err(e) => map_txn_error_code(e.to_error_code(), 0, i16::MAX),
+    let mut code = if staged.is_empty() {
+        ErrorCode::None.code()
+    } else {
+        match inner.txn_coordinator.write().stage_txn_offsets(
+            &req.transactional_id,
+            req.producer_id,
+            req.producer_epoch,
+            &req.group_id,
+            staged,
+            now_ms,
+        ) {
+            Ok(()) => ErrorCode::None.code(),
+            Err(e) => map_txn_error_code(e.to_error_code(), 0, i16::MAX),
+        }
     };
     if code == ErrorCode::None.code()
         && let Err(err) = replicate_txn_state(inner, &req.transactional_id).await
@@ -620,17 +649,20 @@ pub async fn handle_txn_offset_commit(
         code = err.to_error_code().code();
     }
 
-    let topics = req
-        .topics
+    let topics = resolved_topics
         .into_iter()
-        .map(|t| TxnOffsetCommitResponseTopic {
-            name: t.name,
-            partitions: t
-                .partitions
+        .map(|(name, topic_id, pids, unknown_id)| TxnOffsetCommitResponseTopic {
+            name,
+            topic_id,
+            partitions: pids
                 .into_iter()
-                .map(|p| TxnOffsetCommitResponsePartition {
-                    partition_index: p.partition_index,
-                    error_code: code,
+                .map(|partition_index| TxnOffsetCommitResponsePartition {
+                    partition_index,
+                    error_code: if unknown_id {
+                        ErrorCode::UnknownTopicId.code()
+                    } else {
+                        code
+                    },
                     ..Default::default()
                 })
                 .collect(),
@@ -700,9 +732,28 @@ pub async fn handle_end_txn(
         Err(err) => err.to_error_code().code(),
     };
 
+    // KIP-890 (Transactions v2, EndTxn v5+): bump producer_epoch on every completed EndTxn
+    // and return the new (producer_id, producer_epoch) in the response.
+    let (resp_pid, resp_epoch) = if api_version >= 5 && code == ErrorCode::None.code() {
+        let bumped = inner
+            .txn_coordinator
+            .write()
+            .bump_epoch_for_end_txn_v5(&req.transactional_id, now_ms);
+        if let Some((new_pid, new_ep)) = bumped {
+            let _ = replicate_txn_state(inner, &req.transactional_id).await;
+            (new_pid, new_ep)
+        } else {
+            (-1, -1)
+        }
+    } else {
+        (-1, -1)
+    };
+
     EndTxnResponse {
         throttle_time_ms: 0,
         error_code: code,
+        producer_id: resp_pid,
+        producer_epoch: resp_epoch,
         ..Default::default()
     }
 }
@@ -1246,12 +1297,91 @@ pub fn handle_describe_transactions(
     }
 }
 
+fn matches_txn_id_pattern(tid: &str, pattern: &str) -> Result<bool, ErrorCode> {
+    // Reject obviously malformed regex brackets/parens per Kafka InvalidRegularExpression (128).
+    let mut paren_depth = 0i32;
+    let mut in_bracket = false;
+    let mut escaped = false;
+    for ch in pattern.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' if !in_bracket => in_bracket = true,
+            ']' if in_bracket => in_bracket = false,
+            '(' if !in_bracket => paren_depth += 1,
+            ')' if !in_bracket => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return Err(ErrorCode::InvalidRegularExpression);
+                }
+            }
+            _ => {}
+        }
+    }
+    if in_bracket || paren_depth != 0 || escaped {
+        return Err(ErrorCode::InvalidRegularExpression);
+    }
+    // Simple matcher supporting ^, $, .* wildcards and literal substrings without external regex crate.
+    let anchored_start = pattern.starts_with('^');
+    let anchored_end = pattern.ends_with('$');
+    let core = pattern
+        .strip_prefix('^')
+        .unwrap_or(pattern)
+        .strip_suffix('$')
+        .unwrap_or(pattern.strip_prefix('^').unwrap_or(pattern));
+    if core.is_empty() || core == ".*" {
+        return Ok(true);
+    }
+    let parts: Vec<&str> = core.split(".*").collect();
+    if parts.len() == 1 {
+        let lit = parts[0];
+        return Ok(match (anchored_start, anchored_end) {
+            (true, true) => tid == lit,
+            (true, false) => tid.starts_with(lit),
+            (false, true) => tid.ends_with(lit),
+            (false, false) => tid.contains(lit),
+        });
+    }
+    let mut cursor = tid;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 && anchored_start {
+            let Some(rest) = cursor.strip_prefix(part) else {
+                return Ok(false);
+            };
+            cursor = rest;
+        } else if idx + 1 == parts.len() && anchored_end {
+            return Ok(cursor.ends_with(part));
+        } else if let Some(pos) = cursor.find(part) {
+            cursor = &cursor[pos + part.len()..];
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn handle_list_transactions(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
     req: ListTransactionsRequest,
 ) -> ListTransactionsResponse {
     inner.sync_coordinators_if_needed();
+    let pat_opt = req.transactional_id_pattern.as_deref().filter(|p| !p.is_empty());
+    if let Some(pat) = pat_opt
+        && let Err(ec) = matches_txn_id_pattern("", pat)
+    {
+        return ListTransactionsResponse {
+            throttle_time_ms: 0,
+            error_code: ec.code(),
+            ..Default::default()
+        };
+    }
     let tc = inner.txn_coordinator.read();
     let states = tc
         .list()
@@ -1265,6 +1395,7 @@ pub fn handle_list_transactions(
                         .any(|s| s.eq_ignore_ascii_case(m.state.as_kafka_str())))
                 && (req.producer_id_filters.is_empty()
                     || req.producer_id_filters.contains(&m.producer_id))
+                && pat_opt.is_none_or(|p| matches_txn_id_pattern(&m.transactional_id, p).unwrap_or(false))
         })
         .map(|m| ListedTxnState {
             transactional_id: m.transactional_id.clone(),

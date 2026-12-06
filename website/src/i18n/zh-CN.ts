@@ -18,7 +18,7 @@ export const zhCN: Dictionary = {
     themeLight: '切换到浅色模式',
   },
   hero: {
-    badge: 'v0.1.6 已发布 · 100% Safe Rust · Apache-2.0 开源',
+    badge: 'v0.1.7 已发布 · 100% Safe Rust · Apache-2.0 开源',
     headlineLine1: '无缝兼容 Kafka 协议。',
     headlineAccent: '零 JVM，3 ms 极速启动。',
     subtitle:
@@ -148,10 +148,10 @@ export const zhCN: Dictionary = {
       cli:
         '10 毫秒启动原生 CLI，内置环境体检、主题与消费组运维、Quorum 巡检及内置压测工具，彻底告别慢速 Shell 脚本。',
     },
-    binariesTitle: '开箱即用的跨平台发布产物（v0.1.6）',
+    binariesTitle: '开箱即用的跨平台发布产物（v0.1.7）',
     binariesSub:
       'GitHub Releases 自动构建并附带 SHA256SUMS，覆盖 Linux glibc、零依赖静态 Linux musl（适合 Alpine/scratch 容器）、macOS 与 Windows。',
-    downloadBtn: '前往下载 v0.1.6',
+    downloadBtn: '前往下载 v0.1.7',
   },
   console: {
     eyebrow: '内置企业级管理面板',
@@ -259,7 +259,7 @@ export const zhCN: Dictionary = {
       '14 个高内聚 Rust Crate 构建双平面 Raft + ISR 架构，集原子崩溃恢复、KIP-405 分层冷存与零信任集群加密于一体。',
     diagram: {
       clients: '标准 Kafka 客户端（Java · Go · Python · Rust · Node · Flink · Spark · kcat）',
-      brokerPlane: 'rk-broker · 62 个 Kafka API · 全量 ACL 与配额限流 · Purgatory 长轮询',
+      brokerPlane: 'rk-broker · 77/77 Kafka 4.4 API · 全量 ACL 与配额限流 · Purgatory 长轮询',
       controlPlane: '控制面 · OpenRaft Quorum · CRC32C Fsync WAL · KIP-455 三阶段安全重分配',
       dataPlane: '数据面 · Epoch 隔离 ISR / ELR · acks=all + min.insync.replicas · 跨节点 EOS RPC',
       storagePlane: 'rk-storage · 原生 RecordBatch v2 · 5 种压缩 · 非破坏性压缩 · KIP-405 S3 SigV4',
@@ -271,7 +271,7 @@ export const zhCN: Dictionary = {
         '全工作区启用 #![forbid(unsafe_code)]。TopicId 磁盘代际隔离、原子持久化 log-start-offset 与 HW 检查点、重启全量重建 ProducerState 与 LSO、封存段损坏隔离而不静默截断。',
       protocolTitle: 'Schema 驱动的 Kafka 协议引擎',
       protocolDesc:
-        '由 rk-protocol-gen 解析 186 份官方 JSON Schema 生成强类型编解码。支持 62 个 API（含 Kafka 4.4 ListConfigResources v0–v1、UpdateFeatures 与 UnregisterBroker）、RecordBatch v0/v1/v2 双向转换、Classic + KIP-848 与 Raft 持久化 KIP-932 共享队列。',
+        '由 rk-protocol-gen 解析 200 份上游 Kafka 4.4.0 JSON Schema 生成强类型编解码（保留 3.9 下界兼容）。完整覆盖 Apache Kafka 4.4.0 默认 Broker 监听端全部 77/77 API、KIP-848、KIP-890 事务 v2、Raft 持久化 KIP-932 Share 队列、KIP-1071 Streams 组及 JBOD 目录迁移。',
       eosTitle: 'EOS 事务与强一致共识',
       eosDesc:
         '幂等去重、事务接管隔离与未决事务超时自动中止、多副本控制标记等待 min.insync.replicas 推进 HW、严守 LSO 的日志压缩与冷读隔离、逐 Topic ACL 的 Raft 优先 OffsetCommit 及 KIP-455 三阶段安全副本迁移。',
@@ -295,7 +295,7 @@ export const zhCN: Dictionary = {
     matrixTitle: '跨版本 × 多协议栈兼容矩阵',
     matrixBadge: '49 / 49 全部通过',
     matrixDesc:
-      '7 个 Broker 目标（Apache Kafka 3.9.2–4.4.0 + RustKafka）× 7 套客户端套件 / 6 套独立底层协议实现（单目标 97 项用例）。',
+      '7 个 Broker 目标（Apache Kafka 3.9.2–4.4.0 + RustKafka）× 8 套外部客户端套件（含官方 kafka-clients 4.4.0）/ 6 套独立底层协议实现。',
     streamsTitle: '四大重型大数据计算生态实测通过',
     infraTitle: '真实企业级外部基础设施联调通过',
     streamsItems: [
@@ -308,20 +308,20 @@ export const zhCN: Dictionary = {
       { name: 'VersityGW S3 Server', detail: '严格 AWS4-HMAC-SHA256 上传、本地驱逐与重启冷读', status: 'PASS' },
       { name: 'MIT krb5kdc + JDK JGSS', detail: '真实 keytab、双向 AP-REQ/AP-REP、GSS_Wrap 与 ACL 映射', status: 'PASS' },
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + 远程 JWKS 热验签与 aud 校验', status: 'PASS' },
-      { name: 'Kafka 4.1.1 KafkaShareConsumer', detail: 'KIP-932 v1 并发抢占、ACCEPT / RELEASE / REJECT', status: 'PASS' },
+      { name: 'Kafka 4.4.0 KafkaShareConsumer', detail: 'KIP-932 v2 抢占/确认 + Share Offsets 管理 API (90–92)', status: 'PASS' },
     ],
-    maturityTitle: '透明公开的工程成熟度（v0.1.6）',
+    maturityTitle: '透明公开的工程成熟度（v0.1.7）',
     maturityDesc: '我们坚持“不虚标、不隐藏缺口”，在仓库中完整公开测试报告、生产替换审核与复审整改记录。',
     maturityDone:
-      'v0.1.6 已关闭：首轮审核与复审全部本地可验证 P0/P1（三节点 DeleteRecords 切主保留、TopicId 隔离、事务接管/超时与多副本 marker 等待 HW、LSO 边界压缩与冷存、KIP-101 截断、Raft WAL 原子迁移、OffsetCommit 逐 Topic ACL、管理 HTTP 路由真 Leader 写入、API 74 v0–v1 等 62 个 API、Share 组 Raft 持久化与 CI 多语言兼容门禁），工作区 94 项测试与 7 栈客户端矩阵全通过。',
+      'v0.1.7 已闭环：审核与复审全部本地 P0/P1 缺陷、Apache Kafka 4.4.0 默认监听端 77/77 全协议对齐并通过官方 kafka-clients 4.4.0 实测（8/8 客户端栈与 95 项工作区测试全通过）、双集群蓝绿迁移/校验/回滚工具与 RPO=0 演练，以及 3 节点 RF=3 acks=all 双 SIGKILL 崩溃恢复框架与本地演练。',
     maturityNext:
-      '全面生产替换持续推进中：Kafka 4.0–4.4 剩余 15 个缺失 API 与既有 API 高版本扩展、多物理机三故障域 RF=3 72 小时 Soak 与断电等价验证，以及存量 Kafka 迁移与回退演练手册。',
+      '唯一剩余非本地硬件签收项：在独立 3 台物理 Linux 故障域主机运行仓库内置压测脚本（--mode external --duration-secs 259200）完成 24–72 小时容量长稳与真实物理断电验证（OpenRaft 不支持原位混入 Apache KRaft Quorum，迁移统一走蓝绿双集群方案）。',
     readReview: '查看生产替换审核报告',
   },
   footer: {
     ctaTitle: '3 毫秒，开启零 JVM 事件流之旅。',
     ctaSub: '直接下载 Linux / macOS / Windows 单一静态二进制，或通过 Cargo 从源码编译体验。',
-    ctaDownload: '下载 v0.1.6 发行版',
+    ctaDownload: '下载 v0.1.7 发行版',
     ctaStar: '访问 GitHub 仓库',
     tagline: '100% Safe Rust 打造的 Kafka 协议兼容分布式事件流平台。零 JVM、单二进制、内置 Web 控制台。',
     docsHeading: '技术文档',
@@ -330,7 +330,7 @@ export const zhCN: Dictionary = {
     linkOps: '部署与高可用指南',
     linkTesting: '测试与性能验证报告',
     linkReview: '生产替换审核报告',
-    linkReleases: 'GitHub Releases (v0.1.6)',
+    linkReleases: 'GitHub Releases (v0.1.7)',
     linkIssues: 'Issues 与讨论',
     linkLicense: 'Apache-2.0 开源协议',
     copyright: 'RustKafka · 基于 Apache License 2.0 开源',

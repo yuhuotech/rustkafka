@@ -352,12 +352,100 @@ impl StorageManager {
         self.offline_partitions.insert(tp.clone(), reason);
     }
 
+    /// Moves a partition's on-disk log directory to another healthy configured JBOD `data_dir`
+    /// (`AlterReplicaLogDirs`, API 34). Copies all segment/checkpoint files into the destination
+    /// directory before swapping the open `PartitionLog` and removing the old directory.
+    pub fn alter_replica_log_dir(&self, tp: &TopicPartition, target_dir: &Path) -> RkResult<()> {
+        let target_canonical = self
+            .data_dirs
+            .iter()
+            .find(|d| d.as_path() == target_dir)
+            .cloned()
+            .ok_or_else(|| {
+                RkError::kafka(
+                    ErrorCode::LogDirNotFound,
+                    format!("log directory '{}' not configured on this broker", target_dir.display()),
+                )
+            })?;
+        if self.is_dir_offline(&target_canonical) {
+            return Err(RkError::kafka(
+                ErrorCode::KafkaStorageError,
+                format!("target log directory '{}' is offline", target_canonical.display()),
+            ));
+        }
+        if let Some(cur_base) = self.partition_dirs.get(tp)
+            && cur_base.value() == &target_canonical
+        {
+            return Ok(());
+        }
+
+        let Some(existing_log) = self.partitions.get(tp).map(|e| Arc::clone(e.value())) else {
+            // Partition not yet materialized on disk: pin its preferred data_dir for future opens.
+            self.partition_dirs.insert(tp.clone(), target_canonical);
+            return Ok(());
+        };
+
+        // Flush existing partition to ensure all checkpoints/segments are up to date before copy.
+        let (preserved_hw, preserved_lso) = {
+            let g = existing_log.write();
+            g.flush()?;
+            (g.high_watermark(), g.last_stable_offset())
+        };
+        let old_path = self
+            .partition_paths
+            .get(tp)
+            .map(|p| p.value().clone())
+            .ok_or_else(|| RkError::Internal("partition path missing from manager".into()))?;
+        let leaf_name = old_path
+            .file_name()
+            .ok_or_else(|| RkError::Internal("partition path missing directory name".into()))?;
+        let new_path = target_canonical.join(leaf_name);
+        if new_path == old_path {
+            self.partition_dirs.insert(tp.clone(), target_canonical);
+            return Ok(());
+        }
+
+        self.io.create_dir_all(&new_path)?;
+        for entry in std::fs::read_dir(&old_path)? {
+            let entry = entry?;
+            let src = entry.path();
+            if src.is_file() {
+                let dst = new_path.join(entry.file_name());
+                std::fs::copy(&src, &dst)?;
+            }
+        }
+        self.io.sync_dir(&new_path)?;
+
+        let mut reopened = PartitionLog::open_with_clean_flag(
+            &new_path,
+            self.default_log_config.clone(),
+            Arc::clone(&self.io),
+            true,
+        )?;
+        reopened.set_high_watermark(preserved_hw);
+        reopened.set_last_stable_offset(preserved_lso);
+
+        self.io.close_dir(&old_path);
+        self.partitions
+            .insert(tp.clone(), Arc::new(RwLock::new(reopened)));
+        self.partition_dirs.insert(tp.clone(), target_canonical);
+        self.partition_paths.insert(tp.clone(), new_path);
+        if old_path.exists() {
+            let _ = std::fs::remove_dir_all(&old_path);
+        }
+        Ok(())
+    }
+
     pub fn list_partitions(&self) -> Vec<TopicPartition> {
         self.partitions.iter().map(|e| e.key().clone()).collect()
     }
 
     pub fn data_dirs(&self) -> &[PathBuf] {
         &self.data_dirs
+    }
+
+    pub fn partition_dir(&self, tp: &TopicPartition) -> Option<PathBuf> {
+        self.partition_dirs.get(tp).map(|e| e.value().clone())
     }
 
     /// Total bytes currently held in partition hot-tail RAM caches across this broker.

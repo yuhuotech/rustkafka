@@ -378,24 +378,34 @@ pub fn handle_leave_group(
 pub async fn handle_offset_commit(
     inner: &Arc<BrokerInner>,
     conn: &ConnectionContext,
+    api_version: i16,
     req: OffsetCommitRequest,
 ) -> OffsetCommitResponse {
+    let meta = inner.metadata_cache.load();
     if !group_allowed(inner, conn, &req.group_id, OP_READ) {
         let topic_resps = req
             .topics
             .into_iter()
-            .map(|t| OffsetCommitResponseTopic {
-                name: t.name,
-                partitions: t
-                    .partitions
-                    .into_iter()
-                    .map(|p| OffsetCommitResponsePartition {
-                        partition_index: p.partition_index,
-                        error_code: ErrorCode::GroupAuthorizationFailed.code(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
+            .map(|t| {
+                let tid = if !t.topic_id.is_nil() {
+                    t.topic_id
+                } else {
+                    meta.topics.get(&t.name).map_or(uuid::Uuid::nil(), |tm| tm.topic_id)
+                };
+                OffsetCommitResponseTopic {
+                    name: t.name,
+                    topic_id: tid,
+                    partitions: t
+                        .partitions
+                        .into_iter()
+                        .map(|p| OffsetCommitResponsePartition {
+                            partition_index: p.partition_index,
+                            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }
             })
             .collect();
         return OffsetCommitResponse {
@@ -415,18 +425,26 @@ pub async fn handle_offset_commit(
         let topic_resps = req
             .topics
             .into_iter()
-            .map(|t| OffsetCommitResponseTopic {
-                name: t.name,
-                partitions: t
-                    .partitions
-                    .into_iter()
-                    .map(|p| OffsetCommitResponsePartition {
-                        partition_index: p.partition_index,
-                        error_code: validation_code.code(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
+            .map(|t| {
+                let tid = if !t.topic_id.is_nil() {
+                    t.topic_id
+                } else {
+                    meta.topics.get(&t.name).map_or(uuid::Uuid::nil(), |tm| tm.topic_id)
+                };
+                OffsetCommitResponseTopic {
+                    name: t.name,
+                    topic_id: tid,
+                    partitions: t
+                        .partitions
+                        .into_iter()
+                        .map(|p| OffsetCommitResponsePartition {
+                            partition_index: p.partition_index,
+                            error_code: validation_code.code(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }
             })
             .collect();
         return OffsetCommitResponse {
@@ -437,24 +455,40 @@ pub async fn handle_offset_commit(
     }
 
     let now_ms = inner.clock.now_ms();
-    let meta = inner.metadata_cache.load();
     let mut commits = Vec::new();
     let mut repl_commits = Vec::new();
-    let mut topic_shapes: Vec<(String, Vec<i32>, bool)> = Vec::with_capacity(req.topics.len());
+    let mut topic_shapes: Vec<(String, uuid::Uuid, Vec<i32>, ErrorCode)> =
+        Vec::with_capacity(req.topics.len());
 
     for t in req.topics {
-        let topic_authorized = inner.authorizer.is_allowed(
+        let (tname, tid, pre_err) =
+            if api_version >= 10 || (t.name.is_empty() && !t.topic_id.is_nil()) {
+                match meta.topic_by_id(&t.topic_id) {
+                    Some(tm) => (tm.name.clone(), tm.topic_id, ErrorCode::None),
+                    None => (String::new(), t.topic_id, ErrorCode::UnknownTopicId),
+                }
+            } else {
+                let id = meta.topics.get(&t.name).map_or(t.topic_id, |tm| tm.topic_id);
+                (t.name, id, ErrorCode::None)
+            };
+        let topic_err = if pre_err != ErrorCode::None {
+            pre_err
+        } else if !inner.authorizer.is_allowed(
             &conn.principal,
             &conn.peer_host,
             RESOURCE_TOPIC,
-            &t.name,
+            &tname,
             OP_READ,
             &meta.acls,
-        );
+        ) {
+            ErrorCode::TopicAuthorizationFailed
+        } else {
+            ErrorCode::None
+        };
         let mut part_ids = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
             part_ids.push(p.partition_index);
-            if !topic_authorized {
+            if topic_err != ErrorCode::None {
                 continue;
             }
             let ts = if p.commit_timestamp > 0 {
@@ -462,7 +496,7 @@ pub async fn handle_offset_commit(
             } else {
                 now_ms
             };
-            let tp = TopicPartition::new(&t.name, p.partition_index);
+            let tp = TopicPartition::new(&tname, p.partition_index);
             repl_commits.push((
                 tp.clone(),
                 ReplicatedOffsetRecord {
@@ -482,7 +516,7 @@ pub async fn handle_offset_commit(
                 },
             ));
         }
-        topic_shapes.push((t.name, part_ids, topic_authorized));
+        topic_shapes.push((tname, tid, part_ids, topic_err));
     }
 
     // Commit durably through Control Plane Raft BEFORE updating local memory or acknowledging.
@@ -520,16 +554,17 @@ pub async fn handle_offset_commit(
 
     let topic_resps = topic_shapes
         .into_iter()
-        .map(|(name, part_ids, topic_authorized)| OffsetCommitResponseTopic {
+        .map(|(name, topic_id, part_ids, topic_err)| OffsetCommitResponseTopic {
             name,
+            topic_id,
             partitions: part_ids
                 .into_iter()
                 .map(|partition_index| OffsetCommitResponsePartition {
                     partition_index,
-                    error_code: if topic_authorized {
+                    error_code: if topic_err == ErrorCode::None {
                         result_code
                     } else {
-                        ErrorCode::TopicAuthorizationFailed.code()
+                        topic_err.code()
                     },
                     ..Default::default()
                 })
@@ -552,6 +587,7 @@ pub fn handle_offset_fetch(
     req: OffsetFetchRequest,
 ) -> OffsetFetchResponse {
     inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
     let coord = inner.group_coordinator.read();
     if api_version >= 8 && !req.groups.is_empty() {
         let mut groups = Vec::with_capacity(req.groups.len());
@@ -569,15 +605,39 @@ pub fn handle_offset_fetch(
             }
             let stored = coord.fetch_offsets(&g.group_id, None);
             let topics = match g.topics {
-                None => group_offsets_to_batched_topics(&stored),
+                None => group_offsets_to_batched_topics(&stored, &meta),
                 Some(wanted) => wanted
                     .into_iter()
                     .map(|t| {
+                        let (tname, tid, unknown_id) = if api_version >= 10
+                            || (t.name.is_empty() && !t.topic_id.is_nil())
+                        {
+                            match meta.topic_by_id(&t.topic_id) {
+                                Some(tm) => (tm.name.clone(), tm.topic_id, false),
+                                None => (String::new(), t.topic_id, true),
+                            }
+                        } else {
+                            let id = meta
+                                .topics
+                                .get(&t.name)
+                                .map_or(t.topic_id, |tm| tm.topic_id);
+                            (t.name, id, false)
+                        };
                         let partitions = t
                             .partition_indexes
                             .into_iter()
                             .map(|pid| {
-                                let tp = TopicPartition::new(&t.name, pid);
+                                if unknown_id {
+                                    return OffsetFetchResponsePartitions {
+                                        partition_index: pid,
+                                        committed_offset: -1,
+                                        committed_leader_epoch: -1,
+                                        metadata: None,
+                                        error_code: ErrorCode::UnknownTopicId.code(),
+                                        ..Default::default()
+                                    };
+                                }
+                                let tp = TopicPartition::new(&tname, pid);
                                 match stored.get(&tp) {
                                     Some(co) => OffsetFetchResponsePartitions {
                                         partition_index: pid,
@@ -599,7 +659,8 @@ pub fn handle_offset_fetch(
                             })
                             .collect();
                         OffsetFetchResponseTopics {
-                            name: t.name,
+                            name: tname,
+                            topic_id: tid,
                             partitions,
                             ..Default::default()
                         }
@@ -704,6 +765,7 @@ pub fn handle_offset_fetch(
 
 fn group_offsets_to_batched_topics(
     stored: &BTreeMap<TopicPartition, CommittedOffset>,
+    meta: &rk_metadata::ClusterMetadata,
 ) -> Vec<OffsetFetchResponseTopics> {
     let mut by_topic: BTreeMap<String, Vec<OffsetFetchResponsePartitions>> = BTreeMap::new();
     for (tp, co) in stored {
@@ -721,10 +783,14 @@ fn group_offsets_to_batched_topics(
     }
     by_topic
         .into_iter()
-        .map(|(name, partitions)| OffsetFetchResponseTopics {
-            name,
-            partitions,
-            ..Default::default()
+        .map(|(name, partitions)| {
+            let topic_id = meta.topics.get(&name).map_or(uuid::Uuid::nil(), |t| t.topic_id);
+            OffsetFetchResponseTopics {
+                name,
+                topic_id,
+                partitions,
+                ..Default::default()
+            }
         })
         .collect()
 }
@@ -790,7 +856,19 @@ pub fn handle_list_groups(
     req: ListGroupsRequest,
 ) -> ListGroupsResponse {
     inner.sync_coordinators_if_needed();
-    let all = inner.group_coordinator.read().list_groups();
+    let mut all = inner.group_coordinator.read().list_groups();
+    for (gid, state) in inner.streams_coordinator.read().list_groups() {
+        all.push((gid, "streams".into(), state, "streams".into()));
+    }
+    let sc_share = inner.share_coordinator.read();
+    for gid in sc_share.list_group_ids() {
+        let state = if sc_share.is_group_empty(&gid) {
+            "Empty"
+        } else {
+            "Stable"
+        };
+        all.push((gid, "share".into(), state.into(), "share".into()));
+    }
     let groups = all
         .into_iter()
         .filter(|(gid, _, state, gtype)| {
@@ -836,6 +914,7 @@ pub fn handle_describe_groups(
             if !group_allowed(inner, conn, &gid, OP_DESCRIBE) {
                 return DescribedGroup {
                     error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                    error_message: Some("not authorized to describe group".into()),
                     group_id: gid,
                     ..Default::default()
                 };
@@ -890,8 +969,10 @@ pub async fn handle_delete_groups(
 ) -> DeleteGroupsResponse {
     inner.sync_coordinators_if_needed();
     let mut deleted_gids = Vec::new();
+    let mut deleted_streams = Vec::new();
     let results = {
         let mut coord = inner.group_coordinator.write();
+        let mut sc = inner.streams_coordinator.write();
         req.groups_names
             .into_iter()
             .map(|gid| {
@@ -899,21 +980,34 @@ pub async fn handle_delete_groups(
                     return DeletableGroupResult {
                         group_id: gid,
                         error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                        error_message: Some("not authorized to delete group".into()),
                         ..Default::default()
                     };
                 }
-                let code = coord.delete_group(&gid);
-                if code == ErrorCode::None {
+                let mut code = coord.delete_group(&gid);
+                if code == ErrorCode::GroupIdNotFound {
+                    code = sc.delete_group(&gid);
+                    if code == ErrorCode::None {
+                        deleted_streams.push(gid.clone());
+                    }
+                } else if code == ErrorCode::None {
                     deleted_gids.push(gid.clone());
                 }
                 DeletableGroupResult {
                     group_id: gid,
                     error_code: code.code(),
+                    error_message: (code != ErrorCode::None).then(|| code.to_string()),
                     ..Default::default()
                 }
             })
             .collect()
     };
+    for gid in deleted_streams {
+        let _ = inner
+            .raft
+            .propose(MetadataCommand::DeleteStreamsGroup { group_id: gid })
+            .await;
+    }
     for gid in deleted_gids {
         let _ = inner
             .raft
@@ -1043,6 +1137,7 @@ pub fn handle_kip848_describe(
                                 subscribed_topic_names: m.subscribed_topics.clone(),
                                 assignment: assign.clone(),
                                 target_assignment: assign,
+                                member_type: 1,
                                 ..Default::default()
                             }
                         })

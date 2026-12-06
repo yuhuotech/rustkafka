@@ -40,7 +40,7 @@ export interface SoakPoint {
 }
 
 export const GITHUB_REPO = 'https://github.com/yuhuotech/rustkafka';
-export const GITHUB_RELEASES = 'https://github.com/yuhuotech/rustkafka/releases/tag/v0.1.6';
+export const GITHUB_RELEASES = 'https://github.com/yuhuotech/rustkafka/releases/tag/v0.1.7';
 export const DOCS_TESTING_REPORT = `${GITHUB_REPO}/blob/main/docs/testing-report.md`;
 export const DOCS_READINESS_REVIEW = `${GITHUB_REPO}/blob/main/docs/production-readiness-review-2026-12-06.md`;
 export const DOCS_ARCHITECTURE = `${GITHUB_REPO}/blob/main/docs/architecture.md`;
@@ -205,7 +205,8 @@ export const SOAK_TIMELINE: SoakPoint[] = [
 ];
 
 export const CLIENT_STACKS = [
-  { name: 'Java', lib: 'kafka-clients 3.9.1 / 4.1.1', cases: 22, stack: 'Official Java Wire' },
+  { name: 'Java (3.9)', lib: 'kafka-clients 3.9.1', cases: 22, stack: 'Official Java Wire' },
+  { name: 'Java (4.4)', lib: 'kafka-clients 4.4.0', cases: 5, stack: 'Official Kafka 4.4.0' },
   { name: 'Go', lib: 'twmb/franz-go v1.18.1', cases: 16, stack: 'Modern Pure Go' },
   { name: 'Go (Sarama)', lib: 'IBM/sarama v1.62.0', cases: 10, stack: 'Classic Pure Go' },
   { name: 'Python', lib: 'confluent-kafka 2.16.2', cases: 17, stack: 'librdkafka (C)' },

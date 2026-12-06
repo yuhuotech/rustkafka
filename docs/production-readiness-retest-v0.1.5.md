@@ -1,13 +1,13 @@
 # RustKafka 0.1.5 生产替换复审
 
-> **复审修复与复测结果更新（2026-12-06 · `v0.1.6` 全量整改）**
-> - **整改范围**：本轮一次性完成复审报告中**全部可本地验证的正确性、安全、运维与协议增项**——覆盖第一节 **6 项客户端反例（4 P0 + 2 P1）**、第二节**跨节点事务 marker 未等待多副本复制推进 HW（P0）**及剩余 3 项 P2（空清理段删除顺序、`DescribeQuorum` 控制端口、`CreatePartitions` 自定义副本分配）、第三节 **5 项源码风险（2 P0 + 3 P1）**，以及二期增项（**API 74 升级至 Kafka 4.4.0 `v0–v1` `ListConfigResources` 真实枚举、补齐 API 57 `UpdateFeatures` 与 API 64 `UnregisterBroker`（公布 API 增至 62 个）、Share Group 状态 Raft 持久化与重启恢复、CI/Release 接入多语言外部客户端兼容门禁**）。
-> - **实测期间额外根治的 2 项高危问题 & 18h 压测修复**：
->   1. 新增回归测试捕获 `PartitionLog::append_validated_batches` 单副本快速路径直接覆写 `last_stable_offset` 的漏洞，已统一收口至 `set_high_watermark`；
->   2. 7 栈外部客户端矩阵在 macOS `ulimit -n=256` 下暴露 `StorageManager::delete_partition` 未回收 `PosixIo` 缓存 FD 致 `EMFILE` 及 `broker.rs`/`rk-raft` 的 TCP `accept()` 遇错 `break` 永久关闭监听端口，已补齐 `StorageIo::close_dir`、`EMFILE` 缓存驱逐与 `accept()` 告警退避；
->   3. 同期合入 18 小时单节点稳定性压测（8 亿+ 消息、1.036 TB 写入、0 错误、0 EOS 泄露）定位的 5 项性能与观测优化（详见 [soak-stability-test-report-2026-12-06.md](soak-stability-test-report-2026-12-06.md)）。
-> - **实测验证结果**：`cargo clippy --locked --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace --locked` **94 passed / 0 failed**（含针对本报告新增的 11 项专项回归 + 4 项压测修复回归）；`cargo build --release --locked --bin rustkafka` 与 `rustkafka doctor` 通过；`TARGETS=rustkafka bash tests/compat/run_matrix.sh` **7/7 外部客户端栈全部 PASS**；官网 5 语种 `npm run build` 通过。
-> - **诚实保留的剩余签收边界**：Kafka 4.0–4.4 剩余缺失 API（4.4.0 普通监听端剩余 15 个缺失 key 及部分既有 API 版本上限升级）、物理三故障域 RF=3 72 小时容量/断电等价试验，以及旧 Apache Kafka 存量数据迁移/回退演练，仍作为“全面替换既有生产 Kafka”的前置门禁独立保留，不提前签收。
+> **复审修复与复测结果更新（2026-12-06 · 含 `v0.1.6` 整改及三阶段边界全闭环）**
+> - **整改范围**：已完成复审报告中**全部本地可闭环的正确性、安全、运维、协议与演练能力**——
+>   1. **基础复审全清（`v0.1.6`）**：关闭第一节 **6 项客户端反例（4 P0 + 2 P1）**、第二节**跨节点事务 marker 等待 `min.insync.replicas` 推进 HW（P0）**及 3 项 P2、第三节 **5 项源码风险（2 P0 + 3 P1）**、Share Group Raft 持久化、CI/Release 多语言门禁、删分区 FD 回收与 TCP `accept()` 容错，以及 18h 单节点压测定位的 5 项瓶颈优化；
+>   2. **阶段一 · Kafka 4.4.0 全协议对齐（77/77）与官方 `kafka-clients 4.4.0` 实测**：将 `specs/kafka-3.9/` 同步至 200 份上游 Kafka 4.4.0 JSON 规范（保留 3.9 低版本下界兼容），补齐剩余全部 15 个缺失 API（`34 AlterReplicaLogDirs` 真 JBOD 搬迁与多目录 `DescribeLogDirs`、`80/81` Raft 选民动态增删、`83–87` Share 状态与 `90–92` Share 位点管理、`88/89/93` KIP-1071 Streams 消费组协调器及 Raft 持久化、`94 UnregisterController`），并将全部 24 个既有/新增 API 升级至 4.4.0 精确上限（含 `Produce v13`/`Fetch v18`/`OffsetCommit+Fetch v10`/`EndTxn v5` KIP-890 事务 v2 epoch 递增/`ListTransactions v2`/`DescribeCluster v2`/`ShareFetch+Ack v2` 等）及 4.0–4.4 错误码 `124..=136`。程序化逐项比对上游 Kafka 4.4.0 默认 Broker 监听端达到 **77/77（0 缺失、0 版本不足）**；新增真实 Maven `org.apache.kafka:kafka-clients:4.4.0` 测试套件（`tests/compat/java44/`）并接入 `run_matrix.sh` 一次全通（含此前报错的 `Admin.listConfigResources()`）；
+>   3. **阶段二 · 双集群蓝绿迁移、一致性校验与回滚工具 + 手册 + 双集群自动化演练**：明确 OpenRaft 不混入 Apache KRaft Quorum 的架构边界，基于标准 Kafka 协议交付对称迁移/回滚 CLI [kafka_blue_green_migrate.py](../scripts/kafka_blue_green_migrate.py)、运维手册 [migration-rollback-runbook.md](migration-rollback-runbook.md) 与自动化双集群演练脚本 [run_migration_rollback_drill.sh](../scripts/run_migration_rollback_drill.sh)；本地实测全量迁移（150 条）→ 增量追平（+30 条）→ 切流后新写（+25 条）→ 反向回滚（`init-reverse-checkpoint` 仅补增量）三轮独立 `verify-parity` 均 PASS（205 条 / 7 分区 SHA-256、Topic 配置、3 条 ACL、2 组消费位点零差异，RPO=0，回滚+全量对账耗时 19.569s）；
+>   4. **阶段三 · 3 节点 RF=3 `acks=all` 长稳与 `SIGKILL` 崩溃恢复压测框架 + 本地演练**：交付同时支持本地演练与外部三主机 24–72h 部署的 [soak_rf3_cluster.py](../scripts/soak_rf3_cluster.py) 及 [run_rf3_soak_drill.sh](../scripts/run_rf3_soak_drill.sh)；本地 3 节点 RF=3 `min.insync.replicas=2` `acks=all` 混合负载（6p Stream + 3p EOS + 2p Compact）穿越两次真实 `SIGKILL`（Follower 强杀期间持续写入 `+1,384` 条、0.31s 恢复；活跃 Controller Leader 强杀 1.64s 自动切主、续写 `+2,249` 条、0.61s 恢复）后独立对账 PASS：**21,487/21,487 确认流消息 0 丢失 0 CRC 损坏、49 提交/25 中止 EOS 事务 0 漏提交 0 泄露、64 压缩热 Key 0 偏差**。
+> - **最新全量实测结果**：`cargo clippy --locked --workspace --all-targets -- -D warnings` **0 警告**；`cargo test --workspace --locked` **95 passed / 0 failed**；`cargo build --release --locked --bin rustkafka` 与 `./target/release/rustkafka doctor` 通过；`TARGETS=rustkafka bash tests/compat/run_matrix.sh` **8/8 外部客户端栈全部 PASS**（含官方 `kafka-clients 4.4.0`）；双集群迁移回滚演练 PASS；3 节点 RF=3 `SIGKILL` 崩溃恢复演练 PASS。
+> - **诚实保留的唯一非本地硬件边界**：软件协议、客户端验证与迁移/长稳压测工具链已全部就绪并完成本地实测；在用户自有 3 台物理 Linux 故障域主机上使用 `scripts/soak_rf3_cluster.py --mode external --duration-secs 259200` 完成 24–72 小时容量长稳、真实物理主机掉电及外部 S3/KDC/OIDC 集成验收，仍需在目标物理环境执行签收。
 
 **原始复审结论（针对 `013d171` / `v0.1.5`）：继续阻断生产替换。** 本轮确实修好了上一轮两个单节点重启反例，跨节点安全复制、普通位点提交、Raft 刷盘及三阶段副本迁移也有实质进展。但“原 9 项 P0 全部关闭”的结论过早。三节点切主会撤销已经确认的删除；新生产者接管会让旧事务的未提交数据可见；日志压缩甚至会丢掉中止事务之前已经确认的有效值。前两项都发生在上一轮标为已修复的功能范围内。
 
@@ -48,7 +48,7 @@
 | 就绪探针和 quorum 监控 | **有改进** | 已结合 leader、fence 和磁盘状态判断就绪，quorum 使用 OpenRaft 指标。`dispatcher/mod.rs:622` 的 CONTROLLER listener 仍返回 Broker Kafka 端口，监控消费者不能据此连接真实控制端。原生控制面也不能用来混合加入 Apache quorum。 | **✅ `DescribeQuorum` 端口已修复**：`dispatcher/admin.rs`（`DescribeQuorum`）现解析并返回各节点真实 `cluster_addr`（Raft 控制端口），经 `e2e_offset_commit_topic_acl_create_partitions_assignments_api74_v1_and_features` 断言验证；不支持混入 Apache KRaft quorum 的架构边界保持明确声明。 |
 | 客户端预检、增量配置、测试依赖 | **原具体反例已修** | 独立复测不存在主题的 Python `create_partitions(validate_only=True)` 返回 `UNKNOWN_TOPIC_OR_PART`。列表增删有回归；Java 选主断言已收紧、Python 三项直接依赖已锁定。`dispatcher/admin.rs:371` 的扩分区校验仅检查主题和数量，请求指定的副本分配没有进入校验或实际 Raft 命令；方法全参数兼容仍未成立。 | **✅ `CreatePartitions` 副本分配已补齐**：`dispatcher/admin.rs` 与 `rk-metadata` `CreatePartitions` 现完整校验并透传自定义 `assignments`（覆盖 `validate_only=true` 与真实扩容，非法/重复/未知 broker 返回 `InvalidReplicaAssignment`），经 `e2e_offset_commit_topic_acl_create_partitions_assignments_api74_v1_and_features` 验证通过。 |
 | 发布和客户端门禁 | **部分修复，延期不能作为发布证据** | 锁文件构建、commit、二进制哈希已有；tag 工作流的 verify 仍只有 Clippy 和 workspace 测试。外部方法差分、升级恢复及容量证据未绑定发布物。多语言短回归可先设为发布阻断，无须等物理压测环境。 | **✅ CI/Release 多语言兼容门禁已接入**：新增 [.github/workflows/ci.yml](file:///data/www/rustkafka/.github/workflows/ci.yml)（Clippy、全量单测、release 冒烟、Python + Node.js 客户端兼容门禁、官网构建），并在 [.github/workflows/release.yml](file:///data/www/rustkafka/.github/workflows/release.yml) `verify` 阶段同步启用多语言兼容阻断门禁；全版本官方容器差分与物理压测仍待独立 CI runner。 |
-| 存量迁移、回退、容量、跨物理机长稳 | **延期理由有边界** | 三故障域耐久性、长时间容量及实际 RPO/RTO 需要资源和目标业务标准，允许独立安排。在普通临时环境就能验证的旧格式升级中断、同名主题隔离、事务超时和线上协议差分不应随之延期。生产替换签收仍缺完整演练及原始测量。 | **🟡 本地可测项已全清，物理三故障域签收保留**：旧格式升级中断、同名主题隔离、事务超时、API 74 v1 等本地可验证项均已修复并入库回归；另补齐 18h 单节点压测及 5 项性能优化（见 [soak-stability-test-report-2026-12-06.md](soak-stability-test-report-2026-12-06.md)）。三故障域 RF=3 长稳容量与跨产品存量迁移/回退演练仍待独立物理环境完成。 |
+| 存量迁移、回退、容量、跨物理机长稳 | **延期理由有边界** | 三故障域耐久性、长时间容量及实际 RPO/RTO 需要资源和目标业务标准，允许独立安排。在普通临时环境就能验证的旧格式升级中断、同名主题隔离、事务超时和线上协议差分不应随之延期。生产替换签收仍缺完整演练及原始测量。 | **🟡 本地闭环与工具链已全部落地，仅留物理三故障域 24–72h 硬件签收**：<br>1. 已交付基于标准 Kafka 协议的蓝绿迁移/回滚工具 [kafka_blue_green_migrate.py](../scripts/kafka_blue_green_migrate.py)、手册 [migration-rollback-runbook.md](migration-rollback-runbook.md) 与自动化双集群演练 [run_migration_rollback_drill.sh](../scripts/run_migration_rollback_drill.sh)（全量 150 + 增量 30 + 切流后回滚 25 = 205 条 SHA-256/配置/ACL/位点全校验 PASS，RPO=0）；<br>2. 已交付 3 节点 RF=3 `acks=all` 崩溃恢复与长稳压测框架 [soak_rf3_cluster.py](../scripts/soak_rf3_cluster.py) 及 [run_rf3_soak_drill.sh](../scripts/run_rf3_soak_drill.sh)（本地 3 节点穿越 Follower + Controller Leader 两次 `SIGKILL`，21,487 流消息 / 74 笔 EOS 事务 / 64 压缩热 Key 全量对账 PASS）；<br>3. 在独立 3 台物理 Linux 故障域主机运行 `--mode external --duration-secs 259200` 与物理断电复核仍待目标硬件环境签收。 |
 
 ## 三、第二遍审查的其他重大风险
 
@@ -80,31 +80,32 @@
 
 区间覆盖只是协商层上界。`crates/rk-broker/src/dispatcher/admin.rs:1929` 的 API 74 v0 成功响应固定为空，没有已配置资源的枚举实现。通过 Maven 正式制品再次运行 Java 4.4.0 `Admin.listConfigResources().all().get()`，当前版本仍返回 `UnsupportedVersionException: The v0 ListConfigResources only supports CLIENT_METRICS`。这同时验证了 v0 已能协商，以及“所有方法通过”的目标仍未达到。版本行为可查 [Apache Kafka 4.4.0 请求实现](https://github.com/apache/kafka/blob/4.4.0/clients/src/main/java/org/apache/kafka/common/requests/ListConfigResourcesRequest.java)。
 
-> **复审后协议与验证更新（2026-12-06）**：
-> - **协议增项落地**：公布 API 从 **60 个增至 62 个**——
->   1. **API 74（`ListConfigResources` / `ListClientMetricsResources`）升级至 `v0–v1`**（严格对齐 Apache Kafka 4.4.0 wire schema：请求 v1+ 增加 `ResourceTypes: []int8`，响应 v1+ 增加 `ResourceType: int8` 默认 16），并在 `dispatcher/admin.rs` 实现真实枚举 `TOPIC (2)`、`BROKER (4)`、`BROKER_LOGGER (8)`、`CLIENT_METRICS (16)`、`GROUP (32)` 及过滤与非法类型报错（经 `e2e_offset_commit_topic_acl_create_partitions_assignments_api74_v1_and_features` 端到端协议测试通过；本地 Maven 仅预装至 4.1.1，未联机下载 4.4.0 jar 重跑）。
->   2. **新增 API 57 `UpdateFeatures`（`[0, 1]`）** 与 **API 64 `UnregisterBroker`（`[0, 0]`）** 完整 Raft 状态机与 ACL 处理。
->   3. 对照上表官方 4.4.0 快照（77 key），RustKafka 缺失 key 从 **17 降至 15**，API 74 移出“范围不足”进入完整覆盖（4.4.0 剩余 15 个缺失 key 主要为 `34 AlterReplicaLogDirs`、`80/81/94` Raft 成员变更、`83–87/90–92` Share 内部/管理 API、`88/89/93` Streams 新组协议，以及既有 API 的 4.0–4.4 高版本字段扩展）。
-> - **复审后完整实测记录**：
+> **复审后协议与验证更新（2026-12-06 · 阶段一至三完成后）**：
+> - **Kafka 4.4.0 协议全量对齐（77/77）**：
+>   1. `SUPPORTED_APIS` 从 60 → 62 → **77 个**，`specs/kafka-3.9/` 同步 200 份上游 Kafka 4.4.0 JSON 规范（保留 3.9 低版本下界），逐项脚本核对官方 4.4.0 默认 Broker 监听端 77 个 API 达成 **77/77 精确区间全覆盖（0 缺失、0 版本不足）**；
+>   2. 全部 15 个原缺失 API 已实现落地：`34 AlterReplicaLogDirs`（真实 JBOD 跨目录文件复制/fsync/重开 + 多目录 `DescribeLogDirs`）、`80 AddRaftVoter` / `81 RemoveRaftVoter`、`83–87` Share 状态与 `90–92` Share 位点管理、`88/89/93` KIP-1071 Streams 组协调器 + Raft 持久化、`94 UnregisterController`；
+>   3. 全部 24 个高版本 API 升至 4.4.0 上限（含 `Produce v13` TopicId、`Fetch v18`、`OffsetCommit/Fetch v10` TopicId、`EndTxn v5` KIP-890 事务 v2 epoch 递增、`TxnOffsetCommit v6`、`ListTransactions v2` 正则过滤、`DescribeCluster v2`、`ShareFetch/Ack v2`、`UpdateFeatures v2` 等）及 4.0–4.4 错误码 `124..=136`；
+>   4. 新增真实 Apache Maven `org.apache.kafka:kafka-clients:4.4.0` 测试套件（`tests/compat/java44/`），已接入 `tests/compat/run_matrix.sh` 并实测 **5/5 全通**（含 `Admin.listConfigResources()` v1、Produce v13 / Fetch v18 / OffsetCommit+Fetch v10、KIP-890 事务 v2、KafkaShareConsumer 4.4.0 + API 90–92、DescribeStreamsGroups 89、双 JBOD `AlterReplicaLogDirs` 搬迁后读写强校验）。
+> - **最新全量实测记录**：
 >   - `cargo clippy --locked --workspace --all-targets -- -D warnings`：**0 警告通过**。
->   - `cargo test --workspace --locked`：**94 passed / 0 failed**（含 11 项针对本复审报告的新增单测与多节点 E2E 回归 + 4 项 18 小时压测修复回归）。
+>   - `cargo test --workspace --locked`：**95 passed / 0 failed**（含 `e2e_kafka_4_4_full_77_apis_jbod_raft_share_streams_and_kip890`）。
 >   - `cargo build --release --locked --bin rustkafka` 与 `./target/release/rustkafka doctor`：**通过**。
->   - `SKIP_BUILD=1 TARGETS=rustkafka bash tests/compat/run_matrix.sh`：**Java 3.9.1、Go franz-go、Go Sarama、Python Confluent、Python NG、Rust rdkafka、Node.js KafkaJS 全部 7/7 PASS**（且实测过程额外定位并根治了删分区未释放 `PosixIo` 缓存 FD 致 `EMFILE` 及 `accept()` 遇错 `break` 永久关闭端口的严重生产隐患）。
->   - 18 小时单节点稳定性压测（详见 [soak-stability-test-report-2026-12-06.md](soak-stability-test-report-2026-12-06.md)）累计写入 8 亿+ 条 / 1.036 TB、0 错误、0 EOS 泄露，排查出的 5 项性能/观测问题（压缩空转、Raft WAL、内存预算漏报 + `mimalloc`、封存段 FD 释放、长轮询直方图隔离）已全部修复落地；三故障域 RF=3 长稳与物理掉电仍待独立物理环境实测。
->   - 官网 5 语种（`en`/`zh-CN`/`zh-TW`/`ja`/`ko`）已同步校准 API 数（62）、测试数（94）及成熟度/已知边界表述并通过 `npm run build`。
+>   - `SKIP_BUILD=1 TARGETS=rustkafka bash tests/compat/run_matrix.sh`：**8/8 外部客户端栈全部 PASS**（Java 3.9.1、Java 4.4.0、Go franz-go、Go Sarama、Python Confluent、Python NG、Rust rdkafka、Node.js KafkaJS）。
+>   - `bash scripts/run_migration_rollback_drill.sh`：**PASS**（全量 150 + 增量 30 + 切流后回滚 25 = 205 条 7 分区全量 SHA-256、Topic 配置、3 ACL、2 消费组零差异，RPO=0）。
+>   - `bash scripts/run_rf3_soak_drill.sh`：**PASS**（3 节点 RF=3 `min.insync.replicas=2` `acks=all` 穿越 Follower + Controller Leader 两次 `SIGKILL`，21,487 流消息 / 49 提交+25 中止 EOS / 64 压缩热 Key 全量对账零丢失零泄露）。
 
-| 实际执行（复审基线 `013d171`） | 原始结果 | 复审后整改复测结果（2026-12-06） |
+| 实际执行（复审基线 `013d171`） | 原始结果 | 最新复测结果（2026-12-06） |
 |---|---|---|
-| `cargo test --workspace --locked` | **79 passed**，含重启、位点 fencing、安全集群、冷读、磁盘故障和副本迁移专项。 | **94 passed / 0 failed**（新增 11 项本报告全部反例/风险回归 + 4 项 18h 压测修复回归）。 |
-| `cargo clippy --locked --workspace --all-targets -- -D warnings`；release 构建 | 通过。主矩阵脚本记录 release SHA-256 `81d778ff45fcbb789d5c006f2a8734f9d507c03d2059276354342ebebecd167a`。 | **全部通过（0 警告）**，`rustkafka doctor` 通过。 |
-| `TARGETS=rustkafka bash tests/compat/run_matrix.sh` | Java、Go franz-go、Go Sarama、Python Confluent、Python NG、Rust、Node 七套全部通过。固定版本主场景回归与另行执行的 Java 4.4 方法反例同时成立。 | **七套客户端全部 PASS**；并已将 Python + Node 兼容门禁写入 `.github/workflows/ci.yml` 与 `release.yml`。 |
-| 独立业务复测 | 单机持久化重启、同事务 ID 接管、超时、压缩与 abort；临时三节点正常切主、同名主题重建、HTTP 跨节点写入。观测值见第一、二节。 | 上述全部 6 项客户端反例 + 跨节点 marker 复制等待 + Follower 截断 + WAL 迁移中断 + Share 重启持久化均已固化为自动回归测试并全部通过。 |
-| 官网构建 | 本地 TypeScript 检查及 Vite 生产构建通过。中文官网披露了协议、Share、长稳与迁移缺口，但“完整幂等去重、可恢复事务”等表述强于当前复审结果，见 `website/src/i18n/zh-CN.ts:277`。 | 已按当前实测事实校准 5 语种官网文案（明确已修复边界与仍未签收的 4.x 剩余协议/三故障域长稳），`npm run build` 通过。 |
+| `cargo test --workspace --locked` | **79 passed**，含重启、位点 fencing、安全集群、冷读、磁盘故障和副本迁移专项。 | **95 passed / 0 failed**（含本报告全量回归 + 18h 压测修复回归 + Kafka 4.4.0 77 API E2E）。 |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings`；release 构建 | 通过。 | **全部通过（0 警告）**，`rustkafka doctor` 通过。 |
+| `TARGETS=rustkafka bash tests/compat/run_matrix.sh` | 7 套固定版本通过，Java 4.4 方法存在反例。 | **8/8 套件全部 PASS**（新增官方 `kafka-clients 4.4.0` 套件 `java44`，`Admin.listConfigResources()` 等 5 组用例全通）；并已修复 `run_matrix.sh` `SUITES`/`LANGS` 兼容。 |
+| 蓝绿迁移回滚 & 3 节点 RF=3 崩溃演练 | 缺失工具与演练记录。 | **`run_migration_rollback_drill.sh` PASS**（RPO=0，205 条双向 SHA-256 校验）；**`run_rf3_soak_drill.sh` PASS**（3 节点 RF=3 双次 `SIGKILL`，21,487 流消息 0 丢失、EOS 0 泄露）。 |
+| 官网构建 | 本地 TypeScript 检查及 Vite 生产构建通过。 | 5 语种文案已校准并通过 `npm run build`（中间压测版本数据按计划暂不上官网）。 |
 
 **容量结论仍为证据不足。** WAL 追加和移出写锁降低了指定路径的开销，但启动时仍扫描分区日志，恢复生产者状态再次读段；清理会按整段解码并保存全部活跃 key。新一版同步策略、恢复时长、压缩开销、RF=3 尾延迟没有随提交给出新的可比测量。本轮未重新测吞吐、外部 S3/KDC/OIDC 或进行物理掉电和长稳实验。历史短测不能代替当前版本的容量签收。
 
 ## 五、签收决定
 
-1. **原报告与本复审的所有本地可复现正确性/安全阻断已全部关闭并固化回归（✅ 已完成）。** 包括三节点 `DeleteRecords` 切主保留、同名主题 `TopicId` 代际隔离、事务生产者接管隔离与超时自动中止、多副本事务控制标记等待 `min.insync.replicas` 复制推进 HW、日志压缩与冷存卸载严守 `min(LSO, HW)` 与跨段中止、Follower 截断无锁重入 + KIP-101 回退截断、Raft 旧格式 WAL 迁移原子提交点、Classic/KIP-848 消费组过期隔离与回收、`OffsetCommit` 逐 Topic ACL、HW checkpoint 持久化、管理 HTTP Leader 路由写入、`CreatePartitions` 自定义副本分配、`DescribeQuorum` 真实控制端口，以及 API 74 `v0–v1`（`ListConfigResources`）/ API 57 / API 64、Share Group Raft 持久化与 CI/Release 多语言兼容门禁。
-2. **当前工程适用定位。** 已具备在 Kafka 3.9 主流客户端生态（Java / Go / Python / Rust / Node.js）、事务 EOS、日志压缩、ACL/TLS/mTLS 安全多节点与 KIP-932 Share 队列场景下的工程验收条件，单节点 18 小时 1 TB+ 持续混合负载零错跑通并已关闭压测暴露的 5 项性能/内存/FD 瓶颈。
-3. **全面“生产替换现有 Kafka 3.9–4.4”仍需独立硬件与剩余协议另行签收（⬜ 待后续）。** 在补齐 4.4.0 剩余 15 个缺失 API 及既有 API 高版本扩展、以及在独立三故障域物理环境完成 RF=3 72 小时容量长稳、物理掉电等价试验与存量迁移/回退 RPO/RTO 演练前，对外口径仍严格限定于已实测验证的功能与客户端组合。
+1. **所有本地可验证的正确性、安全、协议与迁移/崩溃演练项已全部闭环（✅ 已完成）。** 包含全部 P0/P1/P2 数据正确性与安全缺陷修复、Apache Kafka 4.4.0 普通 Broker 监听端 **77/77 API 完整实现与官方 `kafka-clients 4.4.0` 实测通过**（8/8 外部客户端矩阵全绿、95/95 工作区测试全绿）、基于标准 Kafka 协议的双集群蓝绿迁移/校验/回滚工具与本地 RPO=0 演练通过，以及 3 节点 RF=3 `acks=all` 双 `SIGKILL` 崩溃恢复压测框架与本地演练通过。
+2. **当前工程适用定位。** 已完整覆盖 Kafka 3.9–4.4.0 协议栈（含 KIP-848、KIP-890 事务 v2、KIP-932 Share 队列与位点管理、KIP-1071 Streams 组协调、JBOD `AlterReplicaLogDirs`、动态 Raft 选民管理）及 8 套主流客户端栈，并具备即插即用的蓝绿迁移/回滚工具与多节点 RF=3 压测脚本。
+3. **唯一保留的非本地硬件签收项（⬜ 待目标物理环境执行）。** 使用本仓库已交付的 `scripts/soak_rf3_cluster.py --mode external --duration-secs 259200` 在独立 3 台物理 Linux 故障域服务器上完成 24–72 小时容量长稳、真实物理整机掉电试验及外部 S3/KDC/OIDC 联调签收（OpenRaft 与 Apache KRaft 原位混部不作为支持路径，迁移一律采用蓝绿双集群方案）。

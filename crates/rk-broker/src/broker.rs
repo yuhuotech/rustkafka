@@ -15,7 +15,8 @@ use rk_common::{
 };
 use rk_config::{AuthMode, Config, FlushPolicy, HardwareProfile, RunMode};
 use rk_coordinator::{
-    GroupCoordinator, ProducerStateManager, ShareGroupCoordinator, TransactionCoordinator,
+    GroupCoordinator, ProducerStateManager, ShareGroupCoordinator, StreamsGroup,
+    StreamsGroupCoordinator, TransactionCoordinator,
 };
 use rk_metadata::{
     BrokerInfo, ClusterMetadata, MetadataCache, MetadataCommand, RemoteSegmentMetadata,
@@ -64,6 +65,7 @@ pub struct BrokerInner {
     pub chaos: Option<Arc<ChaosNetworkController>>,
     pub group_coordinator: RwLock<GroupCoordinator>,
     pub share_coordinator: RwLock<ShareGroupCoordinator>,
+    pub streams_coordinator: RwLock<StreamsGroupCoordinator>,
     pub txn_coordinator: RwLock<TransactionCoordinator>,
     pub producer_states: DashMap<TopicPartition, ProducerStateManager>,
     pub leader_states: DashMap<TopicPartition, LeaderReplicaState>,
@@ -280,6 +282,14 @@ impl BrokerInner {
             self.share_coordinator
                 .write()
                 .import_replicated_states(&meta.share_states);
+        }
+        if !meta.streams_groups.is_empty() {
+            let mut sc = self.streams_coordinator.write();
+            for bytes in meta.streams_groups.values() {
+                if let Ok(group) = serde_json::from_slice::<StreamsGroup>(bytes) {
+                    sc.import_group(group);
+                }
+            }
         }
         self.last_synced_meta_version.store(ver, Ordering::Release);
     }
@@ -878,6 +888,7 @@ impl Broker {
         let inner = Arc::new(BrokerInner {
             group_coordinator: RwLock::new(group_coord),
             share_coordinator: RwLock::new(ShareGroupCoordinator::default()),
+            streams_coordinator: RwLock::new(StreamsGroupCoordinator::default()),
             txn_coordinator: RwLock::new(TransactionCoordinator::new(10_000)),
             producer_states: DashMap::new(),
             leader_states: DashMap::new(),

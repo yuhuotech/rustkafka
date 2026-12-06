@@ -542,6 +542,26 @@ impl TransactionCoordinator {
         }
     }
 
+    /// KIP-890 (`EndTxn` v5+): bumps `producer_epoch` after completing a transaction (or allocates
+    /// a fresh `producer_id` with epoch 0 if epoch is at `i16::MAX`) and returns the new `(pid, epoch)`.
+    pub fn bump_epoch_for_end_txn_v5(
+        &mut self,
+        transactional_id: &str,
+        now_ms: TimestampMs,
+    ) -> Option<(ProducerId, ProducerEpoch)> {
+        let next_pid = self.next_ephemeral_pid;
+        let meta = self.txns.get_mut(transactional_id)?;
+        if meta.producer_epoch == i16::MAX {
+            meta.producer_id = next_pid;
+            self.next_ephemeral_pid += 1;
+            meta.producer_epoch = 0;
+        } else {
+            meta.producer_epoch += 1;
+        }
+        meta.last_update_ms = now_ms;
+        Some((meta.producer_id, meta.producer_epoch))
+    }
+
     pub fn describe(&self, transactional_id: &str) -> Option<&TxnMetadata> {
         self.txns.get(transactional_id)
     }

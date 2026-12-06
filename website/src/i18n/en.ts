@@ -18,7 +18,7 @@ export const en: Dictionary = {
     themeLight: 'Switch to light mode',
   },
   hero: {
-    badge: 'v0.1.6 Released · 100% Safe Rust · Apache-2.0',
+    badge: 'v0.1.7 Released · 100% Safe Rust · Apache-2.0',
     headlineLine1: 'Kafka Protocol Compatible.',
     headlineAccent: 'Zero JVM. 3 ms Cold Start.',
     subtitle:
@@ -148,10 +148,10 @@ export const en: Dictionary = {
       cli:
         'Sub-10 ms native diagnostics, topic/group ops, quorum inspection, and built-in load generator — no JVM shell scripts required.',
     },
-    binariesTitle: 'Prebuilt Cross-Platform Release Binaries (v0.1.6)',
+    binariesTitle: 'Prebuilt Cross-Platform Release Binaries (v0.1.7)',
     binariesSub:
       'Automated GitHub Releases with SHA256SUMS for Linux glibc, fully static Linux musl (Alpine/scratch containers), macOS, and Windows.',
-    downloadBtn: 'Download v0.1.6 Releases',
+    downloadBtn: 'Download v0.1.7 Releases',
   },
   console: {
     eyebrow: 'Built-in Management Console',
@@ -263,7 +263,7 @@ export const en: Dictionary = {
       'A clean 14-crate workspace with dual-plane Raft + ISR replication, atomic crash recovery, KIP-405 tiered storage, and zero-trust cluster security.',
     diagram: {
       clients: 'Kafka Clients (Java · Go · Python · Rust · Node · Flink · Spark · kcat)',
-      brokerPlane: 'rk-broker · 62 Kafka APIs · ACL & Quota Enforcement · Purgatory Long-Poll',
+      brokerPlane: 'rk-broker · 77/77 Kafka 4.4 APIs · ACL & Quota Enforcement · Purgatory Long-Poll',
       controlPlane: 'Control Plane · OpenRaft Quorum · CRC32C Fsynced WAL · KIP-455 3-Phase Reassignment',
       dataPlane: 'Data Plane · Epoch-Fenced ISR / ELR · acks=all + min.insync.replicas · Cross-Node EOS RPC',
       storagePlane: 'rk-storage · Native RecordBatch v2 · 5 Codecs · Non-Destructive Compaction · KIP-405 S3 SigV4',
@@ -275,7 +275,7 @@ export const en: Dictionary = {
         'Workspace-wide #![forbid(unsafe_code)]. TopicId disk generation isolation, atomic log-start-offset & HW checkpoints, full restart rebuild of ProducerState & LSO, and corrupt sealed segment quarantine without silent truncation.',
       protocolTitle: 'Schema-Driven Kafka Compatibility',
       protocolDesc:
-        'Generated from 186 official Kafka JSON schemas via rk-protocol-gen. Supports 62 APIs (including Kafka 4.4 ListConfigResources v0–v1, UpdateFeatures & UnregisterBroker), RecordBatch v0/v1/v2 conversion, Classic + KIP-848 groups, and Raft-durable KIP-932 Share Groups.',
+        'Generated from 200 official Kafka 4.4.0 JSON schemas via rk-protocol-gen (preserving Kafka 3.9 lower-bound compatibility). Covers all 77/77 default Kafka 4.4.0 broker APIs, KIP-848 Consumer, KIP-890 Transactions v2, Raft-durable KIP-932 Share Groups, KIP-1071 Streams Groups, and JBOD AlterReplicaLogDirs.',
       eosTitle: 'EOS Transactions & Strict Consensus',
       eosDesc:
         'Idempotent dedup, takeover fencing & automatic ongoing-txn timeout abort, multi-replica marker HW replication wait, LSO-bounded compaction & cold reads, Raft-first OffsetCommit with per-topic ACL, and KIP-455 3-phase safe reassignment.',
@@ -299,7 +299,7 @@ export const en: Dictionary = {
     matrixTitle: 'Cross-Version × Multi-Stack Matrix',
     matrixBadge: '49 / 49 PASS',
     matrixDesc:
-      '7 broker targets (Apache Kafka 3.9.2–4.4.0 + RustKafka) × 7 client suites across 6 independent wire stacks (97 cases/target).',
+      '7 broker targets (Apache Kafka 3.9.2–4.4.0 + RustKafka) × 8 external client suites (incl. official kafka-clients 4.4.0) across 6 independent wire stacks.',
     streamsTitle: 'Heavy Stream Processing Verified',
     infraTitle: 'Real External Infrastructure Verified',
     streamsItems: [
@@ -312,21 +312,21 @@ export const en: Dictionary = {
       { name: 'VersityGW S3 Server', detail: 'Strict AWS4-HMAC-SHA256 offload, eviction & restart cold read', status: 'PASS' },
       { name: 'MIT krb5kdc + JDK JGSS', detail: 'Real keytab, mutual AP-REQ/AP-REP, GSS_Wrap & ACL mapping', status: 'PASS' },
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + remote JWKS & audience checks', status: 'PASS' },
-      { name: 'Kafka 4.1.1 KafkaShareConsumer', detail: 'KIP-932 v1 concurrent acquire, ACCEPT / RELEASE / REJECT', status: 'PASS' },
+      { name: 'Kafka 4.4.0 KafkaShareConsumer', detail: 'KIP-932 v2 acquire/ACK + Share Offsets Admin APIs (90–92)', status: 'PASS' },
     ],
-    maturityTitle: 'Transparent Engineering Status (v0.1.6)',
+    maturityTitle: 'Transparent Engineering Status (v0.1.7)',
     maturityDesc:
       'We publish both our verification suite and our full production-readiness audit & retest records openly — no hidden caveats.',
     maturityDone:
-      'Closed in v0.1.6: All audit & retest local P0/P1 blockers (3-node DeleteRecords failover, TopicId isolation, txn takeover/timeout & multi-replica marker HW wait, LSO-bounded compaction/offload, KIP-101 follower truncation, atomic Raft WAL migration, per-topic OffsetCommit ACL, HTTP leader-routed writes, API 74 v0–v1 ListConfigResources + 62 APIs, Raft-durable Share Groups, CI multi-language compat gate) — 94 workspace tests & 7/7 client stacks passing.',
+      'Closed in v0.1.7: All audit & retest P0/P1 blockers, full 77/77 Apache Kafka 4.4.0 broker-listener APIs verified against official kafka-clients 4.4.0 (8/8 client stacks & 95 workspace tests passing), Blue-Green migration/parity/rollback CLI + RPO=0 two-cluster drill, and 3-node RF=3 acks=all dual-SIGKILL crash-recovery harness + local drill.',
     maturityNext:
-      'Remaining for full Kafka 4.4 drop-in replacement sign-off: 15 remaining Kafka 4.0–4.4 protocol APIs & high-version schema extensions, multi-AZ physical 72-hour RF=3 soak & power-loss validation, and legacy Kafka migration/rollback runbooks.',
+      'Remaining physical-environment sign-off: running the bundled 3-node RF=3 soak harness (--mode external --duration-secs 259200) across 3 physical Linux failure domains with real power-loss testing (OpenRaft does not mix into Apache KRaft quorums in-place; production migration uses the Blue-Green workflow).',
     readReview: 'Read Production Readiness Audit',
   },
   footer: {
     ctaTitle: 'Start Streaming in 3 Milliseconds.',
     ctaSub: 'Download a single static binary for Linux, macOS, or Windows, or build straight from source with Cargo.',
-    ctaDownload: 'Download v0.1.6',
+    ctaDownload: 'Download v0.1.7',
     ctaStar: 'View on GitHub',
     tagline: 'Kafka-compatible distributed event streaming in 100% Safe Rust. Zero JVM, single binary, built-in console.',
     docsHeading: 'Documentation',
@@ -335,7 +335,7 @@ export const en: Dictionary = {
     linkOps: 'Deployment & HA Guide',
     linkTesting: 'Testing & Benchmark Report',
     linkReview: 'Production Readiness Review',
-    linkReleases: 'GitHub Releases (v0.1.6)',
+    linkReleases: 'GitHub Releases (v0.1.7)',
     linkIssues: 'Issues & Discussions',
     linkLicense: 'Apache-2.0 License',
     copyright: 'RustKafka · Open-source under Apache License 2.0',

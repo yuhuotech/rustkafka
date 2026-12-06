@@ -18,7 +18,7 @@ export const ko: Dictionary = {
     themeLight: '라이트 모드로 전환',
   },
   hero: {
-    badge: 'v0.1.6 릴리스 · 100% Safe Rust · Apache-2.0',
+    badge: 'v0.1.7 릴리스 · 100% Safe Rust · Apache-2.0',
     headlineLine1: 'Kafka 프로토콜 호환.',
     headlineAccent: 'JVM 없음, 3 ms 즉시 기동.',
     subtitle:
@@ -148,10 +148,10 @@ export const ko: Dictionary = {
       cli:
         '10ms 네이티브 진단, 토픽/그룹 관리, Quorum 확인 및 내장 부하 생성기를 JVM 스크립트 없이 바로 실행합니다.',
     },
-    binariesTitle: '크로스 플랫폼 사전 빌드 바이너리 (v0.1.6)',
+    binariesTitle: '크로스 플랫폼 사전 빌드 바이너리 (v0.1.7)',
     binariesSub:
       'Linux glibc, 완전 정적 Linux musl(Alpine/scratch 컨테이너용), macOS, Windows용 SHA256SUMS 포함 릴리스를 제공합니다.',
-    downloadBtn: 'v0.1.6 릴리스 다운로드',
+    downloadBtn: 'v0.1.7 릴리스 다운로드',
   },
   console: {
     eyebrow: '내장 웹 관리 콘솔',
@@ -259,7 +259,7 @@ export const ko: Dictionary = {
       '14개의 모듈형 Crate로 구축한 이중 평면 Raft + ISR 복제, 원자적 크래시 복구, KIP-405 계층화 스토리지 및 제로 트러스트 클러스터 보안.',
     diagram: {
       clients: '표준 Kafka 클라이언트 (Java · Go · Python · Rust · Node · Flink · Spark · kcat)',
-      brokerPlane: 'rk-broker · 62개 Kafka API · 전체 ACL & 쿼터 · Purgatory 롱폴링',
+      brokerPlane: 'rk-broker · 77/77 Kafka 4.4 API · 전체 ACL & 쿼터 · Purgatory 롱폴링',
       controlPlane: '제어 평면 · OpenRaft Quorum · CRC32C Fsync WAL · KIP-455 3단계 안전 재배치',
       dataPlane: '데이터 평면 · Epoch 격리 ISR / ELR · acks=all + min.insync.replicas · 크로스노드 EOS',
       storagePlane: 'rk-storage · 네이티브 RecordBatch v2 · 5종 압축 · 비파괴 컴팩션 · S3 SigV4',
@@ -271,7 +271,7 @@ export const ko: Dictionary = {
         '워크스페이스 전체 #![forbid(unsafe_code)]. TopicId 디스크 세대 격리, log-start-offset·HW 체크포인트 원자적 영속화, 재시작 시 ProducerState·LSO 완전 재구축 및 손상 세그먼트 격리.',
       protocolTitle: 'Schema 기반 Kafka 프로토콜 엔진',
       protocolDesc:
-        '공식 Kafka JSON 스키마 186종에서 강타입 코덱을 자동 생성. 62개 API(Kafka 4.4 ListConfigResources v0–v1, UpdateFeatures, UnregisterBroker 포함), RecordBatch v0/v1/v2 변환, Classic + KIP-848 및 Raft 영속화 KIP-932 Share Groups 지원.',
+        '공식 Kafka 4.4.0 JSON 스키마 200종에서 강타입 코덱을 자동 생성(Kafka 3.9 하위 호환 유지). Kafka 4.4.0 기본 브로커 리스너 77/77 전체 API, KIP-848, KIP-890 트랜잭션 v2, Raft 영속화 KIP-932 Share Groups, KIP-1071 Streams Groups 및 JBOD AlterReplicaLogDirs 지원.',
       eosTitle: 'EOS 트랜잭션 & 엄격한 합의',
       eosDesc:
         '멱등성 보장, 프로듀서 인수 펜싱 및 진행 중 트랜잭션 타임아웃 자동 중단, 멀티 레플리카 마커 HW 복제 대기, LSO 경계 컴팩션 및 콜드 리드, 토픽별 ACL 기반 Raft 우선 OffsetCommit과 KIP-455 3단계 재배치.',
@@ -295,7 +295,7 @@ export const ko: Dictionary = {
     matrixTitle: '크로스 버전 × 멀티 스택 호환 매트릭스',
     matrixBadge: '49 / 49 통과',
     matrixDesc:
-      '7개 브로커(Apache Kafka 3.9.2–4.4.0 + RustKafka) × 7개 클라이언트 스위트 / 6개 독립 와이어 구현(대상별 97개 케이스).',
+      '7개 브로커(Apache Kafka 3.9.2–4.4.0 + RustKafka) × 8개 외부 클라이언트 스위트(공식 kafka-clients 4.4.0 포함) / 6개 독립 와이어 구현.',
     streamsTitle: '주요 스트림 처리 프레임워크 검증 완료',
     infraTitle: '실제 외부 인프라 연동 검증 완료',
     streamsItems: [
@@ -308,20 +308,20 @@ export const ko: Dictionary = {
       { name: 'VersityGW S3 Server', detail: '엄격한 AWS4-HMAC-SHA256 오프로드, 축출 및 재시작 콜드 리드', status: 'PASS' },
       { name: 'MIT krb5kdc + JDK JGSS', detail: '실제 keytab, 상호 AP-REQ/AP-REP, GSS_Wrap 및 ACL 매핑', status: 'PASS' },
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + 원격 JWKS 및 aud 검증', status: 'PASS' },
-      { name: 'Kafka 4.1.1 KafkaShareConsumer', detail: 'KIP-932 v1 동시 점유, ACCEPT / RELEASE / REJECT', status: 'PASS' },
+      { name: 'Kafka 4.4.0 KafkaShareConsumer', detail: 'KIP-932 v2 점유/ACK + Share Offsets 관리 API (90–92)', status: 'PASS' },
     ],
-    maturityTitle: '투명한 엔지니어링 성숙도 (v0.1.6)',
+    maturityTitle: '투명한 엔지니어링 성숙도 (v0.1.7)',
     maturityDesc: '전체 테스트 리포트와 1차·재감사 시정 결과를 숨김없이 공개합니다.',
     maturityDone:
-      'v0.1.6 완료: 감사 및 재감사 로컬 재현 가능 P0/P1 전체 해결(3노드 DeleteRecords 장애 조치, TopicId 격리, 트랜잭션 인수/타임아웃 및 멀티 레플리카 마커 HW 대기, LSO 경계 컴팩션/오프로드, KIP-101 절단, Raft WAL 원자적 마이그레이션, OffsetCommit 토픽 ACL, HTTP 리더 라우팅 쓰기, API 74 v0–v1 포함 62개 API, Share 그룹 Raft 영속화, CI 다국어 호환 게이트) — 94개 테스트 및 7/7 클라이언트 스택 통과.',
+      'v0.1.7 완료: 감사·재감사 전체 P0/P1 해결, Apache Kafka 4.4.0 기본 리스너 77/77 전체 API 정렬 및 공식 kafka-clients 4.4.0 실측 통과(8/8 클라이언트 스택 및 95개 워크스페이스 테스트 통과), Blue-Green 마이그레이션/검증/롤백 CLI 및 RPO=0 훈련, 3노드 RF=3 acks=all 이중 SIGKILL 장애 복구 하니스 및 로컬 훈련 완료.',
     maturityNext:
-      '로드맵 진행 중: Kafka 4.0–4.4 잔여 15개 API 및 상위 버전 스키마 확장, 3개 장애 도메인 물리 호스트 RF=3 72시간 Soak·정전 검증 및 기존 Kafka 마이그레이션 런북.',
+      '유일한 물리 환경 사인오프 항목: 독립 3개 물리 Linux 장애 도메인 호스트에서 내장 하니스(--mode external --duration-secs 259200)로 24–72시간 장기 부하 및 실제 정전 검증 수행(OpenRaft는 Apache KRaft 쿼럼에 혼합 참여하지 않으며 Blue-Green 방식으로 전환).',
     readReview: '프로덕션 준비 감사 보기',
   },
   footer: {
     ctaTitle: '3밀리초 만에 JVM 없는 스트리밍을 시작하세요.',
     ctaSub: 'Linux, macOS, Windows용 단일 정적 바이너리를 다운로드하거나 Cargo로 바로 빌드할 수 있습니다.',
-    ctaDownload: 'v0.1.6 다운로드',
+    ctaDownload: 'v0.1.7 다운로드',
     ctaStar: 'GitHub에서 보기',
     tagline: '100% Safe Rust 기반 Kafka 호환 분산 이벤트 스트리밍 플랫폼. JVM 없음, 단일 바이너리, 내장 Web 콘솔.',
     docsHeading: '문서',
@@ -330,7 +330,7 @@ export const ko: Dictionary = {
     linkOps: '배포 및 HA 가이드',
     linkTesting: '테스트 & 벤치마크 리포트',
     linkReview: '프로덕션 준비 감사',
-    linkReleases: 'GitHub Releases (v0.1.6)',
+    linkReleases: 'GitHub Releases (v0.1.7)',
     linkIssues: 'Issues & 토론',
     linkLicense: 'Apache-2.0 라이선스',
     copyright: 'RustKafka · Apache License 2.0 오픈소스',
