@@ -32,7 +32,9 @@ use rk_protocol::{
     normalize_produce_records, split_raw_batches,
 };
 use rk_replication::LeaderReplicaState;
-use rk_security::{OP_READ, OP_WRITE, RESOURCE_TOPIC};
+use rk_security::{
+    OP_CLUSTER_ACTION, OP_DELETE, OP_DESCRIBE, OP_READ, OP_WRITE, RESOURCE_CLUSTER, RESOURCE_TOPIC,
+};
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
@@ -75,7 +77,7 @@ pub async fn handle_produce(
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    let mut pending_hw_waits: Vec<(TopicPartition, Offset)> = Vec::new();
+    let mut pending_hw_waits: Vec<(TopicPartition, Offset, i16)> = Vec::new();
     let mut topic_responses = Vec::with_capacity(req.topic_data.len());
 
     for topic_req in req.topic_data {
@@ -386,7 +388,7 @@ pub async fn handle_produce(
                     inner.purgatory.notify_new_data(&tp);
 
                     if acks == Acks::All && !single_isr {
-                        pending_hw_waits.push((tp.clone(), ar.next_offset));
+                        pending_hw_waits.push((tp.clone(), ar.next_offset, min_isr));
                     }
 
                     part_resps.push(PartitionProduceResponse {
@@ -424,31 +426,76 @@ pub async fn handle_produce(
         return Ok(None);
     }
 
-    // Wait in Purgatory for multi-replica HW advancement when acks=all
+    // Wait in Purgatory for multi-replica HW advancement when acks=all,
+    // re-checking leadership and min.insync.replicas on every wakeup.
     if !pending_hw_waits.is_empty() {
         let timeout = Duration::from_millis(req.timeout_ms.clamp(100, 30_000) as u64);
         let deadline = tokio::time::Instant::now() + timeout;
-        for (tp, required_hw) in pending_hw_waits {
+        let set_part_error =
+            |topic_responses: &mut Vec<TopicProduceResponse>, tp: &TopicPartition, code: i16| {
+                for tr in topic_responses {
+                    if tr.name == tp.topic {
+                        for pr in &mut tr.partition_responses {
+                            if pr.index == tp.partition && pr.error_code == 0 {
+                                pr.error_code = code;
+                            }
+                        }
+                    }
+                }
+            };
+
+        for (tp, required_hw, min_isr) in pending_hw_waits {
             loop {
+                let latest_meta = inner.metadata_cache.load();
+                let pmeta_opt = latest_meta
+                    .topics
+                    .get(&tp.topic)
+                    .and_then(|t| t.partitions.get(&tp.partition));
+                let Some(cur_pmeta) = pmeta_opt else {
+                    set_part_error(
+                        &mut topic_responses,
+                        &tp,
+                        ErrorCode::UnknownTopicOrPartition.code(),
+                    );
+                    break;
+                };
+                if cur_pmeta.leader != inner.config.node_id {
+                    set_part_error(
+                        &mut topic_responses,
+                        &tp,
+                        ErrorCode::NotLeaderOrFollower.code(),
+                    );
+                    break;
+                }
                 let current_hw = inner
                     .storage
                     .get_partition(&tp)
                     .map(|l| l.read().high_watermark())
                     .unwrap_or(0);
-                if current_hw >= required_hw {
+                let replicated_ok = inner
+                    .leader_states
+                    .get(&tp)
+                    .map(|st| st.replicated_count_at_least(required_hw) >= min_isr.max(1) as usize)
+                    .unwrap_or((cur_pmeta.isr.len() as i16) >= min_isr);
+
+                if (cur_pmeta.isr.len() as i16) < min_isr && !replicated_ok {
+                    set_part_error(
+                        &mut topic_responses,
+                        &tp,
+                        ErrorCode::NotEnoughReplicasAfterAppend.code(),
+                    );
+                    break;
+                }
+                if current_hw >= required_hw && replicated_ok {
                     break;
                 }
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
-                    for tr in &mut topic_responses {
-                        if tr.name == tp.topic {
-                            for pr in &mut tr.partition_responses {
-                                if pr.index == tp.partition && pr.error_code == 0 {
-                                    pr.error_code = ErrorCode::RequestTimedOut.code();
-                                }
-                            }
-                        }
-                    }
+                    set_part_error(
+                        &mut topic_responses,
+                        &tp,
+                        ErrorCode::RequestTimedOut.code(),
+                    );
                     break;
                 }
                 let notifier = inner.purgatory.hw_notifier(&tp);
@@ -596,15 +643,25 @@ async fn execute_fetch_pass(
             .map(|t| t.name.clone())
             .unwrap_or_else(|| topic_req.topic.clone());
         let topic_id = resolved.map(|t| t.topic_id).unwrap_or(topic_req.topic_id);
-        let authorized = is_follower
-            || inner.authorizer.is_allowed(
+        let authorized = if is_follower {
+            inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_CLUSTER,
+                "kafka-cluster",
+                OP_CLUSTER_ACTION,
+                &meta.acls,
+            )
+        } else {
+            inner.authorizer.is_allowed(
                 &conn.principal,
                 &conn.peer_host,
                 RESOURCE_TOPIC,
                 &topic_name,
                 OP_READ,
                 &meta.acls,
-            );
+            )
+        };
 
         let mut part_resps = Vec::with_capacity(topic_req.partitions.len());
         for part_req in &topic_req.partitions {
@@ -773,7 +830,8 @@ async fn execute_fetch_pass(
                         || (e.to_error_code() == ErrorCode::OffsetOutOfRange
                             && has_remote_offset(&meta, &tp, part_req.fetch_offset)) =>
                 {
-                    // KIP-405 transparent cold read from remote object storage
+                    // KIP-405 transparent cold read from remote object storage with full
+                    // `read_committed` LSO cutoff and aborted transaction filtering.
                     let remote_res = fetch_from_remote_storage(
                         inner,
                         &meta,
@@ -781,12 +839,13 @@ async fn execute_fetch_pass(
                         part_req.fetch_offset,
                         part_budget,
                         api_version,
+                        read_committed,
                         is_follower,
                         &log_arc,
                     )
                     .await;
                     match remote_res {
-                        Ok((buf, hw, lso, log_start)) => {
+                        Ok((buf, hw, lso, log_start, aborted)) => {
                             total_bytes += buf.len();
                             part_resps.push(PartitionData {
                                 partition_index: pid,
@@ -794,7 +853,7 @@ async fn execute_fetch_pass(
                                 high_watermark: hw,
                                 last_stable_offset: lso,
                                 log_start_offset: log_start,
-                                aborted_transactions: Some(Vec::new()),
+                                aborted_transactions: Some(aborted),
                                 records: Some(buf),
                                 ..Default::default()
                             });
@@ -860,9 +919,10 @@ async fn fetch_from_remote_storage(
     fetch_offset: Offset,
     budget_bytes: usize,
     api_version: i16,
+    read_committed: bool,
     is_follower: bool,
     log_arc: &Arc<parking_lot::RwLock<rk_storage::PartitionLog>>,
-) -> RkResult<(bytes::Bytes, Offset, Offset, Offset)> {
+) -> RkResult<(bytes::Bytes, Offset, Offset, Offset, Vec<AbortedTransaction>)> {
     let remote = inner.remote_storage.as_ref().ok_or_else(|| {
         rk_common::RkError::kafka(
             ErrorCode::OffsetMovedToTieredStorage,
@@ -892,6 +952,51 @@ async fn fetch_from_remote_storage(
             effective_log_start_offset(meta, tp, log.log_start_offset()),
         )
     };
+    let upper_offset = if is_follower {
+        target.end_offset.max(hw)
+    } else if read_committed {
+        lso
+    } else {
+        hw
+    };
+    if fetch_offset >= upper_offset {
+        return Ok((bytes::Bytes::new(), hw, lso, log_start, Vec::new()));
+    }
+    let aborted: Vec<AbortedTransaction> = if read_committed {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut list = Vec::new();
+        // Collect aborted transactions across ALL remote segments AND local segments because
+        // a transaction may start in an older segment and have its Abort marker in a later segment.
+        for rs in rsegs {
+            for a in &rs.aborted_txns {
+                if a.last_offset >= fetch_offset
+                    && a.first_offset < upper_offset
+                    && seen.insert((a.producer_id, a.first_offset))
+                {
+                    list.push(AbortedTransaction {
+                        producer_id: a.producer_id,
+                        first_offset: a.first_offset,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        let local_aborted = log_arc
+            .read()
+            .collect_aborted_txns(fetch_offset, upper_offset);
+        for a in local_aborted {
+            if seen.insert((a.producer_id, a.first_offset)) {
+                list.push(AbortedTransaction {
+                    producer_id: a.producer_id,
+                    first_offset: a.first_offset,
+                    ..Default::default()
+                });
+            }
+        }
+        list
+    } else {
+        Vec::new()
+    };
     let legacy_target_magic = if !is_follower && api_version <= 1 {
         Some(RECORD_BATCH_MAGIC_V0)
     } else if !is_follower && api_version <= 3 {
@@ -905,7 +1010,7 @@ async fn fetch_from_remote_storage(
         if hdr.last_offset() < fetch_offset {
             continue;
         }
-        if hdr.base_offset >= hw {
+        if hdr.base_offset >= upper_offset {
             break;
         }
         let chunk = if let Some(magic) = legacy_target_magic {
@@ -918,11 +1023,12 @@ async fn fetch_from_remote_storage(
         }
         out.extend_from_slice(&chunk);
     }
-    Ok((out.freeze(), hw, lso, log_start))
+    Ok((out.freeze(), hw, lso, log_start, aborted))
 }
 
 pub fn handle_list_offsets(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: ListOffsetsRequest,
 ) -> ListOffsetsResponse {
     let meta = inner.metadata_cache.load();
@@ -930,6 +1036,33 @@ pub fn handle_list_offsets(
     let mut topics = Vec::with_capacity(req.topics.len());
 
     for t in req.topics {
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &t.name,
+            OP_DESCRIBE,
+            &meta.acls,
+        ) {
+            let parts = t
+                .partitions
+                .into_iter()
+                .map(|p| ListOffsetsPartitionResponse {
+                    partition_index: p.partition_index,
+                    error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                    offset: -1,
+                    timestamp: -1,
+                    leader_epoch: -1,
+                    ..Default::default()
+                })
+                .collect();
+            topics.push(ListOffsetsTopicResponse {
+                name: t.name,
+                partitions: parts,
+                ..Default::default()
+            });
+            continue;
+        }
         let mut parts = Vec::with_capacity(t.partitions.len());
         let tmeta = meta.topics.get(&t.name);
         for p in t.partitions {
@@ -1000,10 +1133,61 @@ pub fn handle_list_offsets(
 
 pub fn handle_offset_for_leader_epoch(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: OffsetForLeaderEpochRequest,
 ) -> OffsetForLeaderEpochResponse {
+    let meta = inner.metadata_cache.load();
+    let is_replica = req.replica_id >= 0;
+    let cluster_ok = if is_replica {
+        inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_CLUSTER,
+            "kafka-cluster",
+            OP_CLUSTER_ACTION,
+            &meta.acls,
+        )
+    } else {
+        true
+    };
     let mut topics = Vec::with_capacity(req.topics.len());
     for t in req.topics {
+        let authorized = if is_replica {
+            cluster_ok
+        } else {
+            inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                &t.topic,
+                OP_DESCRIBE,
+                &meta.acls,
+            )
+        };
+        if !authorized {
+            let err_code = if is_replica {
+                ErrorCode::ClusterAuthorizationFailed.code()
+            } else {
+                ErrorCode::TopicAuthorizationFailed.code()
+            };
+            let parts = t
+                .partitions
+                .into_iter()
+                .map(|p| EpochEndOffset {
+                    error_code: err_code,
+                    partition: p.partition,
+                    leader_epoch: -1,
+                    end_offset: -1,
+                    ..Default::default()
+                })
+                .collect();
+            topics.push(OffsetForLeaderTopicResult {
+                topic: t.topic,
+                partitions: parts,
+                ..Default::default()
+            });
+            continue;
+        }
         let mut parts = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
             let tp = TopicPartition::new(&t.topic, p.partition);
@@ -1041,10 +1225,37 @@ pub fn handle_offset_for_leader_epoch(
 
 pub fn handle_delete_records(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DeleteRecordsRequest,
 ) -> DeleteRecordsResponse {
+    let meta = inner.metadata_cache.load();
     let mut topics = Vec::with_capacity(req.topics.len());
     for t in req.topics {
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &t.name,
+            OP_DELETE,
+            &meta.acls,
+        ) {
+            let parts = t
+                .partitions
+                .into_iter()
+                .map(|p| DeleteRecordsPartitionResult {
+                    partition_index: p.partition_index,
+                    low_watermark: -1,
+                    error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                    ..Default::default()
+                })
+                .collect();
+            topics.push(DeleteRecordsTopicResult {
+                name: t.name,
+                partitions: parts,
+                ..Default::default()
+            });
+            continue;
+        }
         let mut parts = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
             let tp = TopicPartition::new(&t.name, p.partition_index);

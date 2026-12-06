@@ -8,6 +8,7 @@ import org.apache.kafka.common.TopicCollection;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.config.ConfigResource;
+import org.apache.kafka.common.errors.ElectionNotNeededException;
 import org.apache.kafka.common.errors.GroupNotEmptyException;
 import org.apache.kafka.common.errors.InvalidPartitionsException;
 import org.apache.kafka.common.errors.InvalidTopicException;
@@ -756,8 +757,9 @@ public class KafkaCompatTest {
         assertNotNull(admin.listPartitionReassignments().reassignments().get(10, TimeUnit.SECONDS));
         try {
             admin.electLeaders(ElectionType.PREFERRED, Set.of(new TopicPartition(t, 0))).all().get(10, TimeUnit.SECONDS);
-        } catch (ExecutionException ignored) {
-            // ElectionNotNeededException is expected when preferred leader is already leader
+        } catch (ExecutionException e) {
+            assertInstanceOf(ElectionNotNeededException.class, e.getCause(),
+                    "electLeaders on already-preferred leader must fail only with ElectionNotNeededException, got: " + e.getCause());
         }
 
         admin.deleteConsumerGroups(List.of(activeGrp)).all().get(10, TimeUnit.SECONDS);

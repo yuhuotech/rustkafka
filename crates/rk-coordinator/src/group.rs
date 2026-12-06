@@ -722,6 +722,58 @@ impl GroupCoordinator {
         results
     }
 
+    /// Validates group generation / member epoch and membership before committing offsets.
+    /// Allows standalone/admin offset commits when `generation_id < 0` and `member_id` is empty.
+    pub fn validate_offset_commit(
+        &self,
+        group_id: &str,
+        generation_id: i32,
+        member_id: &str,
+        group_instance_id: Option<&str>,
+    ) -> ErrorCode {
+        if generation_id < 0 && member_id.is_empty() {
+            return ErrorCode::None;
+        }
+        if let Some(g848) = self.kip848_groups.get(group_id) {
+            let Some(member) = g848.members.get(member_id) else {
+                return ErrorCode::UnknownMemberId;
+            };
+            if let Some(inst) = group_instance_id
+                && member.instance_id.as_deref() != Some(inst)
+            {
+                return ErrorCode::FencedInstanceId;
+            }
+            if generation_id != member.member_epoch {
+                return ErrorCode::StaleMemberEpoch;
+            }
+            return ErrorCode::None;
+        }
+        if let Some(group) = self.classic_groups.get(group_id) {
+            if let Some(inst) = group_instance_id
+                && let Some(expected_mid) = group.static_members.get(inst)
+                && expected_mid != member_id
+            {
+                return ErrorCode::FencedInstanceId;
+            }
+            if member_id.is_empty() && generation_id <= 0 && group.members.is_empty() {
+                return ErrorCode::None;
+            }
+            if !group.members.contains_key(member_id) {
+                return ErrorCode::UnknownMemberId;
+            }
+            if generation_id != group.generation_id {
+                return ErrorCode::IllegalGeneration;
+            }
+            return ErrorCode::None;
+        }
+        // Group not yet created: allow simple consumer commits (empty member_id), reject stale
+        // member commits that claim an active membership/generation.
+        if !member_id.is_empty() || generation_id > 0 {
+            return ErrorCode::UnknownMemberId;
+        }
+        ErrorCode::None
+    }
+
     pub fn commit_offsets(
         &mut self,
         group_id: &str,

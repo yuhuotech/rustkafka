@@ -71,6 +71,7 @@ use rk_protocol::messages::incremental_alter_configs_request::IncrementalAlterCo
 use rk_protocol::messages::incremental_alter_configs_response::{
     AlterConfigsResourceResponse as IncAlterRes, IncrementalAlterConfigsResponse,
 };
+use rk_protocol::messages::list_client_metrics_resources_response::ListClientMetricsResourcesResponse;
 use rk_protocol::messages::list_partition_reassignments_response::{
     ListPartitionReassignmentsResponse, OngoingPartitionReassignment, OngoingTopicReassignment,
 };
@@ -81,8 +82,9 @@ use rk_protocol::messages::sasl_authenticate_response::SaslAuthenticateResponse;
 use rk_protocol::messages::sasl_handshake_request::SaslHandshakeRequest;
 use rk_protocol::messages::sasl_handshake_response::SaslHandshakeResponse;
 use rk_security::{
-    OP_CREATE, OP_DELETE, RESOURCE_CLUSTER, RESOURCE_TOPIC, SaslMechanism, ScramServerSession,
-    authenticate_plain, build_scram_credential_from_salted,
+    OP_ALTER, OP_ALTER_CONFIGS, OP_CREATE, OP_DELETE, OP_DESCRIBE, OP_DESCRIBE_CONFIGS,
+    RESOURCE_CLUSTER, RESOURCE_TOPIC, SaslMechanism, ScramServerSession, authenticate_plain,
+    build_scram_credential_from_salted,
 };
 use uuid::Uuid;
 
@@ -143,8 +145,20 @@ pub async fn handle_create_topics(
         }
 
         if req.validate_only {
-            let err = if meta.topics.contains_key(&t.name) {
+            let err = if t.name.is_empty()
+                || t.name == "."
+                || t.name == ".."
+                || !t.name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                ErrorCode::InvalidTopicException
+            } else if meta.topics.contains_key(&t.name) {
                 ErrorCode::TopicAlreadyExists
+            } else if manual.is_none() && num_partitions <= 0 {
+                ErrorCode::InvalidPartitions
+            } else if manual.is_none() && (rf <= 0 || rf > active_count) {
+                ErrorCode::InvalidReplicationFactor
             } else {
                 ErrorCode::None
             };
@@ -332,14 +346,53 @@ pub async fn handle_delete_topics(
 
 pub async fn handle_create_partitions(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: CreatePartitionsRequest,
 ) -> CreatePartitionsResponse {
+    let meta = inner.metadata_cache.load();
     let mut results = Vec::with_capacity(req.topics.len());
     for t in req.topics {
-        if req.validate_only {
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &t.name,
+            OP_ALTER,
+            &meta.acls,
+        ) {
             results.push(CreatePartitionsTopicResult {
                 name: t.name,
-                error_code: ErrorCode::None.code(),
+                error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                error_message: Some("not authorized to alter topic partitions".into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        if req.validate_only {
+            let (code, msg) = match meta.topics.get(&t.name) {
+                None => (
+                    ErrorCode::UnknownTopicOrPartition,
+                    Some(format!("unknown topic '{}'", t.name)),
+                ),
+                Some(tm) => {
+                    let current_count = tm.partitions.len() as i32;
+                    if t.count <= current_count {
+                        (
+                            ErrorCode::InvalidPartitions,
+                            Some(format!(
+                                "new partition count {} must exceed current {current_count}",
+                                t.count
+                            )),
+                        )
+                    } else {
+                        (ErrorCode::None, None)
+                    }
+                }
+            };
+            results.push(CreatePartitionsTopicResult {
+                name: t.name,
+                error_code: code.code(),
+                error_message: msg,
                 ..Default::default()
             });
             continue;
@@ -385,11 +438,47 @@ pub async fn handle_create_partitions(
 
 pub fn handle_describe_configs(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeConfigsRequest,
 ) -> DescribeConfigsResponse {
     let meta = inner.metadata_cache.load();
     let mut results = Vec::with_capacity(req.resources.len());
     for r in req.resources {
+        let auth_err = match r.resource_type {
+            2 if !inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                &r.resource_name,
+                OP_DESCRIBE_CONFIGS,
+                &meta.acls,
+            ) =>
+            {
+                Some(ErrorCode::TopicAuthorizationFailed)
+            }
+            4 if !inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_CLUSTER,
+                "kafka-cluster",
+                OP_DESCRIBE_CONFIGS,
+                &meta.acls,
+            ) =>
+            {
+                Some(ErrorCode::ClusterAuthorizationFailed)
+            }
+            _ => None,
+        };
+        if let Some(ec) = auth_err {
+            results.push(DescribeConfigsResult {
+                error_code: ec.code(),
+                error_message: Some("not authorized to describe configs".into()),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name,
+                ..Default::default()
+            });
+            continue;
+        }
         let map_opt: Option<&BTreeMap<String, String>> = match r.resource_type {
             2 => meta.topics.get(&r.resource_name).map(|t| &t.configs),
             4 => r
@@ -441,10 +530,23 @@ pub fn handle_describe_configs(
 
 pub async fn handle_alter_configs(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: AlterConfigsRequest,
 ) -> AlterConfigsResponse {
+    let meta = inner.metadata_cache.load();
     let mut responses = Vec::with_capacity(req.resources.len());
     for r in req.resources {
+        if let Some(ec) = check_alter_config_auth(inner, conn, &meta, r.resource_type, &r.resource_name)
+        {
+            responses.push(AlterConfigsResourceResponse {
+                error_code: ec.code(),
+                error_message: Some("not authorized to alter configs".into()),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name,
+                ..Default::default()
+            });
+            continue;
+        }
         let mut updates = BTreeMap::new();
         for c in r.configs {
             if let Some(v) = c.value {
@@ -452,7 +554,7 @@ pub async fn handle_alter_configs(
             }
         }
         let code = if req.validate_only {
-            ErrorCode::None.code()
+            validate_config_target(&meta, r.resource_type, &r.resource_name)
         } else {
             apply_config_cmd(inner, r.resource_type, &r.resource_name, updates, vec![]).await
         };
@@ -472,28 +574,130 @@ pub async fn handle_alter_configs(
 
 pub async fn handle_incremental_alter_configs(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: IncrementalAlterConfigsRequest,
 ) -> IncrementalAlterConfigsResponse {
+    let meta = inner.metadata_cache.load();
     let mut responses = Vec::with_capacity(req.resources.len());
     for r in req.resources {
+        if let Some(ec) = check_alter_config_auth(inner, conn, &meta, r.resource_type, &r.resource_name)
+        {
+            responses.push(IncAlterRes {
+                error_code: ec.code(),
+                error_message: Some("not authorized to alter configs".into()),
+                resource_type: r.resource_type,
+                resource_name: r.resource_name,
+                ..Default::default()
+            });
+            continue;
+        }
+        let target_err = validate_config_target(&meta, r.resource_type, &r.resource_name);
+        if target_err != ErrorCode::None.code() {
+            responses.push(IncAlterRes {
+                error_code: target_err,
+                resource_type: r.resource_type,
+                resource_name: r.resource_name,
+                ..Default::default()
+            });
+            continue;
+        }
+        let existing: BTreeMap<String, String> = match r.resource_type {
+            2 => meta
+                .topics
+                .get(&r.resource_name)
+                .map(|t| t.configs.clone())
+                .unwrap_or_default(),
+            4 => r
+                .resource_name
+                .parse::<i32>()
+                .ok()
+                .and_then(|id| meta.broker_configs.get(&id))
+                .cloned()
+                .unwrap_or_default(),
+            _ => BTreeMap::new(),
+        };
+
+        let mut working = existing;
         let mut updates = BTreeMap::new();
         let mut deletes = Vec::new();
+        let mut invalid_op = false;
         for c in r.configs {
             match c.config_operation {
                 0 => {
+                    // SET
                     if let Some(v) = c.value {
+                        working.insert(c.name.clone(), v.clone());
                         updates.insert(c.name, v);
+                    } else {
+                        invalid_op = true;
+                        break;
                     }
                 }
-                1 => deletes.push(c.name),
-                _ => {
-                    if let Some(v) = c.value {
-                        updates.insert(c.name, v);
+                1 => {
+                    // DELETE
+                    working.remove(&c.name);
+                    updates.remove(&c.name);
+                    deletes.push(c.name);
+                }
+                2 => {
+                    // APPEND (comma-separated list)
+                    let Some(add_raw) = c.value else {
+                        invalid_op = true;
+                        break;
+                    };
+                    let mut items: Vec<String> = working
+                        .get(&c.name)
+                        .map(|cur| {
+                            cur.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for item in add_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !items.iter().any(|x| x == item) {
+                            items.push(item.to_string());
+                        }
                     }
+                    let merged = items.join(",");
+                    working.insert(c.name.clone(), merged.clone());
+                    updates.insert(c.name, merged);
+                }
+                3 => {
+                    // SUBTRACT (comma-separated list)
+                    let Some(rem_raw) = c.value else {
+                        invalid_op = true;
+                        break;
+                    };
+                    let to_remove: Vec<&str> = rem_raw
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let items: Vec<String> = working
+                        .get(&c.name)
+                        .map(|cur| {
+                            cur.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && !to_remove.contains(s))
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let merged = items.join(",");
+                    working.insert(c.name.clone(), merged.clone());
+                    updates.insert(c.name, merged);
+                }
+                _ => {
+                    invalid_op = true;
+                    break;
                 }
             }
         }
-        let code = if req.validate_only {
+        let code = if invalid_op {
+            ErrorCode::InvalidRequest.code()
+        } else if req.validate_only {
             ErrorCode::None.code()
         } else {
             apply_config_cmd(inner, r.resource_type, &r.resource_name, updates, deletes).await
@@ -509,6 +713,64 @@ pub async fn handle_incremental_alter_configs(
         throttle_time_ms: 0,
         responses,
         ..Default::default()
+    }
+}
+
+fn check_alter_config_auth(
+    inner: &BrokerInner,
+    conn: &ConnectionContext,
+    meta: &rk_metadata::ClusterMetadata,
+    resource_type: i8,
+    resource_name: &str,
+) -> Option<ErrorCode> {
+    match resource_type {
+        2 if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            resource_name,
+            OP_ALTER_CONFIGS,
+            &meta.acls,
+        ) =>
+        {
+            Some(ErrorCode::TopicAuthorizationFailed)
+        }
+        4 if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_CLUSTER,
+            "kafka-cluster",
+            OP_ALTER_CONFIGS,
+            &meta.acls,
+        ) =>
+        {
+            Some(ErrorCode::ClusterAuthorizationFailed)
+        }
+        _ => None,
+    }
+}
+
+fn validate_config_target(
+    meta: &rk_metadata::ClusterMetadata,
+    resource_type: i8,
+    resource_name: &str,
+) -> i16 {
+    match resource_type {
+        2 => {
+            if meta.topics.contains_key(resource_name) {
+                ErrorCode::None.code()
+            } else {
+                ErrorCode::UnknownTopicOrPartition.code()
+            }
+        }
+        4 => {
+            if resource_name.is_empty() || resource_name.parse::<i32>().is_ok() {
+                ErrorCode::None.code()
+            } else {
+                ErrorCode::InvalidRequest.code()
+            }
+        }
+        _ => ErrorCode::InvalidRequest.code(),
     }
 }
 
@@ -542,8 +804,24 @@ async fn apply_config_cmd(
 
 pub async fn handle_elect_leaders(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: ElectLeadersRequest,
 ) -> ElectLeadersResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        return ElectLeadersResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            ..Default::default()
+        };
+    }
     let preferred_only = req.election_type == 0;
     let allow_unclean = req.election_type == 1;
     let mut results = Vec::new();
@@ -589,8 +867,25 @@ pub async fn handle_elect_leaders(
 
 pub async fn handle_alter_partition_reassignments(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: AlterPartitionReassignmentsRequest,
 ) -> AlterPartitionReassignmentsResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        return AlterPartitionReassignmentsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to alter partition reassignments".into()),
+            ..Default::default()
+        };
+    }
     let mut responses = Vec::with_capacity(req.topics.len());
     for t in req.topics {
         let mut pres = Vec::with_capacity(t.partitions.len());
@@ -611,7 +906,19 @@ pub async fn handle_alter_partition_reassignments(
                     _ => ErrorCode::None.code(),
                 }
             } else {
-                ErrorCode::None.code()
+                match inner
+                    .raft
+                    .propose(MetadataCommand::CancelPartitionReassignment {
+                        topic: t.name.clone(),
+                        partition: p.partition_index,
+                    })
+                    .await
+                {
+                    Ok(MetadataApplyResult::Ok) => ErrorCode::None.code(),
+                    Ok(MetadataApplyResult::Error(c, _)) => c.code(),
+                    Err(e) => e.to_error_code().code(),
+                    _ => ErrorCode::None.code(),
+                }
             };
             pres.push(ReassignablePartitionResponse {
                 partition_index: p.partition_index,
@@ -635,8 +942,24 @@ pub async fn handle_alter_partition_reassignments(
 
 pub fn handle_list_partition_reassignments(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
 ) -> ListPartitionReassignmentsResponse {
     let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE,
+        &meta.acls,
+    ) {
+        return ListPartitionReassignmentsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to list partition reassignments".into()),
+            ..Default::default()
+        };
+    }
     let mut topics = Vec::new();
     for t in meta.topics.values() {
         let ongoing: Vec<OngoingPartitionReassignment> = t
@@ -856,9 +1179,25 @@ pub async fn handle_sasl_authenticate(
 
 pub fn handle_describe_acls(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeAclsRequest,
 ) -> DescribeAclsResponse {
     let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE,
+        &meta.acls,
+    ) {
+        return DescribeAclsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to describe ACLs".into()),
+            ..Default::default()
+        };
+    }
     let mut grouped: BTreeMap<(i8, String, i8), Vec<AclDescription>> = BTreeMap::new();
     for a in &meta.acls {
         let matches = (req.resource_type_filter == 1 || a.resource_type == req.resource_type_filter)
@@ -907,8 +1246,33 @@ pub fn handle_describe_acls(
 
 pub async fn handle_create_acls(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: CreateAclsRequest,
 ) -> CreateAclsResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        let results = req
+            .creations
+            .into_iter()
+            .map(|_| AclCreationResult {
+                error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                error_message: Some("not authorized to create ACLs".into()),
+                ..Default::default()
+            })
+            .collect();
+        return CreateAclsResponse {
+            throttle_time_ms: 0,
+            results,
+            ..Default::default()
+        };
+    }
     let mut results = Vec::with_capacity(req.creations.len());
     for c in req.creations {
         let cmd = MetadataCommand::CreateAcl(AclBinding {
@@ -940,8 +1304,33 @@ pub async fn handle_create_acls(
 
 pub async fn handle_delete_acls(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DeleteAclsRequest,
 ) -> DeleteAclsResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        let filter_results = req
+            .filters
+            .into_iter()
+            .map(|_| DeleteAclsFilterResult {
+                error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                error_message: Some("not authorized to delete ACLs".into()),
+                ..Default::default()
+            })
+            .collect();
+        return DeleteAclsResponse {
+            throttle_time_ms: 0,
+            filter_results,
+            ..Default::default()
+        };
+    }
     let mut filter_results = Vec::with_capacity(req.filters.len());
     for f in req.filters {
         let cmd = MetadataCommand::DeleteAcls {
@@ -993,9 +1382,25 @@ pub async fn handle_delete_acls(
 
 pub fn handle_describe_client_quotas(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeClientQuotasRequest,
 ) -> DescribeClientQuotasResponse {
     let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE_CONFIGS,
+        &meta.acls,
+    ) {
+        return DescribeClientQuotasResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to describe client quotas".into()),
+            ..Default::default()
+        };
+    }
     let entries: Vec<DescQuotaEntry> = meta
         .client_quotas
         .iter()
@@ -1030,8 +1435,42 @@ pub fn handle_describe_client_quotas(
 
 pub async fn handle_alter_client_quotas(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: AlterClientQuotasRequest,
 ) -> AlterClientQuotasResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER_CONFIGS,
+        &meta.acls,
+    ) {
+        let entries = req
+            .entries
+            .into_iter()
+            .map(|e| AlterQuotaEntryResp {
+                error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                error_message: Some("not authorized to alter client quotas".into()),
+                entity: e
+                    .entity
+                    .into_iter()
+                    .map(|en| AlterQuotaEntity {
+                        entity_type: en.entity_type,
+                        entity_name: en.entity_name,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        return AlterClientQuotasResponse {
+            throttle_time_ms: 0,
+            entries,
+            ..Default::default()
+        };
+    }
     let mut entries = Vec::with_capacity(req.entries.len());
     for e in req.entries {
         let primary = e.entity.first();
@@ -1078,9 +1517,25 @@ pub async fn handle_alter_client_quotas(
 
 pub fn handle_describe_scram(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeUserScramCredentialsRequest,
 ) -> DescribeUserScramCredentialsResponse {
     let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE,
+        &meta.acls,
+    ) {
+        return DescribeUserScramCredentialsResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to describe SCRAM credentials".into()),
+            ..Default::default()
+        };
+    }
     let users: Vec<String> = match req.users {
         Some(list) if !list.is_empty() => list.into_iter().map(|u| u.name).collect(),
         _ => meta.scram_credentials.keys().cloned().collect(),
@@ -1118,8 +1573,41 @@ pub fn handle_describe_scram(
 
 pub async fn handle_alter_scram(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: AlterUserScramCredentialsRequest,
 ) -> AlterUserScramCredentialsResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_ALTER,
+        &meta.acls,
+    ) {
+        let mut results = Vec::new();
+        for d in req.deletions {
+            results.push(AlterUserScramCredentialsResult {
+                user: d.name,
+                error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                error_message: Some("not authorized to alter SCRAM credentials".into()),
+                ..Default::default()
+            });
+        }
+        for u in req.upsertions {
+            results.push(AlterUserScramCredentialsResult {
+                user: u.name,
+                error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                error_message: Some("not authorized to alter SCRAM credentials".into()),
+                ..Default::default()
+            });
+        }
+        return AlterUserScramCredentialsResponse {
+            throttle_time_ms: 0,
+            results,
+            ..Default::default()
+        };
+    }
     let mut results = Vec::new();
     for d in req.deletions {
         let mech = if d.mechanism == 2 {
@@ -1189,6 +1677,24 @@ pub async fn handle_create_delegation_token(
     let owner_name = req
         .owner_principal_name
         .unwrap_or_else(|| conn.principal.trim_start_matches("User:").to_string());
+    let requested_owner = format!("{owner_type}:{owner_name}");
+    if requested_owner != conn.principal {
+        let meta = inner.metadata_cache.load();
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_CLUSTER,
+            "kafka-cluster",
+            OP_ALTER,
+            &meta.acls,
+        ) {
+            return CreateDelegationTokenResponse {
+                error_code: ErrorCode::DelegationTokenAuthorizationFailed.code(),
+                throttle_time_ms: 0,
+                ..Default::default()
+            };
+        }
+    }
 
     let record = DelegationTokenRecord {
         token_id: token_id.clone(),
@@ -1227,6 +1733,7 @@ pub async fn handle_create_delegation_token(
 
 pub async fn handle_renew_delegation_token(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: RenewDelegationTokenRequest,
 ) -> RenewDelegationTokenResponse {
     let meta = inner.metadata_cache.load();
@@ -1242,6 +1749,29 @@ pub async fn handle_renew_delegation_token(
             ..Default::default()
         };
     };
+    let is_owner = format!("{}:{}", tok.owner_principal_type, tok.owner_principal_name) == conn.principal;
+    let is_renewer = tok
+        .renewers
+        .iter()
+        .any(|(pt, pn)| format!("{pt}:{pn}") == conn.principal);
+    if !is_owner
+        && !is_renewer
+        && !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_CLUSTER,
+            "kafka-cluster",
+            OP_ALTER,
+            &meta.acls,
+        )
+    {
+        return RenewDelegationTokenResponse {
+            error_code: ErrorCode::DelegationTokenAuthorizationFailed.code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    }
     let new_exp = (inner.clock.now_ms() + req.renew_period_ms).min(tok.max_timestamp_ms);
     let _ = inner
         .raft
@@ -1260,6 +1790,7 @@ pub async fn handle_renew_delegation_token(
 
 pub async fn handle_expire_delegation_token(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: ExpireDelegationTokenRequest,
 ) -> ExpireDelegationTokenResponse {
     let meta = inner.metadata_cache.load();
@@ -1275,6 +1806,29 @@ pub async fn handle_expire_delegation_token(
             ..Default::default()
         };
     };
+    let is_owner = format!("{}:{}", tok.owner_principal_type, tok.owner_principal_name) == conn.principal;
+    let is_renewer = tok
+        .renewers
+        .iter()
+        .any(|(pt, pn)| format!("{pt}:{pn}") == conn.principal);
+    if !is_owner
+        && !is_renewer
+        && !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_CLUSTER,
+            "kafka-cluster",
+            OP_ALTER,
+            &meta.acls,
+        )
+    {
+        return ExpireDelegationTokenResponse {
+            error_code: ErrorCode::DelegationTokenAuthorizationFailed.code(),
+            expiry_timestamp_ms: -1,
+            throttle_time_ms: 0,
+            ..Default::default()
+        };
+    }
     let _ = inner
         .raft
         .propose(MetadataCommand::ExpireDelegationToken {
@@ -1291,20 +1845,36 @@ pub async fn handle_expire_delegation_token(
 
 pub fn handle_describe_delegation_token(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeDelegationTokenRequest,
 ) -> DescribeDelegationTokenResponse {
     let meta = inner.metadata_cache.load();
+    let cluster_desc_ok = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE,
+        &meta.acls,
+    );
     let tokens = meta
         .delegation_tokens
         .values()
         .filter(|t| {
-            req.owners.as_ref().is_none_or(|owners| {
-                owners.is_empty()
-                    || owners.iter().any(|o| {
-                        o.principal_type == t.owner_principal_type
-                            && o.principal_name == t.owner_principal_name
-                    })
-            })
+            let is_owner =
+                format!("{}:{}", t.owner_principal_type, t.owner_principal_name) == conn.principal;
+            let is_renewer = t
+                .renewers
+                .iter()
+                .any(|(pt, pn)| format!("{pt}:{pn}") == conn.principal);
+            (cluster_desc_ok || is_owner || is_renewer)
+                && req.owners.as_ref().is_none_or(|owners| {
+                    owners.is_empty()
+                        || owners.iter().any(|o| {
+                            o.principal_type == t.owner_principal_type
+                                && o.principal_name == t.owner_principal_name
+                        })
+                })
         })
         .map(|t| DescribedDelegationToken {
             principal_type: t.owner_principal_type.clone(),
@@ -1332,6 +1902,34 @@ pub fn handle_describe_delegation_token(
         error_code: ErrorCode::None.code(),
         tokens,
         throttle_time_ms: 0,
+        ..Default::default()
+    }
+}
+
+pub fn handle_list_client_metrics_resources(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+) -> ListClientMetricsResourcesResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE_CONFIGS,
+        &meta.acls,
+    ) {
+        return ListClientMetricsResourcesResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            client_metrics_resources: Vec::new(),
+            ..Default::default()
+        };
+    }
+    ListClientMetricsResourcesResponse {
+        throttle_time_ms: 0,
+        error_code: ErrorCode::None.code(),
+        client_metrics_resources: Vec::new(),
         ..Default::default()
     }
 }

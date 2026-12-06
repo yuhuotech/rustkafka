@@ -3,17 +3,22 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
-use axum::response::{Html, IntoResponse};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use base64::Engine;
 use bytes::Bytes;
 use rk_broker::{BrokerInner, MetricsSnapshot};
 use rk_common::{RkResult, TopicPartition};
+use rk_config::AuthMode;
 use rk_metadata::{BrokerInfo, MetadataApplyResult, MetadataCommand};
 use rk_protocol::{Record, RecordBatchBuilder, RecordHeader, decode_batch_records};
+use rk_security::{OP_ALTER, OP_DESCRIBE, RESOURCE_CLUSTER};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -217,21 +222,32 @@ pub fn build_router(broker: Arc<BrokerInner>) -> Router {
     let mut r = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/metrics", get(prometheus_metrics))
-        .route("/api/v1/overview", get(api_overview))
-        .route("/api/v1/topics", get(api_list_topics).post(api_create_topic))
-        .route("/api/v1/topics/{topic}", delete(api_delete_topic))
-        .route(
-            "/api/v1/topics/{topic}/partitions",
-            post(api_scale_partitions),
-        )
-        .route(
-            "/api/v1/topics/{topic}/messages",
-            get(api_preview_messages).post(api_produce_message),
-        )
-        .route("/api/v1/groups", get(api_list_groups))
-        .route("/api/v1/transactions", get(api_list_transactions))
-        .route("/api/v1/config", get(api_runtime_config));
+        .route("/metrics", get(prometheus_metrics));
+
+    let expose_api =
+        broker.config.advanced.enable_web_ui || broker.config.security.admin_http_token.is_some();
+    if expose_api {
+        let api_routes = Router::new()
+            .route("/api/v1/overview", get(api_overview))
+            .route("/api/v1/topics", get(api_list_topics).post(api_create_topic))
+            .route("/api/v1/topics/{topic}", delete(api_delete_topic))
+            .route(
+                "/api/v1/topics/{topic}/partitions",
+                post(api_scale_partitions),
+            )
+            .route(
+                "/api/v1/topics/{topic}/messages",
+                get(api_preview_messages).post(api_produce_message),
+            )
+            .route("/api/v1/groups", get(api_list_groups))
+            .route("/api/v1/transactions", get(api_list_transactions))
+            .route("/api/v1/config", get(api_runtime_config))
+            .route_layer(middleware::from_fn_with_state(
+                Arc::clone(&broker),
+                require_admin_auth,
+            ));
+        r = r.merge(api_routes);
+    }
 
     if broker.config.advanced.enable_web_ui {
         r = r
@@ -239,6 +255,123 @@ pub fn build_router(broker: Arc<BrokerInner>) -> Router {
             .route("/favicon.svg", get(favicon_svg));
     }
     r.with_state(broker)
+}
+
+async fn require_admin_auth(
+    State(broker): State<Arc<BrokerInner>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let sec = &broker.config.security;
+    let is_sensitive = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    ) || req.uri().path().ends_with("/messages")
+        || req.uri().path() == "/api/v1/config";
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+
+    // 1. Bearer token check when `security.admin_http_token` is configured.
+    if let Some(expected_token) = &sec.admin_http_token {
+        if let Some(bearer) = auth_header.and_then(|h| h.strip_prefix("Bearer "))
+            && bool::from(bearer.as_bytes().ct_eq(expected_token.as_bytes()))
+        {
+            return next.run(req).await;
+        }
+        // Also allow Basic super-user / ACL-authorized user if provided.
+        if let Some(status) = verify_basic_admin(&broker, auth_header, is_sensitive) {
+            if status == StatusCode::OK {
+                return next.run(req).await;
+            }
+            return (
+                status,
+                Json(serde_json::json!({ "error": "admin authorization failed" })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer realm=\"rustkafka-admin\"")],
+            Json(serde_json::json!({ "error": "missing or invalid admin bearer token" })),
+        )
+            .into_response();
+    }
+
+    // 2. When broker security (SASL auth or ACLs) is enabled, require authenticated Basic
+    //    credentials authorized on Cluster (OP_ALTER for mutations/messages/config, OP_DESCRIBE otherwise).
+    if sec.auth != AuthMode::None || sec.acl_enabled {
+        match verify_basic_admin(&broker, auth_header, is_sensitive) {
+            Some(StatusCode::OK) => return next.run(req).await,
+            Some(StatusCode::FORBIDDEN) => {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "principal lacks cluster admin permission" })),
+                )
+                    .into_response();
+            }
+            _ => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Basic realm=\"rustkafka-admin\"")],
+                    Json(serde_json::json!({ "error": "admin authentication required when broker security is enabled" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    // 3. No auth configured: reject sensitive mutations/message/config reads if bound non-loopback.
+    if is_sensitive
+        && let Ok(bind_addr) = broker.config.http_addr.parse::<SocketAddr>()
+        && !bind_addr.ip().is_loopback()
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "sensitive admin HTTP routes require security.admin_http_token when http_addr is non-loopback"
+            })),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
+}
+
+fn verify_basic_admin(
+    broker: &BrokerInner,
+    auth_header: Option<&str>,
+    is_sensitive: bool,
+) -> Option<StatusCode> {
+    let b64 = auth_header?.strip_prefix("Basic ")?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let creds = String::from_utf8(decoded).ok()?;
+    let (user, pass) = creds.split_once(':')?;
+    let expected = broker.config.security.static_users.get(user)?;
+    if !bool::from(pass.as_bytes().ct_eq(expected.as_bytes())) {
+        return Some(StatusCode::UNAUTHORIZED);
+    }
+    let principal = format!("User:{user}");
+    let meta = broker.metadata_cache.load();
+    let op = if is_sensitive { OP_ALTER } else { OP_DESCRIBE };
+    let allowed = if broker.config.security.acl_enabled {
+        broker
+            .authorizer
+            .is_allowed(&principal, "*", RESOURCE_CLUSTER, "kafka-cluster", op, &meta.acls)
+    } else {
+        broker
+            .config
+            .security
+            .super_users
+            .iter()
+            .any(|s| s == &principal)
+    };
+    if allowed {
+        Some(StatusCode::OK)
+    } else {
+        Some(StatusCode::FORBIDDEN)
+    }
 }
 
 async fn dashboard_index() -> Html<&'static str> {
@@ -255,15 +388,37 @@ async fn healthz() -> Json<serde_json::Value> {
 
 async fn readyz(State(broker): State<Arc<BrokerInner>>) -> impl IntoResponse {
     let leader = broker.raft.current_leader_id().await;
-    if leader.is_some() {
+    let meta = broker.metadata_cache.load();
+    let self_fenced = meta
+        .brokers
+        .get(&broker.config.node_id)
+        .is_some_and(|b| b.fenced);
+    let storage_healthy = broker.storage.has_healthy_data_dir();
+    let offline_partitions = broker.storage.offline_partitions();
+    let ready =
+        leader.is_some() && !self_fenced && storage_healthy && offline_partitions.is_empty();
+
+    if ready {
         (
             StatusCode::OK,
-            Json(serde_json::json!({ "ready": true, "controller_leader": leader })),
+            Json(serde_json::json!({
+                "ready": true,
+                "controller_leader": leader,
+                "fenced": false,
+                "storage_healthy": true,
+                "offline_partitions": 0,
+            })),
         )
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({ "ready": false })),
+            Json(serde_json::json!({
+                "ready": false,
+                "controller_leader": leader,
+                "fenced": self_fenced,
+                "storage_healthy": storage_healthy,
+                "offline_partitions": offline_partitions.len(),
+            })),
         )
     }
 }
@@ -878,6 +1033,15 @@ async fn api_runtime_config(State(broker): State<Arc<BrokerInner>>) -> Json<serd
     if cfg.security.oauth_shared_secret.is_some() {
         cfg.security.oauth_shared_secret = Some("***".to_string());
     }
+    if cfg.security.admin_http_token.is_some() {
+        cfg.security.admin_http_token = Some("***".to_string());
+    }
+    if cfg.security.inter_broker_password.is_some() {
+        cfg.security.inter_broker_password = Some("***".to_string());
+    }
+    if cfg.security.cluster_auth_token.is_some() {
+        cfg.security.cluster_auth_token = Some("***".to_string());
+    }
     if cfg.tiered_storage.s3_secret_key.is_some() {
         cfg.tiered_storage.s3_secret_key = Some("***".to_string());
     }
@@ -1007,5 +1171,100 @@ mod tests {
 
         http.shutdown();
         broker.shutdown().await.unwrap();
+    }
+
+    async fn http_request_with_auth(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<&str>,
+    ) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let auth_hdr = auth
+            .map(|a| format!("Authorization: {a}\r\n"))
+            .unwrap_or_default();
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth_hdr}Connection: close\r\n\r\n"
+            ),
+        };
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    #[tokio::test]
+    async fn admin_http_enforces_token_auth_web_ui_boundary_and_redaction() {
+        // 1. Disabling Web UI without admin_http_token disables /api/v1/* while keeping probes
+        let mut cfg_no_ui = rk_config::Config::ephemeral();
+        cfg_no_ui.advanced.enable_web_ui = false;
+        let b1 = Broker::start(cfg_no_ui).await.unwrap();
+        let h1 = AdminHttpServer::start("127.0.0.1:0", Arc::clone(b1.inner()))
+            .await
+            .unwrap();
+        assert!(http_request(h1.addr(), "GET", "/readyz", None).await.contains("200 OK"));
+        assert!(http_request(h1.addr(), "GET", "/", None).await.contains("404"));
+        assert!(
+            http_request(
+                h1.addr(),
+                "POST",
+                "/api/v1/topics",
+                Some(r#"{"name":"blocked","num_partitions":1}"#),
+            )
+            .await
+            .contains("404")
+        );
+        h1.shutdown();
+        b1.shutdown().await.unwrap();
+
+        // 2. With admin_http_token configured, anonymous access is rejected with 401 and has no side effects
+        let mut cfg_tok = rk_config::Config::ephemeral();
+        cfg_tok.security.admin_http_token = Some("super-secret-admin-token".into());
+        let b2 = Broker::start(cfg_tok).await.unwrap();
+        let h2 = AdminHttpServer::start("127.0.0.1:0", Arc::clone(b2.inner()))
+            .await
+            .unwrap();
+
+        let unauth = http_request_with_auth(
+            h2.addr(),
+            "POST",
+            "/api/v1/topics",
+            None,
+            Some(r#"{"name":"should-not-exist","num_partitions":1}"#),
+        )
+        .await;
+        assert!(unauth.contains("401 Unauthorized"));
+        assert!(!b2.inner().metadata_cache.load().topics.contains_key("should-not-exist"));
+
+        let authed = http_request_with_auth(
+            h2.addr(),
+            "POST",
+            "/api/v1/topics",
+            Some("Bearer super-secret-admin-token"),
+            Some(r#"{"name":"authorized-topic","num_partitions":1}"#),
+        )
+        .await;
+        assert!(authed.contains("201 Created"));
+
+        let cfg_resp = http_request_with_auth(
+            h2.addr(),
+            "GET",
+            "/api/v1/config",
+            Some("Bearer super-secret-admin-token"),
+            None,
+        )
+        .await;
+        assert!(cfg_resp.contains("200 OK"));
+        assert!(!cfg_resp.contains("super-secret-admin-token"));
+        assert!(cfg_resp.contains("\"admin_http_token\":\"***\""));
+
+        h2.shutdown();
+        b2.shutdown().await.unwrap();
     }
 }

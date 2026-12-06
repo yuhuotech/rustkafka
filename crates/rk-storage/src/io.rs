@@ -66,6 +66,24 @@ pub trait StorageIo: Send + Sync + std::fmt::Debug {
     fn read_all(&self, path: &Path) -> RkResult<Vec<u8>>;
     fn file_len(&self, path: &Path) -> RkResult<u64>;
     fn sync_file(&self, path: &Path) -> RkResult<()>;
+    fn sync_dir(&self, path: &Path) -> RkResult<()> {
+        let _ = path;
+        Ok(())
+    }
+    fn write_atomic_durable(&self, path: &Path, data: &[u8]) -> RkResult<()> {
+        let mut tmp_name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        tmp_name.push(".tmp");
+        let tmp = path.with_file_name(tmp_name);
+        self.write_all_overwrite(&tmp, data)?;
+        self.rename(&tmp, path)?;
+        if let Some(parent) = path.parent() {
+            self.sync_dir(parent)?;
+        }
+        Ok(())
+    }
     fn truncate(&self, path: &Path, len: u64) -> RkResult<()>;
     fn rename(&self, from: &Path, to: &Path) -> RkResult<()>;
     fn remove_file(&self, path: &Path) -> RkResult<()>;
@@ -252,7 +270,7 @@ impl StorageIo for PosixIo {
             .truncate(true)
             .open(path)?;
         file.write_all(data)?;
-        file.sync_data()?;
+        file.sync_all()?;
         Ok(())
     }
 
@@ -352,6 +370,19 @@ impl StorageIo for PosixIo {
         }
         let file = OpenOptions::new().write(true).open(path)?;
         file.sync_data()?;
+        Ok(())
+    }
+
+    fn sync_dir(&self, path: &Path) -> RkResult<()> {
+        #[cfg(unix)]
+        {
+            let dir = File::open(path)?;
+            dir.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
         Ok(())
     }
 
@@ -499,6 +530,13 @@ impl StorageIo for FaultInjectingIo {
             return Err(RkError::Io(std::io::Error::other("injected fsync EIO")));
         }
         self.inner.sync_file(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> RkResult<()> {
+        if self.fail_sync.load(Ordering::SeqCst) {
+            return Err(RkError::Io(std::io::Error::other("injected dir fsync EIO")));
+        }
+        self.inner.sync_dir(path)
     }
 
     fn truncate(&self, path: &Path, len: u64) -> RkResult<()> {

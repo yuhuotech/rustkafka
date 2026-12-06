@@ -330,7 +330,7 @@
           </svg>
         </div>
         <span class="brand-title">RustKafka</span>
-        <span class="brand-ver" id="sb-ver">v0.1.4</span>
+        <span class="brand-ver" id="sb-ver">v0.1.5</span>
       </div>
 
       <div class="nav-section" data-i18n="nav_cluster">集群监控</div>
@@ -1094,7 +1094,7 @@
 
         document.getElementById('sb-dot').className = ov.under_replicated_partitions > 0 ? 'dot warn' : 'dot';
         document.getElementById('sb-health').textContent = ov.under_replicated_partitions > 0 ? 'DEGRADED (URP)' : 'HEALTHY';
-        document.getElementById('sb-ver').textContent = 'v' + (ov.version || '0.1.4');
+        document.getElementById('sb-ver').textContent = 'v' + (ov.version || '0.1.5');
         document.getElementById('sb-meta').textContent = `Node ${ov.node_id} · ${ov.mode} · ${ov.flush_policy}`;
         document.getElementById('sb-updated').textContent = (state.lang === 'zh' ? '更新于 ' : 'Updated ') + new Date().toLocaleTimeString();
         document.getElementById('cluster-id-short').textContent = (ov.cluster_id || '-').slice(0, 16);

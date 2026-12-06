@@ -19,10 +19,10 @@ pub use kerberos::{
 };
 pub use quota::QuotaEnforcer;
 pub use sasl::{
-    SaslMechanism, ScramServerSession, authenticate_oauthbearer, authenticate_plain,
-    build_scram_credential, build_scram_credential_from_salted,
+    SaslMechanism, ScramClientSession, ScramServerSession, authenticate_oauthbearer,
+    authenticate_plain, build_scram_credential, build_scram_credential_from_salted,
 };
-pub use tls::build_tls_acceptor;
+pub use tls::{build_tls_acceptor, build_tls_connector, resolve_tls_server_name};
 
 #[cfg(test)]
 mod tests {

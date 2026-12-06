@@ -58,6 +58,35 @@ impl LeaderReplicaState {
         }
     }
 
+    /// Synchronizes replica set & ISR changes (e.g. during 3-phase partition reassignment)
+    /// without resetting progress of existing followers.
+    pub fn sync_metadata(&mut self, part: &PartitionMetadata, now_ms: TimestampMs) {
+        self.replicas = part.replicas.clone();
+        self.isr = part.isr.iter().copied().collect();
+        for &r in &part.replicas {
+            if r != self.leader_id {
+                self.followers.entry(r).or_insert(FollowerProgress {
+                    broker_id: r,
+                    log_end_offset: 0,
+                    last_fetch_ms: now_ms,
+                    last_caught_up_ms: now_ms,
+                });
+            }
+        }
+        self.followers.retain(|id, _| part.replicas.contains(id));
+    }
+
+    /// Counts how many replicas (including the leader) have replicated up to at least `offset`.
+    pub fn replicated_count_at_least(&self, offset: Offset) -> usize {
+        let mut count = usize::from(self.leader_leo >= offset);
+        for f in self.followers.values() {
+            if f.log_end_offset >= offset {
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub fn update_leader_leo(&mut self, new_leo: Offset) -> Offset {
         self.leader_leo = new_leo;
         self.recompute_hw()

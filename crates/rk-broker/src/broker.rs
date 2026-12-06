@@ -9,32 +9,34 @@ use std::time::Duration;
 use bytes::{Buf, Bytes, BytesMut};
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use rk_common::{Clock, MemoryBudget, RkResult, SystemClock, TopicPartition};
+use rk_common::{Clock, MemoryBudget, NO_PRODUCER_ID, RkResult, SystemClock, TopicPartition};
 use rk_config::{AuthMode, Config, FlushPolicy, HardwareProfile, RunMode};
 use rk_coordinator::{
     GroupCoordinator, ProducerStateManager, ShareGroupCoordinator, TransactionCoordinator,
 };
 use rk_metadata::{
     BrokerInfo, ClusterMetadata, MetadataCache, MetadataCommand, RemoteSegmentMetadata,
+    ReplicatedAbortedTxn,
 };
 use rk_protocol::{
     FrameDecodeResult, decode_request_frame, encode_response_frame_vectored,
-    encode_unsupported_api_versions_response,
+    encode_unsupported_api_versions_response, parse_control_batch_is_commit, split_raw_batches,
 };
-use rk_raft::{ChaosNetworkController, ControllerRaftNode};
+use rk_raft::{ChaosNetworkController, ClusterTransportSecurity, ControllerRaftNode};
 use rk_replication::{LeaderReplicaState, plan_controlled_shutdown_transfers};
 use rk_security::{
     Authorizer, JwksValidator, KerberosAuthenticator, QuotaEnforcer, build_tls_acceptor,
+    build_tls_connector,
 };
 use rk_storage::{
-    PartitionLogConfig, PosixIo, RemoteStorageManager, StorageIo, StorageManager,
-    build_remote_storage,
+    AbortedTxn, PartitionLog, PartitionLogConfig, PosixIo, RemoteStorageManager, StorageIo,
+    StorageManager, build_remote_storage, prepare_compaction,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
 use crate::connection::ConnectionContext;
@@ -65,12 +67,130 @@ pub struct BrokerInner {
     pub quotas: QuotaEnforcer,
     pub metrics: Arc<BrokerMetrics>,
     pub tls_acceptor: Option<TlsAcceptor>,
+    pub tls_connector: Option<TlsConnector>,
     pub remote_storage: Option<Arc<dyn RemoteStorageManager>>,
     pub offsets_path: Option<PathBuf>,
     pub last_synced_meta_version: AtomicU64,
 }
 
 impl BrokerInner {
+    /// Rebuilds per-partition `ProducerStateManager`, `.txnindex`, and `LSO` by scanning
+    /// existing local segments on startup or after follower truncation.
+    pub fn rebuild_partition_producer_state(
+        &self,
+        tp: &TopicPartition,
+        log_arc: &Arc<RwLock<PartitionLog>>,
+    ) {
+        let mut psm = ProducerStateManager::new();
+        let mut aborted_to_record: Vec<AbortedTxn> = Vec::new();
+        let scan_res = {
+            let log = log_arc.read();
+            log.scan_all_batches(|hdr, raw| {
+                if hdr.producer_id == NO_PRODUCER_ID {
+                    return Ok(());
+                }
+                if hdr.is_control() {
+                    if let Some(is_commit) = parse_control_batch_is_commit(raw)? {
+                        let first_off = psm.complete_txn(hdr.producer_id);
+                        if !is_commit && let Some(first_offset) = first_off {
+                            aborted_to_record.push(AbortedTxn {
+                                producer_id: hdr.producer_id,
+                                first_offset,
+                                last_offset: hdr.base_offset,
+                                last_stable_offset: hdr.next_offset(),
+                            });
+                        }
+                    }
+                } else {
+                    psm.record_batch(
+                        hdr.producer_id,
+                        hdr.producer_epoch,
+                        hdr.base_sequence,
+                        hdr.base_offset,
+                        hdr.last_offset(),
+                        hdr.max_timestamp,
+                        hdr.is_transactional(),
+                    );
+                }
+                Ok(())
+            })
+        };
+        if let Err(err) = scan_res {
+            tracing::error!(
+                partition = %tp,
+                %err,
+                "failed to scan batches while rebuilding producer state"
+            );
+        }
+
+        let mut log = log_arc.write();
+        for ab in aborted_to_record {
+            if let Err(err) = log.record_aborted_txn(ab) {
+                tracing::error!(
+                    partition = %tp,
+                    %err,
+                    "failed to persist rebuilt aborted txn index entry"
+                );
+            }
+        }
+        let lso = psm.compute_lso(log.high_watermark());
+        log.set_last_stable_offset(lso);
+        self.producer_states.insert(tp.clone(), psm);
+    }
+
+    /// Rebuilds producer state & LSO across all partitions discovered on local disk.
+    pub fn recover_all_partition_producer_states(&self) {
+        for tp in self.storage.list_partitions() {
+            if let Some(log_arc) = self.storage.get_partition(&tp) {
+                self.rebuild_partition_producer_state(&tp, &log_arc);
+            }
+        }
+    }
+
+    /// Updates follower `ProducerStateManager`, `.txnindex`, and `LSO` when replicated batches
+    /// arrive so a promoted leader preserves exact idempotence and `read_committed` isolation.
+    pub fn apply_follower_batches_to_producer_state(
+        &self,
+        tp: &TopicPartition,
+        raw_payload: &Bytes,
+        log: &mut PartitionLog,
+    ) {
+        let Ok(batches) = split_raw_batches(raw_payload.clone()) else {
+            return;
+        };
+        let mut psm = self.producer_states.entry(tp.clone()).or_default();
+        for (hdr, frame) in &batches {
+            if hdr.producer_id == NO_PRODUCER_ID {
+                continue;
+            }
+            if hdr.is_control() {
+                if let Ok(Some(is_commit)) = parse_control_batch_is_commit(frame) {
+                    let first_off = psm.complete_txn(hdr.producer_id);
+                    if !is_commit && let Some(first_offset) = first_off {
+                        let _ = log.record_aborted_txn(AbortedTxn {
+                            producer_id: hdr.producer_id,
+                            first_offset,
+                            last_offset: hdr.base_offset,
+                            last_stable_offset: hdr.next_offset(),
+                        });
+                    }
+                }
+            } else {
+                psm.record_batch(
+                    hdr.producer_id,
+                    hdr.producer_epoch,
+                    hdr.base_sequence,
+                    hdr.base_offset,
+                    hdr.last_offset(),
+                    hdr.max_timestamp,
+                    hdr.is_transactional(),
+                );
+            }
+        }
+        let lso = psm.compute_lso(log.high_watermark());
+        log.set_last_stable_offset(lso);
+    }
+
     /// Synchronizes local group offsets & transaction state from the latest Raft `ClusterMetadata`
     /// whenever `metadata_version` advances. O(1) atomic fast-path when unchanged.
     pub fn sync_coordinators_if_needed(&self) {
@@ -110,9 +230,24 @@ impl BrokerInner {
         let now_ms = self.clock.now_ms();
         let mut recovered = 0usize;
         for (tid, plan) in plans {
-            crate::dispatcher::txn::execute_end_txn_plan(self, &tid, plan, coord_epoch, now_ms)
-                .await;
-            recovered += 1;
+            match crate::dispatcher::txn::execute_end_txn_plan(
+                self,
+                &tid,
+                plan,
+                coord_epoch,
+                now_ms,
+            )
+            .await
+            {
+                Ok(()) => recovered += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        transactional_id = %tid,
+                        %err,
+                        "pending transaction recovery incomplete; will retry on next tick"
+                    );
+                }
+            }
         }
         recovered
     }
@@ -121,10 +256,32 @@ impl BrokerInner {
             return;
         };
         let snapshot = self.group_coordinator.read().export_all_offsets();
-        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
+        match serde_json::to_vec(&snapshot) {
+            Ok(bytes) => {
+                let tmp = path.with_extension("json.tmp");
+                let res: std::io::Result<()> = (|| {
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&tmp)?;
+                    f.write_all(&bytes)?;
+                    f.sync_all()?;
+                    drop(f);
+                    std::fs::rename(&tmp, path)?;
+                    #[cfg(unix)]
+                    if let Some(parent) = path.parent() {
+                        std::fs::File::open(parent)?.sync_all()?;
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    tracing::warn!(path = %path.display(), %err, "failed to persist local offsets backup");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to serialize local offsets backup");
             }
         }
     }
@@ -193,6 +350,16 @@ impl BrokerInner {
                     max_timestamp: snap.max_timestamp,
                     size_bytes: snap.size_bytes,
                     object_key,
+                    aborted_txns: snap
+                        .aborted_txns
+                        .into_iter()
+                        .map(|a| ReplicatedAbortedTxn {
+                            producer_id: a.producer_id,
+                            first_offset: a.first_offset,
+                            last_offset: a.last_offset,
+                            last_stable_offset: a.last_stable_offset,
+                        })
+                        .collect(),
                 };
                 self.raft
                     .propose(MetadataCommand::AddRemoteSegment(rmeta))
@@ -324,6 +491,44 @@ impl Broker {
         } else {
             None
         };
+        let tls_connector = if config.security.tls {
+            Some(build_tls_connector(
+                config.security.ca_cert_path.as_deref(),
+                config.security.cert_path.as_deref(),
+                config.security.key_path.as_deref(),
+            )?)
+        } else {
+            None
+        };
+        let cluster_tls_enabled = config.security.tls || config.security.cluster_tls;
+        let cluster_security = if cluster_tls_enabled || config.security.cluster_auth_token.is_some() {
+            let (acceptor, connector) = if cluster_tls_enabled {
+                let cert = config.security.cert_path.as_ref().unwrap();
+                let key = config.security.key_path.as_ref().unwrap();
+                let acc = build_tls_acceptor(
+                    cert,
+                    key,
+                    config.security.ca_cert_path.as_deref(),
+                    config.security.require_client_cert,
+                )?;
+                let conn = build_tls_connector(
+                    config.security.ca_cert_path.as_deref(),
+                    config.security.cert_path.as_deref(),
+                    config.security.key_path.as_deref(),
+                )?;
+                (Some(acc), Some(conn))
+            } else {
+                (None, None)
+            };
+            ClusterTransportSecurity {
+                acceptor,
+                connector,
+                server_name_override: config.security.inter_broker_tls_server_name.clone(),
+                auth_token: config.security.cluster_auth_token.clone(),
+            }
+        } else {
+            ClusterTransportSecurity::default()
+        };
 
         let cluster_id = config
             .cluster_id
@@ -337,12 +542,13 @@ impl Broker {
             Some(data_dirs[0].join(format!("{}-0", rk_common::INTERNAL_CLUSTER_METADATA_TOPIC)))
         };
 
-        let raft = ControllerRaftNode::start_with_chaos(
+        let raft = ControllerRaftNode::start_with_security(
             config.node_id,
             &config.cluster_addr,
             raft_dir.as_deref(),
             Arc::clone(&metadata_cache),
             chaos.clone(),
+            cluster_security,
         )
         .await?;
         let cluster_addr = raft.local_rpc_addr();
@@ -448,12 +654,14 @@ impl Broker {
             raft,
             chaos,
             tls_acceptor,
+            tls_connector,
             remote_storage,
             offsets_path,
             last_synced_meta_version: AtomicU64::new(0),
             config,
         });
         inner.sync_coordinators_if_needed();
+        inner.recover_all_partition_producer_states();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -504,6 +712,7 @@ impl Broker {
                 maint_inner.config.advanced.flush_interval_ms.max(50),
             );
             let flush_in_flight = Arc::new(AtomicBool::new(false));
+            let compact_in_flight = Arc::new(AtomicBool::new(false));
             let mut ticks = 0u64;
             loop {
                 tokio::select! {
@@ -546,26 +755,78 @@ impl Broker {
                                 });
                             }
                         }
-                        // Every ~1 second compact sealed segments and recover any Prepare* txns on new Controller
+                        // Every ~1 second compact sealed segments off-lock and recover Prepare* txns
                         if ticks.is_multiple_of(10) {
                             let _ = maint_inner.recover_pending_transactions().await;
-                            let now_ms = maint_inner.clock.now_ms();
-                            let meta = maint_inner.metadata_cache.load();
-                            for tp in maint_inner.storage.list_partitions() {
-                                if let Some(tmeta) = meta.topics.get(&tp.topic)
-                                    && tmeta
-                                        .configs
-                                        .get("cleanup.policy")
-                                        .is_some_and(|v| v.contains("compact"))
-                                {
-                                    let del_ret = tmeta
-                                        .configs
-                                        .get("delete.retention.ms")
-                                        .and_then(|v| v.parse::<i64>().ok())
-                                        .unwrap_or(86_400_000);
-                                    if let Some(l) = maint_inner.storage.get_partition(&tp) {
-                                        let _ = l.write().compact(now_ms, del_ret);
+                            if compact_in_flight
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                let now_ms = maint_inner.clock.now_ms();
+                                let meta = maint_inner.metadata_cache.load();
+                                let mut jobs = Vec::new();
+                                for tp in maint_inner.storage.list_partitions() {
+                                    if let Some(tmeta) = meta.topics.get(&tp.topic)
+                                        && tmeta
+                                            .configs
+                                            .get("cleanup.policy")
+                                            .is_some_and(|v| {
+                                                v.split(',').any(|p| p.trim() == "compact")
+                                            })
+                                    {
+                                        let del_ret = tmeta
+                                            .configs
+                                            .get("delete.retention.ms")
+                                            .and_then(|v| v.parse::<i64>().ok())
+                                            .unwrap_or(86_400_000);
+                                        if let Some(l) = maint_inner.storage.get_partition(&tp) {
+                                            let snap = l.read().snapshot_sealed_for_compaction();
+                                            if let Some((io, inputs)) = snap {
+                                                jobs.push((tp, l, io, inputs, del_ret));
+                                            }
+                                        }
                                     }
+                                }
+                                if jobs.is_empty() {
+                                    compact_in_flight.store(false, Ordering::Release);
+                                } else {
+                                    let flag = Arc::clone(&compact_in_flight);
+                                    tokio::task::spawn_blocking(move || {
+                                        struct ResetFlag(Arc<AtomicBool>);
+                                        impl Drop for ResetFlag {
+                                            fn drop(&mut self) {
+                                                self.0.store(false, Ordering::Release);
+                                            }
+                                        }
+                                        let _guard = ResetFlag(flag);
+                                        for (tp, log_arc, io, inputs, del_ret) in jobs {
+                                            match prepare_compaction(
+                                                &inputs,
+                                                now_ms,
+                                                del_ret,
+                                                io.as_ref(),
+                                            ) {
+                                                Ok(staged) => {
+                                                    if let Err(err) =
+                                                        log_arc.write().apply_staged_compaction(staged)
+                                                    {
+                                                        tracing::error!(
+                                                            partition = %tp,
+                                                            %err,
+                                                            "failed to apply compacted segments"
+                                                        );
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    tracing::error!(
+                                                        partition = %tp,
+                                                        %err,
+                                                        "log compaction staging failed; existing segments preserved"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -578,28 +839,50 @@ impl Broker {
                         {
                             tracing::warn!("tiered storage cycle failed: {err}");
                         }
-                        // Every ~5 seconds check expired classic group members & retention
+                        // Every ~5 seconds check expired classic group members & topic-aware retention
                         if ticks.is_multiple_of(50) {
                             let now_ms = maint_inner.clock.now_ms();
                             maint_inner.group_coordinator.write().expire_timed_out_members(now_ms);
                             let meta = maint_inner.metadata_cache.load();
-                            if let (Ok(ret_ms), Ok(ret_bytes)) = (
-                                maint_inner.config.retention_ms(),
-                                maint_inner.config.retention_bytes(),
-                            ) {
-                                for tp in maint_inner.storage.list_partitions() {
-                                    let is_tiered = maint_inner.remote_storage.is_some()
-                                        && meta
-                                            .topics
-                                            .get(&tp.topic)
-                                            .and_then(|t| t.configs.get("remote.storage.enable"))
-                                            .map(String::as_str)
-                                            != Some("false");
-                                    if !is_tiered
-                                        && let Some(l) = maint_inner.storage.get_partition(&tp)
-                                    {
-                                        let _ = l.write().enforce_retention(ret_ms, ret_bytes, now_ms);
-                                    }
+                            let global_ret_ms = maint_inner.config.retention_ms().unwrap_or(-1);
+                            let global_ret_bytes = maint_inner.config.retention_bytes().unwrap_or(-1);
+                            for tp in maint_inner.storage.list_partitions() {
+                                let tmeta = meta.topics.get(&tp.topic);
+                                let cleanup_policy = tmeta
+                                    .and_then(|t| t.configs.get("cleanup.policy"))
+                                    .map(String::as_str)
+                                    .unwrap_or("delete");
+                                if !cleanup_policy
+                                    .split(',')
+                                    .any(|p| p.trim() == "delete")
+                                {
+                                    continue;
+                                }
+                                let is_tiered = maint_inner.remote_storage.is_some()
+                                    && tmeta
+                                        .and_then(|t| t.configs.get("remote.storage.enable"))
+                                        .map(String::as_str)
+                                        != Some("false");
+                                if is_tiered {
+                                    continue;
+                                }
+                                let ret_ms = tmeta
+                                    .and_then(|t| t.configs.get("retention.ms"))
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .unwrap_or(global_ret_ms);
+                                let ret_bytes = tmeta
+                                    .and_then(|t| t.configs.get("retention.bytes"))
+                                    .and_then(|v| v.parse::<i64>().ok())
+                                    .unwrap_or(global_ret_bytes);
+                                if let Some(l) = maint_inner.storage.get_partition(&tp)
+                                    && let Err(err) =
+                                        l.write().enforce_retention(ret_ms, ret_bytes, now_ms)
+                                {
+                                    tracing::warn!(
+                                        partition = %tp,
+                                        %err,
+                                        "retention enforcement failed"
+                                    );
                                 }
                             }
                         }

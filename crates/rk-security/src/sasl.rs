@@ -73,6 +73,84 @@ pub fn authenticate_plain(payload: &[u8], users: &HashMap<String, String>) -> Rk
     Ok(format!("User:{user}"))
 }
 
+/// Minimal RFC 5802 SCRAM-SHA-256 client exchange for inter-broker SASL authentication.
+#[derive(Debug, Clone)]
+pub struct ScramClientSession {
+    password: String,
+    client_nonce: String,
+    client_first_bare: String,
+}
+
+impl ScramClientSession {
+    pub fn start(username: &str, password: &str) -> (Self, Vec<u8>) {
+        let mut nonce_bytes = [0u8; 18];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let client_nonce = B64.encode(nonce_bytes);
+        let client_first_bare = format!("n={username},r={client_nonce}");
+        let msg = format!("n,,{client_first_bare}");
+        (
+            Self {
+                password: password.to_string(),
+                client_nonce,
+                client_first_bare,
+            },
+            msg.into_bytes(),
+        )
+    }
+
+    pub fn respond_to_server_first(&self, server_first_bytes: &[u8]) -> RkResult<Vec<u8>> {
+        let server_first = std::str::from_utf8(server_first_bytes).map_err(|_| {
+            RkError::kafka(
+                ErrorCode::SaslAuthenticationFailed,
+                "invalid UTF-8 in SCRAM server-first",
+            )
+        })?;
+        let mut combined_nonce = None;
+        let mut salt_b64 = None;
+        let mut iterations = None;
+        for part in server_first.split(',') {
+            if let Some(r) = part.strip_prefix("r=") {
+                combined_nonce = Some(r);
+            } else if let Some(s) = part.strip_prefix("s=") {
+                salt_b64 = Some(s);
+            } else if let Some(i) = part.strip_prefix("i=") {
+                iterations = i.parse::<u32>().ok();
+            }
+        }
+        let (combined_nonce, salt_b64, iterations) =
+            match (combined_nonce, salt_b64, iterations) {
+                (Some(r), Some(s), Some(i)) if r.starts_with(&self.client_nonce) && i > 0 => {
+                    (r, s, i)
+                }
+                _ => {
+                    return Err(RkError::kafka(
+                        ErrorCode::SaslAuthenticationFailed,
+                        "malformed SCRAM server-first challenge",
+                    ));
+                }
+            };
+        let salt = B64.decode(salt_b64).map_err(|_| {
+            RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid SCRAM salt")
+        })?;
+        let mut salted = [0u8; 32];
+        pbkdf2_hmac::<Sha256>(self.password.as_bytes(), &salt, iterations, &mut salted);
+        let client_key = hmac_sha256(&salted, b"Client Key");
+        let stored_key = Sha256::digest(&client_key);
+        let client_final_no_proof = format!("c=biws,r={combined_nonce}");
+        let auth_msg = format!(
+            "{},{server_first},{client_final_no_proof}",
+            self.client_first_bare
+        );
+        let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
+        let proof: Vec<u8> = client_key
+            .iter()
+            .zip(client_sig.iter())
+            .map(|(a, b)| a ^ b)
+            .collect();
+        Ok(format!("{client_final_no_proof},p={}", B64.encode(proof)).into_bytes())
+    }
+}
+
 /// Generates a RFC 5802/7677 SCRAM-SHA-256 or SCRAM-SHA-512 credential record from plaintext password.
 pub fn build_scram_credential(
     password: &str,

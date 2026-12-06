@@ -31,7 +31,7 @@ use rk_protocol::messages::metadata_response::{
     MetadataResponse, MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
 };
 use rk_protocol::{ApiKey, DecodedRequest, RequestBody, ResponseBody};
-use rk_security::{OP_DESCRIBE, RESOURCE_TOPIC};
+use rk_security::{OP_CREATE, OP_DESCRIBE, RESOURCE_CLUSTER, RESOURCE_TOPIC};
 use uuid::Uuid;
 
 use crate::broker::BrokerInner;
@@ -94,6 +94,7 @@ pub const SUPPORTED_APIS: &[ApiKey] = &[
     ApiKey::ConsumerGroupHeartbeat,
     ApiKey::ConsumerGroupDescribe,
     ApiKey::DescribeTopicPartitions,
+    ApiKey::ListClientMetricsResources,
     ApiKey::ShareGroupHeartbeat,
     ApiKey::ShareGroupDescribe,
     ApiKey::ShareFetch,
@@ -153,16 +154,16 @@ pub async fn dispatch_request(
             handle_metadata(inner, conn, m).await,
         ))),
         RequestBody::DescribeCluster(_) => Ok(Some(ResponseBody::DescribeCluster(
-            handle_describe_cluster(inner).await,
+            handle_describe_cluster(inner, conn).await,
         ))),
         RequestBody::DescribeQuorum(_) => Ok(Some(ResponseBody::DescribeQuorum(
-            handle_describe_quorum(inner).await,
+            handle_describe_quorum(inner, conn).await,
         ))),
         RequestBody::DescribeLogDirs(r) => Ok(Some(ResponseBody::DescribeLogDirs(
-            handle_describe_log_dirs(inner, r),
+            handle_describe_log_dirs(inner, conn, r),
         ))),
         RequestBody::DescribeTopicPartitions(r) => Ok(Some(ResponseBody::DescribeTopicPartitions(
-            handle_describe_topic_partitions(inner, r),
+            handle_describe_topic_partitions(inner, conn, r),
         ))),
 
         // Data Plane
@@ -175,13 +176,13 @@ pub async fn dispatch_request(
             )))
         }
         RequestBody::ListOffsets(l) => Ok(Some(ResponseBody::ListOffsets(
-            data::handle_list_offsets(inner, l),
+            data::handle_list_offsets(inner, conn, l),
         ))),
         RequestBody::OffsetForLeaderEpoch(o) => Ok(Some(ResponseBody::OffsetForLeaderEpoch(
-            data::handle_offset_for_leader_epoch(inner, o),
+            data::handle_offset_for_leader_epoch(inner, conn, o),
         ))),
         RequestBody::DeleteRecords(d) => Ok(Some(ResponseBody::DeleteRecords(
-            data::handle_delete_records(inner, d),
+            data::handle_delete_records(inner, conn, d),
         ))),
 
         // Consumer Groups (Classic + KIP-848)
@@ -192,78 +193,78 @@ pub async fn dispatch_request(
             groups::handle_join_group(inner, conn, client_id.as_deref(), api_version, r).await,
         ))),
         RequestBody::SyncGroup(r) => Ok(Some(ResponseBody::SyncGroup(
-            groups::handle_sync_group(inner, r).await,
+            groups::handle_sync_group(inner, conn, r).await,
         ))),
         RequestBody::Heartbeat(r) => Ok(Some(ResponseBody::Heartbeat(
-            groups::handle_heartbeat(inner, r),
+            groups::handle_heartbeat(inner, conn, r),
         ))),
         RequestBody::LeaveGroup(r) => Ok(Some(ResponseBody::LeaveGroup(
-            groups::handle_leave_group(inner, r),
+            groups::handle_leave_group(inner, conn, r),
         ))),
         RequestBody::OffsetCommit(r) => Ok(Some(ResponseBody::OffsetCommit(
-            groups::handle_offset_commit(inner, r).await,
+            groups::handle_offset_commit(inner, conn, r).await,
         ))),
         RequestBody::OffsetFetch(r) => Ok(Some(ResponseBody::OffsetFetch(
-            groups::handle_offset_fetch(inner, api_version, r),
+            groups::handle_offset_fetch(inner, conn, api_version, r),
         ))),
         RequestBody::OffsetDelete(r) => Ok(Some(ResponseBody::OffsetDelete(
-            groups::handle_offset_delete(inner, r).await,
+            groups::handle_offset_delete(inner, conn, r).await,
         ))),
         RequestBody::ListGroups(r) => Ok(Some(ResponseBody::ListGroups(
-            groups::handle_list_groups(inner, r),
+            groups::handle_list_groups(inner, conn, r),
         ))),
         RequestBody::DescribeGroups(r) => Ok(Some(ResponseBody::DescribeGroups(
-            groups::handle_describe_groups(inner, r),
+            groups::handle_describe_groups(inner, conn, r),
         ))),
         RequestBody::DeleteGroups(r) => Ok(Some(ResponseBody::DeleteGroups(
-            groups::handle_delete_groups(inner, r).await,
+            groups::handle_delete_groups(inner, conn, r).await,
         ))),
         RequestBody::ConsumerGroupHeartbeat(r) => Ok(Some(ResponseBody::ConsumerGroupHeartbeat(
             groups::handle_kip848_heartbeat(inner, conn, client_id.as_deref(), r),
         ))),
         RequestBody::ConsumerGroupDescribe(r) => Ok(Some(ResponseBody::ConsumerGroupDescribe(
-            groups::handle_kip848_describe(inner, r),
+            groups::handle_kip848_describe(inner, conn, r),
         ))),
         RequestBody::ShareGroupHeartbeat(r) => Ok(Some(ResponseBody::ShareGroupHeartbeat(
             share::handle_share_group_heartbeat(inner, conn, client_id.as_deref(), r),
         ))),
         RequestBody::ShareGroupDescribe(r) => Ok(Some(ResponseBody::ShareGroupDescribe(
-            share::handle_share_group_describe(inner, r),
+            share::handle_share_group_describe(inner, conn, r),
         ))),
         RequestBody::ShareFetch(r) => Ok(Some(ResponseBody::ShareFetch(
             share::handle_share_fetch(inner, conn, api_version, r).await,
         ))),
         RequestBody::ShareAcknowledge(r) => Ok(Some(ResponseBody::ShareAcknowledge(
-            share::handle_share_acknowledge(inner, r),
+            share::handle_share_acknowledge(inner, conn, r),
         ))),
 
         // Transactions & Idempotency (EOS)
         RequestBody::InitProducerId(r) => Ok(Some(ResponseBody::InitProducerId(
-            txn::handle_init_producer_id(inner, r).await,
+            txn::handle_init_producer_id(inner, conn, r).await,
         ))),
         RequestBody::AddPartitionsToTxn(r) => Ok(Some(ResponseBody::AddPartitionsToTxn(
-            txn::handle_add_partitions_to_txn(inner, api_version, r).await,
+            txn::handle_add_partitions_to_txn(inner, conn, api_version, r).await,
         ))),
         RequestBody::AddOffsetsToTxn(r) => Ok(Some(ResponseBody::AddOffsetsToTxn(
-            txn::handle_add_offsets_to_txn(inner, api_version, r).await,
+            txn::handle_add_offsets_to_txn(inner, conn, api_version, r).await,
         ))),
         RequestBody::TxnOffsetCommit(r) => Ok(Some(ResponseBody::TxnOffsetCommit(
-            txn::handle_txn_offset_commit(inner, r).await,
+            txn::handle_txn_offset_commit(inner, conn, r).await,
         ))),
         RequestBody::EndTxn(r) => Ok(Some(ResponseBody::EndTxn(
-            txn::handle_end_txn(inner, api_version, r).await,
+            txn::handle_end_txn(inner, conn, api_version, r).await,
         ))),
         RequestBody::WriteTxnMarkers(r) => Ok(Some(ResponseBody::WriteTxnMarkers(
-            txn::handle_write_txn_markers(inner, r),
+            txn::handle_write_txn_markers(inner, conn, r),
         ))),
         RequestBody::DescribeTransactions(r) => Ok(Some(ResponseBody::DescribeTransactions(
-            txn::handle_describe_transactions(inner, r),
+            txn::handle_describe_transactions(inner, conn, r),
         ))),
         RequestBody::ListTransactions(r) => Ok(Some(ResponseBody::ListTransactions(
-            txn::handle_list_transactions(inner, r),
+            txn::handle_list_transactions(inner, conn, r),
         ))),
         RequestBody::DescribeProducers(r) => Ok(Some(ResponseBody::DescribeProducers(
-            txn::handle_describe_producers(inner, r),
+            txn::handle_describe_producers(inner, conn, r),
         ))),
 
         // Admin, Configs, Security, ACLs, Quotas, SCRAM, Tokens
@@ -274,30 +275,30 @@ pub async fn dispatch_request(
             admin::handle_delete_topics(inner, conn, r).await,
         ))),
         RequestBody::CreatePartitions(r) => Ok(Some(ResponseBody::CreatePartitions(
-            admin::handle_create_partitions(inner, r).await,
+            admin::handle_create_partitions(inner, conn, r).await,
         ))),
         RequestBody::DescribeConfigs(r) => Ok(Some(ResponseBody::DescribeConfigs(
-            admin::handle_describe_configs(inner, r),
+            admin::handle_describe_configs(inner, conn, r),
         ))),
         RequestBody::AlterConfigs(r) => Ok(Some(ResponseBody::AlterConfigs(
-            admin::handle_alter_configs(inner, r).await,
+            admin::handle_alter_configs(inner, conn, r).await,
         ))),
         RequestBody::IncrementalAlterConfigs(r) => Ok(Some(
             ResponseBody::IncrementalAlterConfigs(
-                admin::handle_incremental_alter_configs(inner, r).await,
+                admin::handle_incremental_alter_configs(inner, conn, r).await,
             ),
         )),
         RequestBody::ElectLeaders(r) => Ok(Some(ResponseBody::ElectLeaders(
-            admin::handle_elect_leaders(inner, r).await,
+            admin::handle_elect_leaders(inner, conn, r).await,
         ))),
         RequestBody::AlterPartitionReassignments(r) => Ok(Some(
             ResponseBody::AlterPartitionReassignments(
-                admin::handle_alter_partition_reassignments(inner, r).await,
+                admin::handle_alter_partition_reassignments(inner, conn, r).await,
             ),
         )),
         RequestBody::ListPartitionReassignments(_) => Ok(Some(
             ResponseBody::ListPartitionReassignments(
-                admin::handle_list_partition_reassignments(inner),
+                admin::handle_list_partition_reassignments(inner, conn),
             ),
         )),
         RequestBody::SaslHandshake(r) => Ok(Some(ResponseBody::SaslHandshake(
@@ -307,38 +308,47 @@ pub async fn dispatch_request(
             admin::handle_sasl_authenticate(inner, conn, r).await,
         ))),
         RequestBody::DescribeAcls(r) => Ok(Some(ResponseBody::DescribeAcls(
-            admin::handle_describe_acls(inner, r),
+            admin::handle_describe_acls(inner, conn, r),
         ))),
         RequestBody::CreateAcls(r) => Ok(Some(ResponseBody::CreateAcls(
-            admin::handle_create_acls(inner, r).await,
+            admin::handle_create_acls(inner, conn, r).await,
         ))),
         RequestBody::DeleteAcls(r) => Ok(Some(ResponseBody::DeleteAcls(
-            admin::handle_delete_acls(inner, r).await,
+            admin::handle_delete_acls(inner, conn, r).await,
         ))),
         RequestBody::DescribeClientQuotas(r) => Ok(Some(ResponseBody::DescribeClientQuotas(
-            admin::handle_describe_client_quotas(inner, r),
+            admin::handle_describe_client_quotas(inner, conn, r),
         ))),
         RequestBody::AlterClientQuotas(r) => Ok(Some(ResponseBody::AlterClientQuotas(
-            admin::handle_alter_client_quotas(inner, r).await,
+            admin::handle_alter_client_quotas(inner, conn, r).await,
         ))),
         RequestBody::DescribeUserScramCredentials(r) => Ok(Some(
-            ResponseBody::DescribeUserScramCredentials(admin::handle_describe_scram(inner, r)),
+            ResponseBody::DescribeUserScramCredentials(admin::handle_describe_scram(
+                inner, conn, r,
+            )),
         )),
         RequestBody::AlterUserScramCredentials(r) => Ok(Some(
-            ResponseBody::AlterUserScramCredentials(admin::handle_alter_scram(inner, r).await),
+            ResponseBody::AlterUserScramCredentials(
+                admin::handle_alter_scram(inner, conn, r).await,
+            ),
         )),
         RequestBody::CreateDelegationToken(r) => Ok(Some(ResponseBody::CreateDelegationToken(
             admin::handle_create_delegation_token(inner, conn, r).await,
         ))),
         RequestBody::RenewDelegationToken(r) => Ok(Some(ResponseBody::RenewDelegationToken(
-            admin::handle_renew_delegation_token(inner, r).await,
+            admin::handle_renew_delegation_token(inner, conn, r).await,
         ))),
         RequestBody::ExpireDelegationToken(r) => Ok(Some(ResponseBody::ExpireDelegationToken(
-            admin::handle_expire_delegation_token(inner, r).await,
+            admin::handle_expire_delegation_token(inner, conn, r).await,
         ))),
         RequestBody::DescribeDelegationToken(r) => Ok(Some(ResponseBody::DescribeDelegationToken(
-            admin::handle_describe_delegation_token(inner, r),
+            admin::handle_describe_delegation_token(inner, conn, r),
         ))),
+        RequestBody::ListClientMetricsResources(_) => Ok(Some(
+            ResponseBody::ListClientMetricsResources(
+                admin::handle_list_client_metrics_resources(inner, conn),
+            ),
+        )),
         other => Err(rk_common::RkError::kafka(
             ErrorCode::UnsupportedVersion,
             format!("API {:?} not enabled on broker", other.api_key()),
@@ -368,6 +378,14 @@ async fn handle_metadata(
         && let Some(topics) = &req.topics
     {
         let meta = inner.metadata_cache.load();
+        let cluster_create_ok = inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_CLUSTER,
+            "kafka-cluster",
+            OP_CREATE,
+            &meta.acls,
+        );
         let active_count = meta.active_brokers().len().max(1) as i16;
         let rf = inner.config.defaults.replication_factor.min(active_count);
         for t in topics {
@@ -375,6 +393,18 @@ async fn handle_metadata(
                 && !name.is_empty()
                 && !meta.topics.contains_key(name)
             {
+                let topic_create_ok = cluster_create_ok
+                    || inner.authorizer.is_allowed(
+                        &conn.principal,
+                        &conn.peer_host,
+                        RESOURCE_TOPIC,
+                        name,
+                        OP_CREATE,
+                        &meta.acls,
+                    );
+                if !topic_create_ok {
+                    continue;
+                }
                 let _ = inner
                     .raft
                     .propose(MetadataCommand::CreateTopic {
@@ -505,8 +535,25 @@ async fn handle_metadata(
     }
 }
 
-async fn handle_describe_cluster(inner: &Arc<BrokerInner>) -> DescribeClusterResponse {
+async fn handle_describe_cluster(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+) -> DescribeClusterResponse {
     let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE,
+        &meta.acls,
+    ) {
+        return DescribeClusterResponse {
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to describe cluster".into()),
+            ..Default::default()
+        };
+    }
     let controller_id = inner
         .raft
         .current_leader_id()
@@ -535,22 +582,35 @@ async fn handle_describe_cluster(inner: &Arc<BrokerInner>) -> DescribeClusterRes
     }
 }
 
-async fn handle_describe_quorum(inner: &Arc<BrokerInner>) -> DescribeQuorumResponse {
+async fn handle_describe_quorum(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+) -> DescribeQuorumResponse {
     let meta = inner.metadata_cache.load();
-    let leader_id = inner
-        .raft
-        .current_leader_id()
-        .await
-        .unwrap_or(meta.controller_id);
-    let voters: Vec<QuorumReplica> = inner
-        .raft
-        .voter_ids()
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE,
+        &meta.acls,
+    ) {
+        return DescribeQuorumResponse {
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            error_message: Some("not authorized to describe quorum".into()),
+            ..Default::default()
+        };
+    }
+    let status = inner.raft.quorum_status();
+    let leader_id = status.leader_id.unwrap_or(meta.controller_id);
+    let voters: Vec<QuorumReplica> = status
+        .voters
         .into_iter()
-        .map(|id| QuorumReplica {
-            replica_id: id,
-            log_end_offset: meta.metadata_version as i64,
-            last_fetch_timestamp: inner.clock.now_ms(),
-            last_caught_up_timestamp: inner.clock.now_ms(),
+        .map(|v| QuorumReplica {
+            replica_id: v.node_id,
+            log_end_offset: v.log_end_offset,
+            last_fetch_timestamp: v.last_fetch_timestamp_ms,
+            last_caught_up_timestamp: v.last_caught_up_timestamp_ms,
             ..Default::default()
         })
         .collect();
@@ -577,8 +637,8 @@ async fn handle_describe_quorum(inner: &Arc<BrokerInner>) -> DescribeQuorumRespo
                 partition_index: 0,
                 error_code: ErrorCode::None.code(),
                 leader_id,
-                leader_epoch: 1,
-                high_watermark: meta.metadata_version as i64,
+                leader_epoch: status.leader_epoch,
+                high_watermark: status.high_watermark,
                 current_voters: voters,
                 observers: Vec::new(),
                 ..Default::default()
@@ -592,8 +652,23 @@ async fn handle_describe_quorum(inner: &Arc<BrokerInner>) -> DescribeQuorumRespo
 
 fn handle_describe_log_dirs(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: rk_protocol::messages::describe_log_dirs_request::DescribeLogDirsRequest,
 ) -> DescribeLogDirsResponse {
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_DESCRIBE,
+        &meta.acls,
+    ) {
+        return DescribeLogDirsResponse {
+            error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+            ..Default::default()
+        };
+    }
     let all_tps = inner.storage.list_partitions();
     let mut by_topic: BTreeMap<String, Vec<DescribeLogDirsPartition>> = BTreeMap::new();
     for tp in all_tps {
@@ -653,6 +728,7 @@ fn handle_describe_log_dirs(
 
 fn handle_describe_topic_partitions(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeTopicPartitionsRequest,
 ) -> DescribeTopicPartitionsResponse {
     let meta = inner.metadata_cache.load();
@@ -664,6 +740,21 @@ fn handle_describe_topic_partitions(
 
     let mut topics = Vec::with_capacity(names.len());
     for name in names {
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &name,
+            OP_DESCRIBE,
+            &meta.acls,
+        ) {
+            topics.push(DescribeTopicPartitionsResponseTopic {
+                error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                name: Some(name),
+                ..Default::default()
+            });
+            continue;
+        }
         if let Some(tmeta) = meta.topics.get(&name) {
             let partitions = tmeta
                 .partitions

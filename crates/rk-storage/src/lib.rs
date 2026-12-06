@@ -7,7 +7,10 @@ pub mod manager;
 pub mod segment;
 pub mod tiered;
 
-pub use compaction::CompactionStats;
+pub use compaction::{
+    CompactionStats, SealedSegmentCompactInput, StagedCompactedSegment, StagedCompaction,
+    prepare_compaction,
+};
 pub use hot_tail::{GlobalHotTailBudget, HotTailRing};
 pub use index::{AbortedTxn, EpochEntry, LeaderEpochIndex, OffsetIndex, TimeIndex, TxnIndex};
 pub use io::{FaultInjectingIo, FileSlice, PosixIo, StorageIo};
@@ -317,5 +320,151 @@ mod tests {
         assert!(auth.starts_with(
             "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261205/us-east-1/s3/aws4_request"
         ));
+    }
+
+    #[test]
+    fn log_start_offset_persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 1024 * 1024,
+            hot_tail_cache_bytes: 0,
+            flush_policy: FlushPolicy::StrictSync,
+            log_append_time: false,
+            ..Default::default()
+        };
+        {
+            let mut log = PartitionLog::open(dir.path(), cfg.clone(), Arc::new(PosixIo::new())).unwrap();
+            for i in 0..5 {
+                let batch = make_batch(1000 + i * 100, &[(b"k", Some(b"val"))]);
+                log.append_raw(batch, 1, 1000 + i * 100, true).unwrap();
+            }
+            assert_eq!(log.delete_records_before(3).unwrap(), 3);
+            assert_eq!(log.log_start_offset(), 3);
+            log.flush().unwrap();
+        }
+        // Reopen on the same active segment: logical start MUST remain 3
+        let reopened =
+            PartitionLog::open_with_clean_flag(dir.path(), cfg, Arc::new(PosixIo::new()), true)
+                .unwrap();
+        assert_eq!(reopened.log_start_offset(), 3);
+        assert_eq!(reopened.log_end_offset(), 5);
+        assert!(reopened.read(0, 4096, false, false).is_err());
+        let ok = reopened.read(3, 4096, false, false).unwrap();
+        assert_eq!(ok.batches.len(), 2);
+        assert_eq!(ok.batches[0].0.base_offset, 3);
+    }
+
+    #[test]
+    fn compaction_io_failure_preserves_segments_and_skips_aborted_txns() {
+        let dir = tempfile::tempdir().unwrap();
+        let fio = Arc::new(FaultInjectingIo::new());
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 120,
+            hot_tail_cache_bytes: 0,
+            flush_policy: FlushPolicy::Periodic,
+            log_append_time: false,
+            ..Default::default()
+        };
+        let mut log = PartitionLog::open(dir.path(), cfg, fio.clone()).unwrap();
+        log.append_raw(make_batch(1000, &[(b"k1", Some(b"committed-val-pad"))]), 1, 1000, true)
+            .unwrap();
+        // Write an aborted transactional batch overwriting k1 in a sealed segment
+        let mut ab_builder = RecordBatchBuilder::new(0, 2000);
+        ab_builder.producer_id = 77;
+        ab_builder.producer_epoch = 0;
+        ab_builder.base_sequence = 0;
+        ab_builder.is_transactional = true;
+        ab_builder.push_record(
+            Some(Bytes::from_static(b"k1")),
+            Some(Bytes::from_static(b"aborted-val-padding")),
+        );
+        let ar = log
+            .append_raw(ab_builder.build().unwrap(), 1, 2000, true)
+            .unwrap();
+        log.record_aborted_txn(AbortedTxn {
+            producer_id: 77,
+            first_offset: ar.base_offset,
+            last_offset: ar.base_offset,
+            last_stable_offset: ar.next_offset,
+        })
+        .unwrap();
+        log.append_raw(make_batch(3000, &[(b"k2", Some(b"active-segment-pad"))]), 1, 3000, true)
+            .unwrap();
+        let seg_count_before = log.segment_count();
+        assert!(seg_count_before >= 2);
+
+        // Inject write failure during compaction -> error returned, ALL segments intact
+        fio.set_fail_writes(true);
+        assert!(log.compact(5000, 1000).is_err());
+        fio.set_fail_writes(false);
+        assert_eq!(log.segment_count(), seg_count_before);
+        // Active segment still writable and readable
+        log.append_raw(make_batch(4000, &[(b"k3", Some(b"after-err"))]), 1, 4000, true)
+            .unwrap();
+
+        // Now run compaction cleanly -> committed k1 preserved, aborted k1 skipped
+        log.compact(5000, 1000).unwrap();
+        let fetched = log.read(0, 4096, false, false).unwrap();
+        let (_, recs) = decode_batch_records(&fetched.batches[0].1).unwrap();
+        assert_eq!(recs[0].value.as_deref(), Some(b"committed-val-pad".as_slice()));
+    }
+
+    #[test]
+    fn sealed_segment_corruption_fails_and_quarantines_without_truncation() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = PartitionLogConfig {
+            segment_size_bytes: 120,
+            hot_tail_cache_bytes: 0,
+            flush_policy: FlushPolicy::StrictSync,
+            log_append_time: false,
+            ..Default::default()
+        };
+        let mgr = StorageManager::open(vec![root.path().to_path_buf()], cfg.clone()).unwrap();
+        let tp_bad = TopicPartition::new("corrupt-topic", 0);
+        let tp_good = TopicPartition::new("healthy-topic", 0);
+        {
+            let p_bad = mgr.get_or_create_partition(&tp_bad).unwrap();
+            let mut l = p_bad.write();
+            for i in 0..4 {
+                l.append_raw(
+                    make_batch(1000 + i * 100, &[(b"k", Some(b"payload-0123456789abcdef"))]),
+                    1,
+                    1000 + i * 100,
+                    true,
+                )
+                .unwrap();
+            }
+            assert!(l.segment_count() >= 2);
+            let p_good = mgr.get_or_create_partition(&tp_good).unwrap();
+            p_good
+                .write()
+                .append_raw(make_batch(1000, &[(b"g", Some(b"ok"))]), 1, 1000, true)
+                .unwrap();
+        }
+        mgr.flush_all_and_mark_clean_shutdown().unwrap();
+        drop(mgr);
+
+        // Flip a byte inside the first (sealed) segment of corrupt-topic-0
+        let sealed_path = root.path().join("corrupt-topic-0").join("00000000000000000000.log");
+        let mut raw = std::fs::read(&sealed_path).unwrap();
+        let orig_len = raw.len();
+        raw[orig_len - 1] ^= 0xFF;
+        std::fs::write(&sealed_path, &raw).unwrap();
+
+        // Direct PartitionLog::open MUST return CorruptData and NOT truncate sealed segment
+        let err = PartitionLog::open(
+            root.path().join("corrupt-topic-0"),
+            cfg.clone(),
+            Arc::new(PosixIo::new()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, rk_common::RkError::CorruptData(_)));
+        assert_eq!(std::fs::metadata(&sealed_path).unwrap().len() as usize, orig_len);
+
+        // StorageManager quarantines the corrupt partition offline while keeping healthy partitions
+        let mgr2 = StorageManager::open(vec![root.path().to_path_buf()], cfg).unwrap();
+        assert!(mgr2.offline_partitions().contains(&tp_bad));
+        assert!(mgr2.get_or_create_partition(&tp_bad).is_err());
+        assert!(mgr2.get_partition(&tp_good).is_some());
     }
 }

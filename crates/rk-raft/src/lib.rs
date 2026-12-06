@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Debug;
-use std::io::Cursor;
+use std::fs::{File, OpenOptions};
+use std::io::{Cursor, Write};
 use std::net::SocketAddr;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use openraft::error::{InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
@@ -14,13 +16,25 @@ use openraft::raft::{
 };
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{BasicNode, Entry, EntryPayload, LogId, OptionalSend, Raft, Snapshot, SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rk_common::{NodeId, RkError, RkResult};
 use rk_metadata::{BrokerInfo, ClusterMetadata, MetadataApplyResult, MetadataCache, MetadataCommand};
+use rk_security::resolve_tls_server_name;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use subtle::ConstantTimeEq;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+/// Optional TLS/mTLS and shared-secret authentication settings for Control Plane Raft RPCs.
+#[derive(Clone, Default)]
+pub struct ClusterTransportSecurity {
+    pub acceptor: Option<TlsAcceptor>,
+    pub connector: Option<TlsConnector>,
+    pub server_name_override: Option<String>,
+    pub auth_token: Option<String>,
+}
 
 pub type RaftNodeId = u64;
 
@@ -48,6 +62,10 @@ pub enum ClusterRpcRequest {
         max_voters: usize,
     },
     GetClusterLeader,
+    Authenticated {
+        token: String,
+        inner: Box<ClusterRpcRequest>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -71,33 +89,185 @@ pub enum ClusterRpcResponse {
     Error(String),
 }
 
-async fn send_cluster_rpc(addr: &str, req: &ClusterRpcRequest) -> RkResult<ClusterRpcResponse> {
+async fn exchange_cluster_rpc_on_stream<S>(
+    stream: &mut S,
+    req: &ClusterRpcRequest,
+) -> RkResult<ClusterRpcResponse>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let payload = serde_json::to_vec(req)
+        .map_err(|e| RkError::Consensus(format!("serialize cluster rpc: {e}")))?;
+    stream.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    if resp_len > 64 * 1024 * 1024 {
+        return Err(RkError::Consensus(format!(
+            "cluster rpc response too large: {resp_len}"
+        )));
+    }
+    let mut resp_buf = vec![0u8; resp_len];
+    stream.read_exact(&mut resp_buf).await?;
+    serde_json::from_slice(&resp_buf)
+        .map_err(|e| RkError::Consensus(format!("decode cluster rpc response: {e}")))
+}
+
+async fn send_cluster_rpc(
+    addr: &str,
+    req: &ClusterRpcRequest,
+    security: &ClusterTransportSecurity,
+) -> RkResult<ClusterRpcResponse> {
+    let wrapped_req;
+    let outbound = if let Some(tok) = &security.auth_token {
+        wrapped_req = ClusterRpcRequest::Authenticated {
+            token: tok.clone(),
+            inner: Box::new(req.clone()),
+        };
+        &wrapped_req
+    } else {
+        req
+    };
     let io_future = async {
-        let mut stream = TcpStream::connect(addr)
+        let tcp = TcpStream::connect(addr)
             .await
             .map_err(|e| RkError::Consensus(format!("connect cluster peer {addr}: {e}")))?;
-        let payload = serde_json::to_vec(req)
-            .map_err(|e| RkError::Consensus(format!("serialize cluster rpc: {e}")))?;
-        stream.write_all(&(payload.len() as u32).to_be_bytes()).await?;
-        stream.write_all(&payload).await?;
-        stream.flush().await?;
-
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await?;
-        let resp_len = u32::from_be_bytes(len_buf) as usize;
-        if resp_len > 64 * 1024 * 1024 {
-            return Err(RkError::Consensus(format!(
-                "cluster rpc response too large: {resp_len}"
-            )));
+        if let Some(connector) = &security.connector {
+            let server_name =
+                resolve_tls_server_name(addr, security.server_name_override.as_deref())?;
+            let mut tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| RkError::Consensus(format!("TLS handshake with cluster peer {addr}: {e}")))?;
+            exchange_cluster_rpc_on_stream(&mut tls, outbound).await
+        } else {
+            let mut tcp = tcp;
+            exchange_cluster_rpc_on_stream(&mut tcp, outbound).await
         }
-        let mut resp_buf = vec![0u8; resp_len];
-        stream.read_exact(&mut resp_buf).await?;
-        serde_json::from_slice(&resp_buf)
-            .map_err(|e| RkError::Consensus(format!("decode cluster rpc response: {e}")))
     };
     tokio::time::timeout(std::time::Duration::from_secs(3), io_future)
         .await
         .map_err(|_| RkError::Timeout(format!("cluster rpc to {addr} timed out")))?
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn atomic_write_fsync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+fn encode_wal_frame(entry: &Entry<TypeConfig>) -> std::io::Result<Vec<u8>> {
+    let payload = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
+    let crc = crc32c::crc32c(&payload);
+    let len = payload.len() as u32;
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+fn read_wal_entries(wal_path: &Path) -> RkResult<BTreeMap<u64, Entry<TypeConfig>>> {
+    let raw = std::fs::read(wal_path)?;
+    let mut logs = BTreeMap::new();
+    let mut cursor = 0usize;
+    let mut valid_len = 0usize;
+
+    while cursor < raw.len() {
+        if cursor + 8 > raw.len() {
+            // Torn trailing header from an interrupted append
+            break;
+        }
+        let len = u32::from_be_bytes([
+            raw[cursor],
+            raw[cursor + 1],
+            raw[cursor + 2],
+            raw[cursor + 3],
+        ]) as usize;
+        let expected_crc = u32::from_be_bytes([
+            raw[cursor + 4],
+            raw[cursor + 5],
+            raw[cursor + 6],
+            raw[cursor + 7],
+        ]);
+        let frame_end = cursor.saturating_add(8).saturating_add(len);
+        if frame_end > raw.len() {
+            // Torn trailing payload from an interrupted append
+            break;
+        }
+        let payload = &raw[cursor + 8..frame_end];
+        let actual_crc = crc32c::crc32c(payload);
+        if actual_crc != expected_crc {
+            if frame_end < raw.len() {
+                return Err(RkError::CorruptData(format!(
+                    "corrupt mid-WAL frame in {} at byte {cursor}",
+                    wal_path.display()
+                )));
+            }
+            break;
+        }
+        let entry: Entry<TypeConfig> = serde_json::from_slice(payload)
+            .map_err(|e| RkError::CorruptData(format!("corrupt WAL entry json: {e}")))?;
+        logs.insert(entry.log_id.index, entry);
+        cursor = frame_end;
+        valid_len = cursor;
+    }
+
+    if valid_len < raw.len() {
+        tracing::warn!(
+            path = %wal_path.display(),
+            old_len = raw.len(),
+            new_len = valid_len,
+            "truncated torn trailing bytes from raft_log.wal"
+        );
+        let file = OpenOptions::new().write(true).open(wal_path)?;
+        file.set_len(valid_len as u64)?;
+        file.sync_all()?;
+    }
+
+    Ok(logs)
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct PersistedLogMeta {
+    vote: Option<Vote<RaftNodeId>>,
+    committed: Option<LogId<RaftNodeId>>,
+    last_purged: Option<LogId<RaftNodeId>>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -108,46 +278,161 @@ struct PersistedLogData {
     logs: BTreeMap<u64, Entry<TypeConfig>>,
 }
 
-/// Persistent file-backed OpenRaft v2 log store.
+/// Persistent power-loss-safe OpenRaft v2 log store backed by an append-only CRC32C WAL
+/// (`raft_log.wal`) and fsynced metadata file (`raft_meta.json`).
 #[derive(Debug, Clone)]
 pub struct FileRaftLogStore {
-    path: Option<PathBuf>,
+    meta_path: Option<PathBuf>,
+    wal_path: Option<PathBuf>,
+    io_lock: Arc<Mutex<()>>,
     inner: Arc<RwLock<PersistedLogData>>,
 }
 
 impl FileRaftLogStore {
     pub fn open(dir: Option<&Path>) -> RkResult<Self> {
-        let (path, data) = match dir {
+        let (meta_path, wal_path, data) = match dir {
             Some(d) => {
                 std::fs::create_dir_all(d)?;
-                let p = d.join("raft_log.json");
-                let data = if p.exists() {
-                    let raw = std::fs::read(&p)?;
-                    serde_json::from_slice(&raw)
-                        .map_err(|e| RkError::CorruptData(format!("corrupt raft_log: {e}")))?
+                let meta_p = d.join("raft_meta.json");
+                let wal_p = d.join("raft_log.wal");
+                let legacy_p = d.join("raft_log.json");
+
+                let data = if meta_p.exists() || wal_p.exists() {
+                    let meta: PersistedLogMeta = if meta_p.exists() {
+                        let raw = std::fs::read(&meta_p)?;
+                        serde_json::from_slice(&raw)
+                            .map_err(|e| RkError::CorruptData(format!("corrupt raft_meta: {e}")))?
+                    } else {
+                        PersistedLogMeta::default()
+                    };
+                    let mut logs = if wal_p.exists() {
+                        read_wal_entries(&wal_p)?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    if let Some(purged) = meta.last_purged {
+                        logs.retain(|&idx, _| idx > purged.index);
+                    }
+                    PersistedLogData {
+                        vote: meta.vote,
+                        committed: meta.committed,
+                        last_purged: meta.last_purged,
+                        logs,
+                    }
+                } else if legacy_p.exists() {
+                    // Transparent migration from pre-WAL `raft_log.json`
+                    let raw = std::fs::read(&legacy_p)?;
+                    let loaded: PersistedLogData = serde_json::from_slice(&raw)
+                        .map_err(|e| RkError::CorruptData(format!("corrupt raft_log: {e}")))?;
+                    let meta = PersistedLogMeta {
+                        vote: loaded.vote,
+                        committed: loaded.committed,
+                        last_purged: loaded.last_purged,
+                    };
+                    let meta_bytes = serde_json::to_vec(&meta)
+                        .map_err(|e| RkError::Internal(format!("serialize raft_meta: {e}")))?;
+                    let mut wal_bytes = Vec::new();
+                    for entry in loaded.logs.values() {
+                        wal_bytes.extend_from_slice(&encode_wal_frame(entry)?);
+                    }
+                    atomic_write_fsync(&wal_p, &wal_bytes)?;
+                    atomic_write_fsync(&meta_p, &meta_bytes)?;
+                    loaded
                 } else {
                     PersistedLogData::default()
                 };
-                (Some(p), data)
+                (Some(meta_p), Some(wal_p), data)
             }
-            None => (None, PersistedLogData::default()),
+            None => (None, None, PersistedLogData::default()),
         };
         Ok(Self {
-            path,
+            meta_path,
+            wal_path,
+            io_lock: Arc::new(Mutex::new(())),
             inner: Arc::new(RwLock::new(data)),
         })
     }
 
-    #[allow(clippy::result_large_err)]
-    fn persist(&self, data: &PersistedLogData) -> Result<(), StorageError<RaftNodeId>> {
-        if let Some(p) = &self.path {
-            let bytes = serde_json::to_vec(data)
-                .map_err(|e| StorageIOError::write_logs(&e))?;
-            let tmp = p.with_extension("json.tmp");
-            std::fs::write(&tmp, &bytes).map_err(|e| StorageIOError::write_logs(&e))?;
-            std::fs::rename(&tmp, p).map_err(|e| StorageIOError::write_logs(&e))?;
+    async fn persist_meta_async(&self, meta: PersistedLogMeta) -> std::io::Result<()> {
+        let Some(meta_path) = self.meta_path.clone() else {
+            return Ok(());
+        };
+        let io_lock = Arc::clone(&self.io_lock);
+        tokio::task::spawn_blocking(move || {
+            let _guard = io_lock.lock();
+            let bytes = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
+            atomic_write_fsync(&meta_path, &bytes)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    async fn append_wal_async(&self, entries: Vec<Entry<TypeConfig>>) -> std::io::Result<()> {
+        let Some(wal_path) = self.wal_path.clone() else {
+            return Ok(());
+        };
+        let io_lock = Arc::clone(&self.io_lock);
+        tokio::task::spawn_blocking(move || {
+            let _guard = io_lock.lock();
+            let mut framed = Vec::new();
+            for e in &entries {
+                let frame = encode_wal_frame(e)?;
+                framed.extend_from_slice(&frame);
+            }
+            let created = !wal_path.exists();
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&wal_path)?;
+            file.write_all(&framed)?;
+            file.sync_all()?;
+            drop(file);
+            if created {
+                sync_parent_dir(&wal_path)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    async fn rewrite_wal_and_meta_async(
+        &self,
+        meta: PersistedLogMeta,
+        entries: Vec<Entry<TypeConfig>>,
+    ) -> std::io::Result<()> {
+        let (Some(meta_path), Some(wal_path)) = (self.meta_path.clone(), self.wal_path.clone()) else {
+            return Ok(());
+        };
+        let io_lock = Arc::clone(&self.io_lock);
+        tokio::task::spawn_blocking(move || {
+            let _guard = io_lock.lock();
+            let mut wal_bytes = Vec::new();
+            for e in &entries {
+                let frame = encode_wal_frame(e)?;
+                wal_bytes.extend_from_slice(&frame);
+            }
+            atomic_write_fsync(&wal_path, &wal_bytes)?;
+            let meta_bytes = serde_json::to_vec(&meta).map_err(std::io::Error::other)?;
+            atomic_write_fsync(&meta_path, &meta_bytes)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Returns committed entries strictly after `after_index` for crash-safe state machine catch-up.
+    fn committed_entries_after(&self, after_index: u64) -> Vec<Entry<TypeConfig>> {
+        let data = self.inner.read();
+        let Some(committed) = data.committed else {
+            return Vec::new();
+        };
+        if after_index >= committed.index {
+            return Vec::new();
         }
-        Ok(())
+        data.logs
+            .range((after_index + 1)..=committed.index)
+            .map(|(_, e)| e.clone())
+            .collect()
     }
 }
 
@@ -179,9 +464,18 @@ impl RaftLogStorage<TypeConfig> for FileRaftLogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<RaftNodeId>) -> Result<(), StorageError<RaftNodeId>> {
-        let mut data = self.inner.write();
-        data.vote = Some(*vote);
-        self.persist(&data)
+        let meta = {
+            let mut data = self.inner.write();
+            data.vote = Some(*vote);
+            PersistedLogMeta {
+                vote: data.vote,
+                committed: data.committed,
+                last_purged: data.last_purged,
+            }
+        };
+        self.persist_meta_async(meta)
+            .await
+            .map_err(|e| StorageIOError::write_logs(&e).into())
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<RaftNodeId>>, StorageError<RaftNodeId>> {
@@ -192,9 +486,18 @@ impl RaftLogStorage<TypeConfig> for FileRaftLogStore {
         &mut self,
         committed: Option<LogId<RaftNodeId>>,
     ) -> Result<(), StorageError<RaftNodeId>> {
-        let mut data = self.inner.write();
-        data.committed = committed;
-        self.persist(&data)
+        let meta = {
+            let mut data = self.inner.write();
+            data.committed = committed;
+            PersistedLogMeta {
+                vote: data.vote,
+                committed: data.committed,
+                last_purged: data.last_purged,
+            }
+        };
+        self.persist_meta_async(meta)
+            .await
+            .map_err(|e| StorageIOError::write_logs(&e).into())
     }
 
     async fn read_committed(
@@ -212,12 +515,17 @@ impl RaftLogStorage<TypeConfig> for FileRaftLogStore {
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
+        let batch: Vec<Entry<TypeConfig>> = entries.into_iter().collect();
+        if let Err(err) = self.append_wal_async(batch.clone()).await {
+            let stor_err: StorageError<RaftNodeId> = StorageIOError::write_logs(&err).into();
+            callback.log_io_completed(Err(err));
+            return Err(stor_err);
+        }
         {
             let mut data = self.inner.write();
-            for entry in entries {
+            for entry in batch {
                 data.logs.insert(entry.log_id.index, entry);
             }
-            self.persist(&data)?;
         }
         callback.log_io_completed(Ok(()));
         Ok(())
@@ -227,18 +535,44 @@ impl RaftLogStorage<TypeConfig> for FileRaftLogStore {
         &mut self,
         log_id: LogId<RaftNodeId>,
     ) -> Result<(), StorageError<RaftNodeId>> {
-        let mut data = self.inner.write();
-        data.logs.retain(|&idx, _| idx < log_id.index);
-        self.persist(&data)
+        let (meta, remaining) = {
+            let mut data = self.inner.write();
+            data.logs.retain(|&idx, _| idx < log_id.index);
+            (
+                PersistedLogMeta {
+                    vote: data.vote,
+                    committed: data.committed,
+                    last_purged: data.last_purged,
+                },
+                data.logs.values().cloned().collect(),
+            )
+        };
+        self.rewrite_wal_and_meta_async(meta, remaining)
+            .await
+            .map_err(|e| StorageIOError::write_logs(&e).into())
     }
 
     async fn purge(&mut self, log_id: LogId<RaftNodeId>) -> Result<(), StorageError<RaftNodeId>> {
-        let mut data = self.inner.write();
-        data.last_purged = Some(log_id);
-        data.logs.retain(|&idx, _| idx > log_id.index);
-        self.persist(&data)
+        let (meta, remaining) = {
+            let mut data = self.inner.write();
+            data.last_purged = Some(log_id);
+            data.logs.retain(|&idx, _| idx > log_id.index);
+            (
+                PersistedLogMeta {
+                    vote: data.vote,
+                    committed: data.committed,
+                    last_purged: data.last_purged,
+                },
+                data.logs.values().cloned().collect(),
+            )
+        };
+        self.rewrite_wal_and_meta_async(meta, remaining)
+            .await
+            .map_err(|e| StorageIOError::write_logs(&e).into())
     }
 }
+
+const SM_CHECKPOINT_INTERVAL: u64 = 128;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSmData {
@@ -249,10 +583,13 @@ struct PersistedSmData {
 }
 
 /// Control-plane Raft State Machine applying metadata commands and publishing snapshots to `MetadataCache`.
+/// Durability is guaranteed by `FileRaftLogStore` WAL + periodic/snapshot fsynced checkpoints.
 #[derive(Debug, Clone)]
 pub struct MetadataStateMachine {
     path: Option<PathBuf>,
     cache: Arc<MetadataCache>,
+    io_lock: Arc<Mutex<()>>,
+    applies_since_checkpoint: Arc<std::sync::atomic::AtomicU64>,
     inner: Arc<RwLock<PersistedSmData>>,
 }
 
@@ -290,34 +627,92 @@ impl MetadataStateMachine {
         Ok(Self {
             path,
             cache,
+            io_lock: Arc::new(Mutex::new(())),
+            applies_since_checkpoint: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             inner: Arc::new(RwLock::new(data)),
         })
     }
 
-    #[allow(clippy::result_large_err)]
-    fn persist(&self, data: &PersistedSmData) -> Result<(), StorageError<RaftNodeId>> {
+    /// Replays any committed WAL entries applied after the last `raft_sm.json` checkpoint
+    /// so `MetadataCache` is immediately current on crash recovery.
+    fn catch_up_from_log_store(&self, log_store: &FileRaftLogStore) -> RkResult<()> {
+        let start_idx = self
+            .inner
+            .read()
+            .last_applied
+            .map(|id| id.index)
+            .unwrap_or(0);
+        let entries = log_store.committed_entries_after(start_idx);
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let snapshot_to_persist = {
+            let mut data = self.inner.write();
+            for entry in entries {
+                data.last_applied = Some(entry.log_id);
+                match entry.payload {
+                    EntryPayload::Blank => {}
+                    EntryPayload::Normal(cmd) => {
+                        let _ = data.metadata.apply(cmd);
+                    }
+                    EntryPayload::Membership(mem) => {
+                        data.last_membership = StoredMembership::new(Some(entry.log_id), mem);
+                    }
+                }
+            }
+            self.cache.publish(data.metadata.clone());
+            data.clone()
+        };
         if let Some(p) = &self.path {
-            let bytes = serde_json::to_vec(data)
-                .map_err(|e| StorageIOError::write_state_machine(&e))?;
-            let tmp = p.with_extension("json.tmp");
-            std::fs::write(&tmp, &bytes).map_err(|e| StorageIOError::write_state_machine(&e))?;
-            std::fs::rename(&tmp, p).map_err(|e| StorageIOError::write_state_machine(&e))?;
+            let _guard = self.io_lock.lock();
+            let bytes = serde_json::to_vec(&snapshot_to_persist)
+                .map_err(|e| RkError::Internal(format!("serialize raft_sm: {e}")))?;
+            atomic_write_fsync(p, &bytes)?;
         }
         Ok(())
+    }
+
+    async fn persist_async(&self, snapshot: PersistedSmData) -> std::io::Result<()> {
+        let Some(p) = self.path.clone() else {
+            return Ok(());
+        };
+        let io_lock = Arc::clone(&self.io_lock);
+        tokio::task::spawn_blocking(move || {
+            let _guard = io_lock.lock();
+            let bytes = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
+            atomic_write_fsync(&p, &bytes)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    async fn flush_checkpoint(&self) {
+        let snap = self.inner.read().clone();
+        if let Err(err) = self.persist_async(snap).await {
+            tracing::warn!(%err, "failed to flush raft_sm checkpoint on shutdown");
+        }
     }
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for MetadataStateMachine {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<RaftNodeId>> {
-        let mut data = self.inner.write();
-        data.snapshot_seq += 1;
-        let payload = serde_json::to_vec(&data.metadata)
-            .map_err(|e| StorageIOError::read_state_machine(&e))?;
-        let meta = SnapshotMeta {
-            last_log_id: data.last_applied,
-            last_membership: data.last_membership.clone(),
-            snapshot_id: format!("snap-{}", data.snapshot_seq),
+        let (snap_data, payload, meta) = {
+            let mut data = self.inner.write();
+            data.snapshot_seq += 1;
+            let payload = serde_json::to_vec(&data.metadata)
+                .map_err(|e| StorageIOError::read_state_machine(&e))?;
+            let meta = SnapshotMeta {
+                last_log_id: data.last_applied,
+                last_membership: data.last_membership.clone(),
+                snapshot_id: format!("snap-{}", data.snapshot_seq),
+            };
+            (data.clone(), payload, meta)
         };
+        self.persist_async(snap_data)
+            .await
+            .map_err(|e| StorageIOError::write_state_machine(&e))?;
+        self.applies_since_checkpoint
+            .store(0, std::sync::atomic::Ordering::Release);
         Ok(Snapshot {
             meta,
             snapshot: Box::new(Cursor::new(payload)),
@@ -341,22 +736,46 @@ impl RaftStateMachine<TypeConfig> for MetadataStateMachine {
         I::IntoIter: OptionalSend,
     {
         let mut results = Vec::new();
-        let mut data = self.inner.write();
-        for entry in entries {
-            data.last_applied = Some(entry.log_id);
-            match entry.payload {
-                EntryPayload::Blank => results.push(MetadataApplyResult::Ok),
-                EntryPayload::Normal(cmd) => {
-                    results.push(data.metadata.apply(cmd));
-                }
-                EntryPayload::Membership(mem) => {
-                    data.last_membership = StoredMembership::new(Some(entry.log_id), mem);
-                    results.push(MetadataApplyResult::Ok);
+        let mut count = 0u64;
+        let mut force_checkpoint = false;
+        let maybe_checkpoint = {
+            let mut data = self.inner.write();
+            for entry in entries {
+                count += 1;
+                data.last_applied = Some(entry.log_id);
+                match entry.payload {
+                    EntryPayload::Blank => results.push(MetadataApplyResult::Ok),
+                    EntryPayload::Normal(cmd) => {
+                        if matches!(cmd, MetadataCommand::SetClusterId(_)) {
+                            force_checkpoint = true;
+                        }
+                        results.push(data.metadata.apply(cmd));
+                    }
+                    EntryPayload::Membership(mem) => {
+                        force_checkpoint = true;
+                        data.last_membership = StoredMembership::new(Some(entry.log_id), mem);
+                        results.push(MetadataApplyResult::Ok);
+                    }
                 }
             }
+            self.cache.publish(data.metadata.clone());
+            let total = self
+                .applies_since_checkpoint
+                .fetch_add(count, std::sync::atomic::Ordering::AcqRel)
+                + count;
+            if force_checkpoint || total >= SM_CHECKPOINT_INTERVAL {
+                self.applies_since_checkpoint
+                    .store(0, std::sync::atomic::Ordering::Release);
+                Some(data.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = maybe_checkpoint {
+            self.persist_async(snap)
+                .await
+                .map_err(|e| StorageIOError::write_state_machine(&e))?;
         }
-        self.persist(&data)?;
-        self.cache.publish(data.metadata.clone());
         Ok(results)
     }
 
@@ -377,12 +796,19 @@ impl RaftStateMachine<TypeConfig> for MetadataStateMachine {
     ) -> Result<(), StorageError<RaftNodeId>> {
         let metadata: ClusterMetadata = serde_json::from_slice(snapshot.get_ref())
             .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
-        let mut data = self.inner.write();
-        data.last_applied = meta.last_log_id;
-        data.last_membership = meta.last_membership.clone();
-        data.metadata = metadata.clone();
-        self.persist(&data)?;
-        self.cache.publish(metadata);
+        let snap_data = {
+            let mut data = self.inner.write();
+            data.last_applied = meta.last_log_id;
+            data.last_membership = meta.last_membership.clone();
+            data.metadata = metadata.clone();
+            self.cache.publish(metadata);
+            data.clone()
+        };
+        self.persist_async(snap_data)
+            .await
+            .map_err(|e| StorageIOError::write_state_machine(&e))?;
+        self.applies_since_checkpoint
+            .store(0, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -459,10 +885,12 @@ impl ChaosNetworkController {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct TcpNetworkFactory {
     from_node: NodeId,
     chaos: Option<Arc<ChaosNetworkController>>,
+    peer_ack_ms: Arc<RwLock<BTreeMap<NodeId, i64>>>,
+    security: Arc<ClusterTransportSecurity>,
 }
 
 struct TcpNetworkClient {
@@ -470,6 +898,8 @@ struct TcpNetworkClient {
     target: RaftNodeId,
     addr: String,
     chaos: Option<Arc<ChaosNetworkController>>,
+    peer_ack_ms: Arc<RwLock<BTreeMap<NodeId, i64>>>,
+    security: Arc<ClusterTransportSecurity>,
 }
 
 impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
@@ -481,6 +911,8 @@ impl RaftNetworkFactory<TypeConfig> for TcpNetworkFactory {
             target,
             addr: node.addr.clone(),
             chaos: self.chaos.clone(),
+            peer_ack_ms: Arc::clone(&self.peer_ack_ms),
+            security: Arc::clone(&self.security),
         }
     }
 }
@@ -508,8 +940,13 @@ impl RaftNetwork<TypeConfig> for TcpNetworkClient {
         if let Err(e) = self.check_partition() {
             return Err(RPCError::Unreachable(Unreachable::new(&e)));
         }
-        match send_cluster_rpc(&self.addr, &ClusterRpcRequest::AppendEntries(rpc)).await {
-            Ok(ClusterRpcResponse::AppendEntries(Ok(r))) => Ok(r),
+        match send_cluster_rpc(&self.addr, &ClusterRpcRequest::AppendEntries(rpc), &self.security).await {
+            Ok(ClusterRpcResponse::AppendEntries(Ok(r))) => {
+                self.peer_ack_ms
+                    .write()
+                    .insert(self.target as NodeId, now_epoch_ms());
+                Ok(r)
+            }
             Ok(ClusterRpcResponse::AppendEntries(Err(e))) => {
                 Err(RPCError::RemoteError(RemoteError::new(self.target, e)))
             }
@@ -531,7 +968,7 @@ impl RaftNetwork<TypeConfig> for TcpNetworkClient {
         if let Err(e) = self.check_partition() {
             return Err(RPCError::Unreachable(Unreachable::new(&e)));
         }
-        match send_cluster_rpc(&self.addr, &ClusterRpcRequest::InstallSnapshot(rpc)).await {
+        match send_cluster_rpc(&self.addr, &ClusterRpcRequest::InstallSnapshot(rpc), &self.security).await {
             Ok(ClusterRpcResponse::InstallSnapshot(Ok(r))) => Ok(r),
             Ok(ClusterRpcResponse::InstallSnapshot(Err(e))) => {
                 Err(RPCError::RemoteError(RemoteError::new(self.target, e)))
@@ -551,7 +988,7 @@ impl RaftNetwork<TypeConfig> for TcpNetworkClient {
         if let Err(e) = self.check_partition() {
             return Err(RPCError::Unreachable(Unreachable::new(&e)));
         }
-        match send_cluster_rpc(&self.addr, &ClusterRpcRequest::Vote(rpc)).await {
+        match send_cluster_rpc(&self.addr, &ClusterRpcRequest::Vote(rpc), &self.security).await {
             Ok(ClusterRpcResponse::Vote(Ok(r))) => Ok(r),
             Ok(ClusterRpcResponse::Vote(Err(e))) => {
                 Err(RPCError::RemoteError(RemoteError::new(self.target, e)))
@@ -564,14 +1001,33 @@ impl RaftNetwork<TypeConfig> for TcpNetworkClient {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuorumVoterStatus {
+    pub node_id: NodeId,
+    pub log_end_offset: i64,
+    pub last_fetch_timestamp_ms: i64,
+    pub last_caught_up_timestamp_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuorumStatus {
+    pub leader_id: Option<NodeId>,
+    pub leader_epoch: i32,
+    pub high_watermark: i64,
+    pub voters: Vec<QuorumVoterStatus>,
+}
+
 /// Complete Control-Plane Raft node with built-in TCP RPC listener, transparent leader forwarding,
 /// and seamless 1-node -> multi-node online cluster join.
 pub struct ControllerRaftNode {
     node_id: NodeId,
     raft: Raft<TypeConfig>,
+    state_machine: MetadataStateMachine,
     cache: Arc<MetadataCache>,
     local_rpc_addr: SocketAddr,
     chaos: Option<Arc<ChaosNetworkController>>,
+    security: Arc<ClusterTransportSecurity>,
+    peer_ack_ms: Arc<RwLock<BTreeMap<NodeId, i64>>>,
     shutdown_tx: RwLock<Option<oneshot::Sender<()>>>,
 }
 
@@ -601,6 +1057,25 @@ impl ControllerRaftNode {
         cache: Arc<MetadataCache>,
         chaos: Option<Arc<ChaosNetworkController>>,
     ) -> RkResult<Arc<Self>> {
+        Self::start_with_security(
+            node_id,
+            bind_cluster_addr,
+            storage_dir,
+            cache,
+            chaos,
+            ClusterTransportSecurity::default(),
+        )
+        .await
+    }
+
+    pub async fn start_with_security(
+        node_id: NodeId,
+        bind_cluster_addr: &str,
+        storage_dir: Option<&Path>,
+        cache: Arc<MetadataCache>,
+        chaos: Option<Arc<ChaosNetworkController>>,
+        security: ClusterTransportSecurity,
+    ) -> RkResult<Arc<Self>> {
         let raft_cfg = openraft::Config {
             cluster_name: "rustkafka-controller".into(),
             heartbeat_interval: 150,
@@ -614,13 +1089,24 @@ impl ControllerRaftNode {
 
         let log_store = FileRaftLogStore::open(storage_dir)?;
         let sm = MetadataStateMachine::open(storage_dir, Arc::clone(&cache))?;
+        sm.catch_up_from_log_store(&log_store)?;
+        let peer_ack_ms = Arc::new(RwLock::new(BTreeMap::new()));
+        let security = Arc::new(security);
         let network = TcpNetworkFactory {
             from_node: node_id,
             chaos: chaos.clone(),
+            peer_ack_ms: Arc::clone(&peer_ack_ms),
+            security: Arc::clone(&security),
         };
-        let raft = Raft::new(node_id as RaftNodeId, Arc::new(raft_cfg), network, log_store, sm)
-            .await
-            .map_err(|e| RkError::Consensus(format!("failed to start openraft: {e}")))?;
+        let raft = Raft::new(
+            node_id as RaftNodeId,
+            Arc::new(raft_cfg),
+            network,
+            log_store,
+            sm.clone(),
+        )
+        .await
+        .map_err(|e| RkError::Consensus(format!("failed to start openraft: {e}")))?;
 
         let listener = TcpListener::bind(bind_cluster_addr).await?;
         let local_rpc_addr = listener.local_addr()?;
@@ -629,9 +1115,12 @@ impl ControllerRaftNode {
         let node = Arc::new(Self {
             node_id,
             raft,
+            state_machine: sm,
             cache,
             local_rpc_addr,
             chaos,
+            security,
+            peer_ack_ms,
             shutdown_tx: RwLock::new(Some(shutdown_tx)),
         });
 
@@ -645,7 +1134,13 @@ impl ControllerRaftNode {
                             Ok((stream, _)) => {
                                 let n = Arc::clone(&server_node);
                                 tokio::spawn(async move {
-                                    let _ = n.handle_rpc_conn(stream).await;
+                                    if let Some(acceptor) = &n.security.acceptor {
+                                        if let Ok(tls_stream) = acceptor.accept(stream).await {
+                                            let _ = n.handle_rpc_conn(tls_stream).await;
+                                        }
+                                    } else {
+                                        let _ = n.handle_rpc_conn(stream).await;
+                                    }
                                 });
                             }
                             Err(_) => break,
@@ -712,6 +1207,7 @@ impl ControllerRaftNode {
                 broker,
                 max_voters,
             },
+            &self.security,
         )
         .await?;
         match resp {
@@ -761,6 +1257,70 @@ impl ControllerRaftNode {
             .collect()
     }
 
+    /// Returns real OpenRaft term, committed log index, and per-voter replication progress.
+    pub fn quorum_status(&self) -> QuorumStatus {
+        let metrics = self.raft.metrics().borrow().clone();
+        let leader_id = metrics.current_leader.map(|id| id as NodeId);
+        let leader_epoch = i32::try_from(metrics.current_term).unwrap_or(i32::MAX);
+        let last_log = metrics.last_log_index.unwrap_or(0) as i64;
+        let high_watermark = metrics
+            .last_applied
+            .or_else(|| self.state_machine.inner.read().last_applied)
+            .map(|id| id.index as i64)
+            .unwrap_or(0);
+        let now = now_epoch_ms();
+        let acks = self.peer_ack_ms.read();
+
+        let voters = metrics
+            .membership_config
+            .membership()
+            .voter_ids()
+            .map(|rid| {
+                let nid = rid as NodeId;
+                if nid == self.node_id {
+                    QuorumVoterStatus {
+                        node_id: nid,
+                        log_end_offset: last_log,
+                        last_fetch_timestamp_ms: now,
+                        last_caught_up_timestamp_ms: now,
+                    }
+                } else if let Some(ref repl) = metrics.replication {
+                    let matched = repl
+                        .get(&rid)
+                        .and_then(|opt| opt.map(|id| id.index as i64))
+                        .unwrap_or(-1);
+                    let last_ack = acks.get(&nid).copied().unwrap_or(-1);
+                    let caught_up = if matched >= high_watermark && last_ack > 0 {
+                        last_ack
+                    } else {
+                        -1
+                    };
+                    QuorumVoterStatus {
+                        node_id: nid,
+                        log_end_offset: matched,
+                        last_fetch_timestamp_ms: last_ack,
+                        last_caught_up_timestamp_ms: caught_up,
+                    }
+                } else {
+                    // Follower view does not have leader replication table; report unknown (-1)
+                    QuorumVoterStatus {
+                        node_id: nid,
+                        log_end_offset: -1,
+                        last_fetch_timestamp_ms: -1,
+                        last_caught_up_timestamp_ms: -1,
+                    }
+                }
+            })
+            .collect();
+
+        QuorumStatus {
+            leader_id,
+            leader_epoch,
+            high_watermark,
+            voters,
+        }
+    }
+
     /// Proposes a `MetadataCommand` through Raft; automatically forwards to leader if called on follower.
     pub async fn propose(&self, cmd: MetadataCommand) -> RkResult<MetadataApplyResult> {
         let write_fut = self.raft.client_write(cmd.clone());
@@ -782,7 +1342,13 @@ impl ControllerRaftNode {
                     .map(|n| n.addr)
                     .or_else(|| self.current_leader_addr())
                     .ok_or_else(|| RkError::Consensus("no controller leader available".into()))?;
-                match send_cluster_rpc(&target_addr, &ClusterRpcRequest::ForwardProposal(cmd)).await? {
+                match send_cluster_rpc(
+                    &target_addr,
+                    &ClusterRpcRequest::ForwardProposal(cmd),
+                    &self.security,
+                )
+                .await?
+                {
                     ClusterRpcResponse::Proposal(Ok(res)) => Ok(res),
                     ClusterRpcResponse::Proposal(Err(e)) => Err(RkError::Consensus(e)),
                     ClusterRpcResponse::Error(e) => Err(RkError::Consensus(e)),
@@ -823,6 +1389,7 @@ impl ControllerRaftNode {
                         broker,
                         max_voters,
                     },
+                    &self.security,
                 )
                 .await
                 {
@@ -877,7 +1444,10 @@ impl ControllerRaftNode {
         }
     }
 
-    async fn handle_rpc_conn(&self, mut stream: TcpStream) -> RkResult<()> {
+    async fn handle_rpc_conn<S>(&self, mut stream: S) -> RkResult<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await?;
         let req_len = u32::from_be_bytes(len_buf) as usize;
@@ -886,8 +1456,36 @@ impl ControllerRaftNode {
         }
         let mut buf = vec![0u8; req_len];
         stream.read_exact(&mut buf).await?;
-        let req: ClusterRpcRequest = serde_json::from_slice(&buf)
+        let raw_req: ClusterRpcRequest = serde_json::from_slice(&buf)
             .map_err(|e| RkError::Consensus(format!("invalid cluster rpc json: {e}")))?;
+
+        let req = match (&self.security.auth_token, raw_req) {
+            (Some(expected), ClusterRpcRequest::Authenticated { token, inner }) => {
+                if !bool::from(token.as_bytes().ct_eq(expected.as_bytes())) {
+                    let out = serde_json::to_vec(&ClusterRpcResponse::Error(
+                        "unauthorized cluster RPC token".into(),
+                    ))
+                    .map_err(|e| RkError::Consensus(format!("serialize cluster resp: {e}")))?;
+                    stream.write_all(&(out.len() as u32).to_be_bytes()).await?;
+                    stream.write_all(&out).await?;
+                    stream.flush().await?;
+                    return Ok(());
+                }
+                *inner
+            }
+            (Some(_), _) => {
+                let out = serde_json::to_vec(&ClusterRpcResponse::Error(
+                    "cluster RPC requires authentication token".into(),
+                ))
+                .map_err(|e| RkError::Consensus(format!("serialize cluster resp: {e}")))?;
+                stream.write_all(&(out.len() as u32).to_be_bytes()).await?;
+                stream.write_all(&out).await?;
+                stream.flush().await?;
+                return Ok(());
+            }
+            (None, ClusterRpcRequest::Authenticated { inner, .. }) => *inner,
+            (None, other) => other,
+        };
 
         let resp = match req {
             ClusterRpcRequest::Vote(v) => ClusterRpcResponse::Vote(self.raft.vote(v).await),
@@ -915,6 +1513,9 @@ impl ControllerRaftNode {
                 leader_addr: self.current_leader_addr(),
                 cluster_id: self.cache.load().cluster_id.clone(),
             },
+            ClusterRpcRequest::Authenticated { .. } => {
+                ClusterRpcResponse::Error("nested authenticated cluster RPC not allowed".into())
+            }
         };
 
         let out = serde_json::to_vec(&resp)
@@ -930,6 +1531,7 @@ impl ControllerRaftNode {
             let _ = tx.send(());
         }
         let _ = self.raft.shutdown().await;
+        self.state_machine.flush_checkpoint().await;
     }
 }
 
@@ -1169,5 +1771,130 @@ mod tests {
         n3.shutdown().await;
         n2.shutdown().await;
         n1.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wal_crash_recovery_and_authenticated_tls_cluster_rpc() {
+        // 1. WAL crash recovery without calling shutdown() (verifies fsynced WAL catch-up)
+        let dir = tempfile::tempdir().unwrap();
+        let c1 = MetadataCache::new(ClusterMetadata::new("wal-cluster"));
+        {
+            let n1 = ControllerRaftNode::start(1, "127.0.0.1:0", Some(dir.path()), c1.clone())
+                .await
+                .unwrap();
+            n1.bootstrap_single_node(n1.local_rpc_addr().to_string())
+                .await
+                .unwrap();
+            n1.propose(MetadataCommand::RegisterBroker(mk_broker(
+                1,
+                n1.local_rpc_addr().to_string(),
+            )))
+            .await
+            .unwrap();
+            n1.propose(MetadataCommand::CreateTopic {
+                name: "wal-durable-topic".into(),
+                topic_id: Uuid::new_v4(),
+                num_partitions: 2,
+                replication_factor: 1,
+                manual_assignments: None,
+                configs: BTreeMap::new(),
+                is_internal: false,
+            })
+            .await
+            .unwrap();
+            // Abrupt drop without shutdown()
+        }
+        assert!(dir.path().join("raft_log.wal").exists());
+        assert!(dir.path().join("raft_meta.json").exists());
+
+        let c_recovered = MetadataCache::new(ClusterMetadata::new("fresh-placeholder"));
+        let n_rec = ControllerRaftNode::start(1, "127.0.0.1:0", Some(dir.path()), c_recovered.clone())
+            .await
+            .unwrap();
+        // MetadataCache must ALREADY contain committed WAL state right after open
+        assert!(c_recovered.load().topics.contains_key("wal-durable-topic"));
+        let q = n_rec.quorum_status();
+        assert!(q.high_watermark >= 1);
+        n_rec.shutdown().await;
+
+        // 2. TLS + cluster auth token enforcement on Control Plane Raft RPCs
+        let cert_dir = tempfile::tempdir().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(vec!["rustkafka-ca".into()]).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut leaf_params =
+            rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+        leaf_params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let ca_p = cert_dir.path().join("ca.crt");
+        let cert_p = cert_dir.path().join("node.crt");
+        let key_p = cert_dir.path().join("node.key");
+        std::fs::write(&ca_p, ca_cert.pem()).unwrap();
+        std::fs::write(&cert_p, leaf_cert.pem()).unwrap();
+        std::fs::write(&key_p, leaf_key.serialize_pem()).unwrap();
+
+        let mk_sec = |token: &str| ClusterTransportSecurity {
+            acceptor: Some(rk_security::build_tls_acceptor(&cert_p, &key_p, Some(&ca_p), true).unwrap()),
+            connector: Some(rk_security::build_tls_connector(Some(&ca_p), Some(&cert_p), Some(&key_p)).unwrap()),
+            server_name_override: Some("localhost".into()),
+            auth_token: Some(token.to_string()),
+        };
+
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let mc1 = MetadataCache::new(ClusterMetadata::new("tls-raft"));
+        let mc2 = MetadataCache::new(ClusterMetadata::new("tls-raft"));
+        let rn1 = ControllerRaftNode::start_with_security(
+            1,
+            "127.0.0.1:0",
+            Some(d1.path()),
+            mc1.clone(),
+            None,
+            mk_sec("cluster-secret-42"),
+        )
+        .await
+        .unwrap();
+        let addr1 = rn1.local_rpc_addr().to_string();
+        rn1.bootstrap_single_node(addr1.clone()).await.unwrap();
+        rn1.propose(MetadataCommand::RegisterBroker(mk_broker(1, addr1.clone())))
+            .await
+            .unwrap();
+
+        // Wrong token must be rejected
+        let bad_resp = send_cluster_rpc(
+            &addr1,
+            &ClusterRpcRequest::GetClusterLeader,
+            &mk_sec("wrong-token"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(bad_resp, ClusterRpcResponse::Error(_)));
+
+        // Matching mTLS + token joins cleanly
+        let rn2 = ControllerRaftNode::start_with_security(
+            2,
+            "127.0.0.1:0",
+            Some(d2.path()),
+            mc2.clone(),
+            None,
+            mk_sec("cluster-secret-42"),
+        )
+        .await
+        .unwrap();
+        let addr2 = rn2.local_rpc_addr().to_string();
+        rn2.join_cluster(&addr1, addr2.clone(), mk_broker(2, addr2), 5)
+            .await
+            .unwrap();
+        assert_eq!(rn1.voter_ids(), vec![1, 2]);
+
+        rn2.shutdown().await;
+        rn1.shutdown().await;
     }
 }

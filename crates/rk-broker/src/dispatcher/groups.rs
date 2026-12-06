@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use rk_common::{ErrorCode, TopicPartition};
 use rk_coordinator::{CommittedOffset, JoinBarrierAction, JoinGroupInput, Kip848HeartbeatInput};
-use rk_metadata::{MetadataCommand, ReplicatedOffsetRecord};
+use rk_metadata::{MetadataApplyResult, MetadataCommand, ReplicatedOffsetRecord};
 use rk_protocol::messages::consumer_group_describe_request::ConsumerGroupDescribeRequest;
 use rk_protocol::messages::consumer_group_describe_response::{
     Assignment as Kip848DescAssignment, ConsumerGroupDescribeResponse,
@@ -47,9 +47,22 @@ use rk_protocol::messages::offset_fetch_response::{
 };
 use rk_protocol::messages::sync_group_request::SyncGroupRequest;
 use rk_protocol::messages::sync_group_response::SyncGroupResponse;
+use rk_security::{OP_DELETE, OP_DESCRIBE, OP_READ, RESOURCE_GROUP};
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
+
+fn group_allowed(inner: &BrokerInner, conn: &ConnectionContext, group_id: &str, op: i8) -> bool {
+    let meta = inner.metadata_cache.load();
+    inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        group_id,
+        op,
+        &meta.acls,
+    )
+}
 
 pub async fn handle_find_coordinator(
     inner: &Arc<BrokerInner>,
@@ -115,6 +128,15 @@ pub async fn handle_join_group(
     api_version: i16,
     req: JoinGroupRequest,
 ) -> JoinGroupResponse {
+    if !group_allowed(inner, conn, &req.group_id, OP_READ) {
+        return JoinGroupResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            generation_id: -1,
+            member_id: req.member_id,
+            ..Default::default()
+        };
+    }
     let protocols = req
         .protocols
         .into_iter()
@@ -206,7 +228,18 @@ pub async fn handle_join_group(
     }
 }
 
-pub async fn handle_sync_group(inner: &Arc<BrokerInner>, req: SyncGroupRequest) -> SyncGroupResponse {
+pub async fn handle_sync_group(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: SyncGroupRequest,
+) -> SyncGroupResponse {
+    if !group_allowed(inner, conn, &req.group_id, OP_READ) {
+        return SyncGroupResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            ..Default::default()
+        };
+    }
     let is_follower_wait = req.assignments.is_empty()
         && inner
             .group_coordinator
@@ -264,7 +297,18 @@ pub async fn handle_sync_group(inner: &Arc<BrokerInner>, req: SyncGroupRequest) 
     }
 }
 
-pub fn handle_heartbeat(inner: &Arc<BrokerInner>, req: HeartbeatRequest) -> HeartbeatResponse {
+pub fn handle_heartbeat(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: HeartbeatRequest,
+) -> HeartbeatResponse {
+    if !group_allowed(inner, conn, &req.group_id, OP_READ) {
+        return HeartbeatResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            ..Default::default()
+        };
+    }
     let code = inner.group_coordinator.write().heartbeat(
         &req.group_id,
         req.generation_id,
@@ -279,7 +323,18 @@ pub fn handle_heartbeat(inner: &Arc<BrokerInner>, req: HeartbeatRequest) -> Hear
     }
 }
 
-pub fn handle_leave_group(inner: &Arc<BrokerInner>, req: LeaveGroupRequest) -> LeaveGroupResponse {
+pub fn handle_leave_group(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: LeaveGroupRequest,
+) -> LeaveGroupResponse {
+    if !group_allowed(inner, conn, &req.group_id, OP_READ) {
+        return LeaveGroupResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            ..Default::default()
+        };
+    }
     let members_in: Vec<(String, Option<String>)> = if !req.members.is_empty() {
         req.members
             .iter()
@@ -322,16 +377,72 @@ pub fn handle_leave_group(inner: &Arc<BrokerInner>, req: LeaveGroupRequest) -> L
 
 pub async fn handle_offset_commit(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: OffsetCommitRequest,
 ) -> OffsetCommitResponse {
+    if !group_allowed(inner, conn, &req.group_id, OP_READ) {
+        let topic_resps = req
+            .topics
+            .into_iter()
+            .map(|t| OffsetCommitResponseTopic {
+                name: t.name,
+                partitions: t
+                    .partitions
+                    .into_iter()
+                    .map(|p| OffsetCommitResponsePartition {
+                        partition_index: p.partition_index,
+                        error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        return OffsetCommitResponse {
+            throttle_time_ms: 0,
+            topics: topic_resps,
+            ..Default::default()
+        };
+    }
     inner.sync_coordinators_if_needed();
+    let validation_code = inner.group_coordinator.read().validate_offset_commit(
+        &req.group_id,
+        req.generation_id_or_member_epoch,
+        &req.member_id,
+        req.group_instance_id.as_deref(),
+    );
+    if validation_code != ErrorCode::None {
+        let topic_resps = req
+            .topics
+            .into_iter()
+            .map(|t| OffsetCommitResponseTopic {
+                name: t.name,
+                partitions: t
+                    .partitions
+                    .into_iter()
+                    .map(|p| OffsetCommitResponsePartition {
+                        partition_index: p.partition_index,
+                        error_code: validation_code.code(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        return OffsetCommitResponse {
+            throttle_time_ms: 0,
+            topics: topic_resps,
+            ..Default::default()
+        };
+    }
+
     let now_ms = inner.clock.now_ms();
     let mut commits = Vec::new();
     let mut repl_commits = Vec::new();
-    let mut topic_resps = Vec::with_capacity(req.topics.len());
+    let mut topic_shapes: Vec<(String, Vec<i32>)> = Vec::with_capacity(req.topics.len());
 
     for t in req.topics {
-        let mut part_resps = Vec::with_capacity(t.partitions.len());
+        let mut part_ids = Vec::with_capacity(t.partitions.len());
         for p in t.partitions {
             let ts = if p.commit_timestamp > 0 {
                 p.commit_timestamp
@@ -357,31 +468,55 @@ pub async fn handle_offset_commit(
                     commit_timestamp_ms: ts,
                 },
             ));
-            part_resps.push(OffsetCommitResponsePartition {
-                partition_index: p.partition_index,
-                error_code: ErrorCode::None.code(),
-                ..Default::default()
-            });
+            part_ids.push(p.partition_index);
         }
-        topic_resps.push(OffsetCommitResponseTopic {
-            name: t.name,
-            partitions: part_resps,
-            ..Default::default()
-        });
+        topic_shapes.push((t.name, part_ids));
     }
 
-    inner
-        .group_coordinator
-        .write()
-        .commit_offsets(&req.group_id, commits);
-    let _ = inner
+    // Commit durably through Control Plane Raft BEFORE updating local memory or acknowledging.
+    let result_code = match inner
         .raft
         .propose(MetadataCommand::CommitGroupOffsets {
-            group_id: req.group_id,
+            group_id: req.group_id.clone(),
             offsets: repl_commits,
         })
-        .await;
-    inner.persist_offsets();
+        .await
+    {
+        Ok(MetadataApplyResult::Ok) => {
+            inner
+                .group_coordinator
+                .write()
+                .commit_offsets(&req.group_id, commits);
+            inner.persist_offsets();
+            ErrorCode::None.code()
+        }
+        Ok(MetadataApplyResult::Error(ec, _)) => ec.code(),
+        Ok(_) => {
+            inner
+                .group_coordinator
+                .write()
+                .commit_offsets(&req.group_id, commits);
+            inner.persist_offsets();
+            ErrorCode::None.code()
+        }
+        Err(_) => ErrorCode::CoordinatorNotAvailable.code(),
+    };
+
+    let topic_resps = topic_shapes
+        .into_iter()
+        .map(|(name, part_ids)| OffsetCommitResponseTopic {
+            name,
+            partitions: part_ids
+                .into_iter()
+                .map(|partition_index| OffsetCommitResponsePartition {
+                    partition_index,
+                    error_code: result_code,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
 
     OffsetCommitResponse {
         throttle_time_ms: 0,
@@ -392,6 +527,7 @@ pub async fn handle_offset_commit(
 
 pub fn handle_offset_fetch(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     api_version: i16,
     req: OffsetFetchRequest,
 ) -> OffsetFetchResponse {
@@ -400,6 +536,17 @@ pub fn handle_offset_fetch(
     if api_version >= 8 && !req.groups.is_empty() {
         let mut groups = Vec::with_capacity(req.groups.len());
         for g in req.groups {
+            if !group_allowed(inner, conn, &g.group_id, OP_DESCRIBE)
+                && !group_allowed(inner, conn, &g.group_id, OP_READ)
+            {
+                groups.push(OffsetFetchResponseGroup {
+                    group_id: g.group_id,
+                    topics: Vec::new(),
+                    error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                    ..Default::default()
+                });
+                continue;
+            }
             let stored = coord.fetch_offsets(&g.group_id, None);
             let topics = match g.topics {
                 None => group_offsets_to_batched_topics(&stored),
@@ -449,6 +596,17 @@ pub fn handle_offset_fetch(
         return OffsetFetchResponse {
             throttle_time_ms: 0,
             groups,
+            ..Default::default()
+        };
+    }
+
+    if !group_allowed(inner, conn, &req.group_id, OP_DESCRIBE)
+        && !group_allowed(inner, conn, &req.group_id, OP_READ)
+    {
+        return OffsetFetchResponse {
+            throttle_time_ms: 0,
+            topics: Vec::new(),
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
             ..Default::default()
         };
     }
@@ -553,8 +711,16 @@ fn group_offsets_to_batched_topics(
 
 pub async fn handle_offset_delete(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: OffsetDeleteRequest,
 ) -> OffsetDeleteResponse {
+    if !group_allowed(inner, conn, &req.group_id, OP_DELETE) {
+        return OffsetDeleteResponse {
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            throttle_time_ms: 0,
+            topics: Vec::new(),
+        };
+    }
     inner.sync_coordinators_if_needed();
     let mut tps = Vec::new();
     for t in &req.topics {
@@ -598,17 +764,22 @@ pub async fn handle_offset_delete(
     }
 }
 
-pub fn handle_list_groups(inner: &Arc<BrokerInner>, req: ListGroupsRequest) -> ListGroupsResponse {
+pub fn handle_list_groups(
+    inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
+    req: ListGroupsRequest,
+) -> ListGroupsResponse {
     inner.sync_coordinators_if_needed();
     let all = inner.group_coordinator.read().list_groups();
     let groups = all
         .into_iter()
-        .filter(|(_, _, state, gtype)| {
-            (req.states_filter.is_empty()
-                || req
-                    .states_filter
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(state)))
+        .filter(|(gid, _, state, gtype)| {
+            group_allowed(inner, conn, gid, OP_DESCRIBE)
+                && (req.states_filter.is_empty()
+                    || req
+                        .states_filter
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(state)))
                 && (req.types_filter.is_empty()
                     || req
                         .types_filter
@@ -633,6 +804,7 @@ pub fn handle_list_groups(inner: &Arc<BrokerInner>, req: ListGroupsRequest) -> L
 
 pub fn handle_describe_groups(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeGroupsRequest,
 ) -> DescribeGroupsResponse {
     inner.sync_coordinators_if_needed();
@@ -640,39 +812,48 @@ pub fn handle_describe_groups(
     let groups = req
         .groups
         .into_iter()
-        .map(|gid| match coord.describe_classic_group(&gid) {
-            Some(g) => DescribedGroup {
-                error_code: ErrorCode::None.code(),
-                group_id: g.group_id.clone(),
-                group_state: g.state.as_kafka_str().to_string(),
-                protocol_type: g.protocol_type.clone(),
-                protocol_data: g.protocol_name.clone(),
-                members: g
-                    .members
-                    .values()
-                    .map(|m| DescribedGroupMember {
-                        member_id: m.member_id.clone(),
-                        group_instance_id: m.group_instance_id.clone(),
-                        client_id: m.client_id.clone(),
-                        client_host: m.client_host.clone(),
-                        member_metadata: m
-                            .protocols
-                            .first()
-                            .map(|(_, b)| b.clone())
-                            .unwrap_or_default(),
-                        member_assignment: m.assignment.clone(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                authorized_operations: -2_147_483_648,
-                ..Default::default()
-            },
-            None => DescribedGroup {
-                error_code: ErrorCode::None.code(),
-                group_id: gid,
-                group_state: "Dead".into(),
-                ..Default::default()
-            },
+        .map(|gid| {
+            if !group_allowed(inner, conn, &gid, OP_DESCRIBE) {
+                return DescribedGroup {
+                    error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                    group_id: gid,
+                    ..Default::default()
+                };
+            }
+            match coord.describe_classic_group(&gid) {
+                Some(g) => DescribedGroup {
+                    error_code: ErrorCode::None.code(),
+                    group_id: g.group_id.clone(),
+                    group_state: g.state.as_kafka_str().to_string(),
+                    protocol_type: g.protocol_type.clone(),
+                    protocol_data: g.protocol_name.clone(),
+                    members: g
+                        .members
+                        .values()
+                        .map(|m| DescribedGroupMember {
+                            member_id: m.member_id.clone(),
+                            group_instance_id: m.group_instance_id.clone(),
+                            client_id: m.client_id.clone(),
+                            client_host: m.client_host.clone(),
+                            member_metadata: m
+                                .protocols
+                                .first()
+                                .map(|(_, b)| b.clone())
+                                .unwrap_or_default(),
+                            member_assignment: m.assignment.clone(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    authorized_operations: -2_147_483_648,
+                    ..Default::default()
+                },
+                None => DescribedGroup {
+                    error_code: ErrorCode::None.code(),
+                    group_id: gid,
+                    group_state: "Dead".into(),
+                    ..Default::default()
+                },
+            }
         })
         .collect();
     DescribeGroupsResponse {
@@ -684,6 +865,7 @@ pub fn handle_describe_groups(
 
 pub async fn handle_delete_groups(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DeleteGroupsRequest,
 ) -> DeleteGroupsResponse {
     inner.sync_coordinators_if_needed();
@@ -693,6 +875,13 @@ pub async fn handle_delete_groups(
         req.groups_names
             .into_iter()
             .map(|gid| {
+                if !group_allowed(inner, conn, &gid, OP_DELETE) {
+                    return DeletableGroupResult {
+                        group_id: gid,
+                        error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                        ..Default::default()
+                    };
+                }
                 let code = coord.delete_group(&gid);
                 if code == ErrorCode::None {
                     deleted_gids.push(gid.clone());
@@ -725,6 +914,14 @@ pub fn handle_kip848_heartbeat(
     client_id: Option<&str>,
     req: ConsumerGroupHeartbeatRequest,
 ) -> ConsumerGroupHeartbeatResponse {
+    if !group_allowed(inner, conn, &req.group_id, OP_READ) {
+        return ConsumerGroupHeartbeatResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            error_message: Some("not authorized to access consumer group".into()),
+            ..Default::default()
+        };
+    }
     let meta = inner.metadata_cache.load();
     let out = inner.group_coordinator.write().kip848_heartbeat(
         Kip848HeartbeatInput {
@@ -767,6 +964,7 @@ pub fn handle_kip848_heartbeat(
 
 pub fn handle_kip848_describe(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: ConsumerGroupDescribeRequest,
 ) -> ConsumerGroupDescribeResponse {
     let coord = inner.group_coordinator.read();
@@ -774,61 +972,70 @@ pub fn handle_kip848_describe(
     let groups = req
         .group_ids
         .into_iter()
-        .map(|gid| match coord.describe_kip848_group(&gid) {
-            Some(g) => Kip848DescribedGroup {
-                error_code: ErrorCode::None.code(),
-                group_id: g.group_id.clone(),
-                group_state: if g.members.is_empty() {
-                    "Empty".into()
-                } else {
-                    "Stable".into()
-                },
-                group_epoch: g.group_epoch,
-                assignment_epoch: g.target_assignment_epoch,
-                assignor_name: g.assignor.clone(),
-                members: g
-                    .members
-                    .values()
-                    .map(|m| {
-                        let tps: Vec<Kip848DescTopicPartitions> = m
-                            .assigned_partitions
-                            .iter()
-                            .map(|(&tid, pids)| Kip848DescTopicPartitions {
-                                topic_id: tid,
-                                topic_name: meta
-                                    .topic_by_id(&tid)
-                                    .map(|t| t.name.clone())
-                                    .unwrap_or_default(),
-                                partitions: pids.clone(),
+        .map(|gid| {
+            if !group_allowed(inner, conn, &gid, OP_DESCRIBE) {
+                return Kip848DescribedGroup {
+                    error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                    group_id: gid,
+                    ..Default::default()
+                };
+            }
+            match coord.describe_kip848_group(&gid) {
+                Some(g) => Kip848DescribedGroup {
+                    error_code: ErrorCode::None.code(),
+                    group_id: g.group_id.clone(),
+                    group_state: if g.members.is_empty() {
+                        "Empty".into()
+                    } else {
+                        "Stable".into()
+                    },
+                    group_epoch: g.group_epoch,
+                    assignment_epoch: g.target_assignment_epoch,
+                    assignor_name: g.assignor.clone(),
+                    members: g
+                        .members
+                        .values()
+                        .map(|m| {
+                            let tps: Vec<Kip848DescTopicPartitions> = m
+                                .assigned_partitions
+                                .iter()
+                                .map(|(&tid, pids)| Kip848DescTopicPartitions {
+                                    topic_id: tid,
+                                    topic_name: meta
+                                        .topic_by_id(&tid)
+                                        .map(|t| t.name.clone())
+                                        .unwrap_or_default(),
+                                    partitions: pids.clone(),
+                                    ..Default::default()
+                                })
+                                .collect();
+                            let assign = Kip848DescAssignment {
+                                topic_partitions: tps,
                                 ..Default::default()
-                            })
-                            .collect();
-                        let assign = Kip848DescAssignment {
-                            topic_partitions: tps,
-                            ..Default::default()
-                        };
-                        Kip848DescMember {
-                            member_id: m.member_id.clone(),
-                            instance_id: m.instance_id.clone(),
-                            rack_id: m.rack_id.clone(),
-                            member_epoch: m.member_epoch,
-                            client_id: m.client_id.clone(),
-                            client_host: m.client_host.clone(),
-                            subscribed_topic_names: m.subscribed_topics.clone(),
-                            assignment: assign.clone(),
-                            target_assignment: assign,
-                            ..Default::default()
-                        }
-                    })
-                    .collect(),
-                authorized_operations: -2_147_483_648,
-                ..Default::default()
-            },
-            None => Kip848DescribedGroup {
-                error_code: ErrorCode::GroupIdNotFound.code(),
-                group_id: gid,
-                ..Default::default()
-            },
+                            };
+                            Kip848DescMember {
+                                member_id: m.member_id.clone(),
+                                instance_id: m.instance_id.clone(),
+                                rack_id: m.rack_id.clone(),
+                                member_epoch: m.member_epoch,
+                                client_id: m.client_id.clone(),
+                                client_host: m.client_host.clone(),
+                                subscribed_topic_names: m.subscribed_topics.clone(),
+                                assignment: assign.clone(),
+                                target_assignment: assign,
+                                ..Default::default()
+                            }
+                        })
+                        .collect(),
+                    authorized_operations: -2_147_483_648,
+                    ..Default::default()
+                },
+                None => Kip848DescribedGroup {
+                    error_code: ErrorCode::GroupIdNotFound.code(),
+                    group_id: gid,
+                    ..Default::default()
+                },
+            }
         })
         .collect();
     ConsumerGroupDescribeResponse {

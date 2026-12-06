@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
-use rk_common::{RkError, RkResult, TopicPartition};
+use rk_common::{ErrorCode, RkError, RkResult, TopicPartition};
 
 use crate::hot_tail::GlobalHotTailBudget;
 use crate::io::{PosixIo, StorageIo};
@@ -15,6 +15,7 @@ use crate::log::{PartitionLog, PartitionLogConfig};
 pub struct StorageManager {
     data_dirs: Vec<PathBuf>,
     offline_dirs: RwLock<HashSet<PathBuf>>,
+    offline_partitions: DashMap<TopicPartition, String>,
     io: Arc<dyn StorageIo>,
     default_log_config: PartitionLogConfig,
     partitions: DashMap<TopicPartition, Arc<RwLock<PartitionLog>>>,
@@ -37,10 +38,14 @@ impl StorageManager {
         if data_dirs.is_empty() {
             return Err(RkError::Config("at least one data_dir required".into()));
         }
+        let mut clean_dirs = HashSet::new();
         for dir in &data_dirs {
             io.create_dir_all(dir)?;
             let marker = dir.join(".rustkafka_cleanshutdown");
-            let _ = io.remove_file(&marker);
+            if io.exists(&marker) {
+                clean_dirs.insert(dir.clone());
+                let _ = io.remove_file(&marker);
+            }
         }
 
         // Enforce a single broker-wide shared hot-tail RAM budget across all partitions
@@ -56,17 +61,19 @@ impl StorageManager {
         let mgr = Self {
             data_dirs,
             offline_dirs: RwLock::new(HashSet::new()),
+            offline_partitions: DashMap::new(),
             io,
             default_log_config,
             partitions: DashMap::new(),
             partition_dirs: DashMap::new(),
         };
-        mgr.discover_existing_partitions()?;
+        mgr.discover_existing_partitions(&clean_dirs)?;
         Ok(mgr)
     }
 
-    fn discover_existing_partitions(&self) -> RkResult<()> {
+    fn discover_existing_partitions(&self, clean_dirs: &HashSet<PathBuf>) -> RkResult<()> {
         for base_dir in &self.data_dirs {
+            let clean_shutdown = clean_dirs.contains(base_dir);
             for entry in std::fs::read_dir(base_dir)? {
                 let entry = entry?;
                 if !entry.file_type()?.is_dir() {
@@ -79,14 +86,28 @@ impl StorageManager {
                     && topic != rk_common::INTERNAL_CLUSTER_METADATA_TOPIC
                 {
                     let tp = TopicPartition::new(topic, partition);
-                    let log = PartitionLog::open(
+                    match PartitionLog::open_with_clean_flag(
                         entry.path(),
                         self.default_log_config.clone(),
                         Arc::clone(&self.io),
-                    )?;
-                    self.partitions
-                        .insert(tp.clone(), Arc::new(RwLock::new(log)));
-                    self.partition_dirs.insert(tp, base_dir.clone());
+                        clean_shutdown,
+                    ) {
+                        Ok(log) => {
+                            self.partitions
+                                .insert(tp.clone(), Arc::new(RwLock::new(log)));
+                            self.partition_dirs.insert(tp, base_dir.clone());
+                        }
+                        Err(RkError::CorruptData(reason)) => {
+                            tracing::error!(
+                                partition = %tp,
+                                path = %entry.path().display(),
+                                reason = %reason,
+                                "quarantining corrupt partition offline instead of truncating data"
+                            );
+                            self.offline_partitions.insert(tp, reason);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
         }
@@ -97,6 +118,12 @@ impl StorageManager {
         &self,
         tp: &TopicPartition,
     ) -> RkResult<Arc<RwLock<PartitionLog>>> {
+        if let Some(reason) = self.offline_partitions.get(tp) {
+            return Err(RkError::kafka(
+                ErrorCode::KafkaStorageError,
+                format!("partition {tp} is offline due to corruption: {}", reason.value()),
+            ));
+        }
         if let Some(existing) = self.partitions.get(tp) {
             return Ok(Arc::clone(existing.value()));
         }
@@ -152,6 +179,18 @@ impl StorageManager {
 
     pub fn is_dir_offline(&self, dir: &PathBuf) -> bool {
         self.offline_dirs.read().contains(dir)
+    }
+
+    pub fn offline_partitions(&self) -> Vec<TopicPartition> {
+        self.offline_partitions
+            .iter()
+            .map(|e| e.key().clone())
+            .collect()
+    }
+
+    pub fn has_healthy_data_dir(&self) -> bool {
+        let offline = self.offline_dirs.read();
+        self.data_dirs.iter().any(|d| !offline.contains(d))
     }
 
     fn choose_healthy_dir(&self) -> RkResult<PathBuf> {

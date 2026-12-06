@@ -93,6 +93,14 @@ pub struct DelegationTokenRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicatedAbortedTxn {
+    pub producer_id: ProducerId,
+    pub first_offset: Offset,
+    pub last_offset: Offset,
+    pub last_stable_offset: Offset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteSegmentMetadata {
     pub segment_id: String,
     pub topic: String,
@@ -103,6 +111,8 @@ pub struct RemoteSegmentMetadata {
     pub max_timestamp: TimestampMs,
     pub size_bytes: u64,
     pub object_key: String,
+    #[serde(default)]
+    pub aborted_txns: Vec<ReplicatedAbortedTxn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +512,29 @@ impl ClusterMetadata {
                     part.elr.retain(|id| !new_isr.contains(id));
                 }
                 part.isr = new_isr;
+                // Phase 3 of 3-phase partition reassignment: once all target replicas have
+                // caught up and joined ISR, transfer leadership if needed and drop removing replicas.
+                if !part.adding_replicas.is_empty() || !part.removing_replicas.is_empty() {
+                    let target_replicas: Vec<NodeId> = part
+                        .replicas
+                        .iter()
+                        .copied()
+                        .filter(|id| !part.removing_replicas.contains(id))
+                        .collect();
+                    if !target_replicas.is_empty()
+                        && target_replicas.iter().all(|id| part.isr.contains(id))
+                    {
+                        if !target_replicas.contains(&part.leader) {
+                            part.leader = target_replicas[0];
+                            part.leader_epoch += 1;
+                        }
+                        part.replicas = target_replicas;
+                        part.isr.retain(|id| part.replicas.contains(id));
+                        part.elr.retain(|id| part.replicas.contains(id));
+                        part.adding_replicas.clear();
+                        part.removing_replicas.clear();
+                    }
+                }
                 MetadataApplyResult::Ok
             }
             MetadataCommand::ElectLeader {
@@ -575,6 +608,25 @@ impl ClusterMetadata {
                 partition,
                 new_replicas,
             } => {
+                if new_replicas.is_empty() {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidReplicaAssignment,
+                        "new_replicas cannot be empty".into(),
+                    );
+                }
+                let unique: BTreeSet<NodeId> = new_replicas.iter().copied().collect();
+                if unique.len() != new_replicas.len() {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidReplicaAssignment,
+                        "duplicate replica ids in reassignment".into(),
+                    );
+                }
+                if new_replicas.iter().any(|id| !self.brokers.contains_key(id)) {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::InvalidReplicaAssignment,
+                        "reassignment references unknown broker id".into(),
+                    );
+                }
                 let Some(part) = self
                     .topics
                     .get_mut(&topic)
@@ -585,21 +637,73 @@ impl ClusterMetadata {
                         format!("unknown partition {topic}-{partition}"),
                     );
                 };
-                if new_replicas.is_empty() {
+
+                let oar = part.replicas.clone();
+                if oar == new_replicas {
+                    part.adding_replicas.clear();
+                    part.removing_replicas.clear();
+                    return MetadataApplyResult::Ok;
+                }
+
+                // If every target replica is ALREADY in ISR (e.g. shrinking RF or reordering
+                // among caught-up replicas), complete safely right away without losing data.
+                if new_replicas.iter().all(|id| part.isr.contains(id)) {
+                    part.replicas = new_replicas.clone();
+                    part.isr.retain(|id| new_replicas.contains(id));
+                    part.elr.retain(|id| new_replicas.contains(id));
+                    if !new_replicas.contains(&part.leader) {
+                        part.leader = new_replicas[0];
+                        part.leader_epoch += 1;
+                    }
+                    part.adding_replicas.clear();
+                    part.removing_replicas.clear();
+                    return MetadataApplyResult::Ok;
+                }
+
+                // Phase 1 (KIP-455 safe reassignment): expand replicas to RAR U OAR, preserve
+                // current leader & ISR, and let adding_replicas replicate & join ISR before
+                // Phase 3 transfers leadership and removes old replicas.
+                let adding: Vec<NodeId> = new_replicas
+                    .iter()
+                    .copied()
+                    .filter(|id| !oar.contains(id))
+                    .collect();
+                let removing: Vec<NodeId> = oar
+                    .iter()
+                    .copied()
+                    .filter(|id| !new_replicas.contains(id))
+                    .collect();
+                let mut union = new_replicas;
+                for &old_id in &oar {
+                    if !union.contains(&old_id) {
+                        union.push(old_id);
+                    }
+                }
+                part.replicas = union;
+                part.adding_replicas = adding;
+                part.removing_replicas = removing;
+                MetadataApplyResult::Ok
+            }
+            MetadataCommand::CancelPartitionReassignment { topic, partition } => {
+                let Some(part) = self
+                    .topics
+                    .get_mut(&topic)
+                    .and_then(|t| t.partitions.get_mut(&partition))
+                else {
                     return MetadataApplyResult::Error(
-                        ErrorCode::InvalidReplicaAssignment,
-                        "new_replicas cannot be empty".into(),
+                        ErrorCode::UnknownTopicOrPartition,
+                        format!("unknown partition {topic}-{partition}"),
+                    );
+                };
+                if part.adding_replicas.is_empty() && part.removing_replicas.is_empty() {
+                    return MetadataApplyResult::Error(
+                        ErrorCode::NoReassignmentInProgress,
+                        format!("no reassignment in progress for {topic}-{partition}"),
                     );
                 }
-                part.replicas = new_replicas.clone();
-                part.isr.retain(|id| new_replicas.contains(id));
-                if part.isr.is_empty() {
-                    part.isr.push(new_replicas[0]);
-                }
-                if !new_replicas.contains(&part.leader) {
-                    part.leader = part.isr[0];
-                    part.leader_epoch += 1;
-                }
+                let adding: BTreeSet<NodeId> = part.adding_replicas.iter().copied().collect();
+                part.replicas.retain(|id| !adding.contains(id));
+                part.isr.retain(|id| part.replicas.contains(id));
                 part.adding_replicas.clear();
                 part.removing_replicas.clear();
                 MetadataApplyResult::Ok
@@ -856,6 +960,10 @@ pub enum MetadataCommand {
         topic: String,
         partition: PartitionId,
         new_replicas: Vec<NodeId>,
+    },
+    CancelPartitionReassignment {
+        topic: String,
+        partition: PartitionId,
     },
     UpdateTopicConfigs {
         topic: String,
@@ -1244,6 +1352,7 @@ mod tests {
             max_timestamp: 5000,
             size_bytes: 1024,
             object_key: "segments/orders-0/00000000000000000000-seg-1.log".into(),
+            aborted_txns: Vec::new(),
         }));
         assert_eq!(
             meta.remote_segments_for(&TopicPartition::new("orders", 0))

@@ -306,6 +306,24 @@ impl TransactionCoordinator {
                     group_offsets_to_commit: BTreeMap::new(),
                 });
             }
+            // Resumable re-delivery while a previous EndTxn is still finishing markers/offsets
+            if (is_commit && meta.state == TxnState::PrepareCommit)
+                || (!is_commit && meta.state == TxnState::PrepareAbort)
+            {
+                let partitions = meta.partitions.iter().cloned().collect();
+                let group_offsets_to_commit = if is_commit {
+                    meta.pending_group_offsets.clone()
+                } else {
+                    BTreeMap::new()
+                };
+                return Ok(EndTxnPlan {
+                    producer_id,
+                    producer_epoch,
+                    is_commit,
+                    partitions,
+                    group_offsets_to_commit,
+                });
+            }
             return Err(RkError::kafka(
                 ErrorCode::InvalidTxnState,
                 format!("cannot end txn in state {:?}", meta.state),
@@ -336,6 +354,31 @@ impl TransactionCoordinator {
             partitions,
             group_offsets_to_commit,
         })
+    }
+
+    /// Reverts an unpersisted `Prepare*` transition back to `Ongoing` if Raft persistence fails
+    /// before any markers are dispatched.
+    pub fn rollback_prepare(&mut self, transactional_id: &str) {
+        if let Some(meta) = self.txns.get_mut(transactional_id)
+            && matches!(meta.state, TxnState::PrepareCommit | TxnState::PrepareAbort)
+        {
+            meta.state = TxnState::Ongoing;
+        }
+    }
+
+    /// Removes a partition whose Commit/Abort marker has been durably acknowledged so retries
+    /// are strictly idempotent and only target remaining partitions.
+    pub fn mark_partition_marker_written(&mut self, transactional_id: &str, tp: &TopicPartition) {
+        if let Some(meta) = self.txns.get_mut(transactional_id) {
+            meta.partitions.remove(tp);
+        }
+    }
+
+    /// Removes a consumer group's staged transactional offsets once durably committed via Raft.
+    pub fn mark_group_offsets_committed(&mut self, transactional_id: &str, group_id: &str) {
+        if let Some(meta) = self.txns.get_mut(transactional_id) {
+            meta.pending_group_offsets.remove(group_id);
+        }
     }
 
     pub fn complete_end_txn(

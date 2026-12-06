@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use rk_common::{ErrorCode, TopicPartition};
+use rk_common::{ErrorCode, RkError, RkResult, TopicPartition};
 use rk_coordinator::{CommittedOffset, EndTxnPlan};
 use rk_metadata::{MetadataApplyResult, MetadataCommand, ReplicatedOffsetRecord};
-use rk_protocol::RequestBody;
-use rk_protocol::build_txn_control_batch;
+use rk_protocol::{RequestBody, ResponseBody, build_txn_control_batch};
+use rk_replication::LeaderReplicaState;
 use rk_protocol::messages::add_offsets_to_txn_request::AddOffsetsToTxnRequest;
 use rk_protocol::messages::add_offsets_to_txn_response::AddOffsetsToTxnResponse;
 use rk_protocol::messages::add_partitions_to_txn_request::AddPartitionsToTxnRequest;
@@ -40,9 +40,26 @@ use rk_protocol::messages::write_txn_markers_response::{
     WritableTxnMarkerPartitionResult, WritableTxnMarkerResult, WritableTxnMarkerTopicResult,
     WriteTxnMarkersResponse,
 };
+use rk_security::{
+    OP_CLUSTER_ACTION, OP_DESCRIBE, OP_READ, OP_WRITE, RESOURCE_CLUSTER, RESOURCE_GROUP,
+    RESOURCE_TOPIC, RESOURCE_TRANSACTIONAL_ID,
+};
 use rk_storage::AbortedTxn;
 
 use crate::broker::BrokerInner;
+use crate::connection::ConnectionContext;
+
+fn txn_allowed(inner: &BrokerInner, conn: &ConnectionContext, tid: &str, op: i8) -> bool {
+    let meta = inner.metadata_cache.load();
+    inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_TRANSACTIONAL_ID,
+        tid,
+        op,
+        &meta.acls,
+    )
+}
 
 /// Downgrades `PRODUCER_FENCED (90)` to `INVALID_PRODUCER_EPOCH (47)` for legacy API versions
 /// prior to KIP-588 (`EndTxn`/`AddPartitionsToTxn`/`AddOffsetsToTxn` < v2).
@@ -54,23 +71,45 @@ fn map_txn_error_code(err: ErrorCode, api_version: i16, min_fenced_version: i16)
     }
 }
 
-async fn replicate_txn_state(inner: &Arc<BrokerInner>, transactional_id: &str) {
-    let snapshot = inner
+async fn replicate_txn_state(inner: &Arc<BrokerInner>, transactional_id: &str) -> RkResult<()> {
+    let Some(rec) = inner
         .txn_coordinator
         .read()
-        .export_replicated(transactional_id);
-    if let Some(rec) = snapshot {
-        let _ = inner
-            .raft
-            .propose(MetadataCommand::UpsertTransaction(rec))
-            .await;
+        .export_replicated(transactional_id)
+    else {
+        return Ok(());
+    };
+    match inner
+        .raft
+        .propose(MetadataCommand::UpsertTransaction(rec))
+        .await
+    {
+        Ok(MetadataApplyResult::Ok) => Ok(()),
+        Ok(MetadataApplyResult::Error(code, msg)) => Err(RkError::kafka(code, msg)),
+        Ok(_) => Ok(()),
+        Err(e) => Err(RkError::kafka(
+            ErrorCode::CoordinatorNotAvailable,
+            format!("raft transaction replication failed: {e}"),
+        )),
     }
 }
 
 pub async fn handle_init_producer_id(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: InitProducerIdRequest,
 ) -> InitProducerIdResponse {
+    if let Some(tid) = req.transactional_id.as_deref()
+        && !txn_allowed(inner, conn, tid, OP_WRITE)
+    {
+        return InitProducerIdResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::TransactionalIdAuthorizationFailed.code(),
+            producer_id: -1,
+            producer_epoch: -1,
+            ..Default::default()
+        };
+    }
     inner.sync_coordinators_if_needed();
     let now_ms = inner.clock.now_ms();
     // Allocate a durable ProducerId block from Controller Raft if requested for first time
@@ -100,8 +139,16 @@ pub async fn handle_init_producer_id(
     );
     match init_res {
         Ok((pid, epoch)) => {
-            if let Some(tid) = req.transactional_id.as_deref() {
-                replicate_txn_state(inner, tid).await;
+            if let Some(tid) = req.transactional_id.as_deref()
+                && let Err(err) = replicate_txn_state(inner, tid).await
+            {
+                return InitProducerIdResponse {
+                    throttle_time_ms: 0,
+                    error_code: err.to_error_code().code(),
+                    producer_id: -1,
+                    producer_epoch: -1,
+                    ..Default::default()
+                };
             }
             InitProducerIdResponse {
                 throttle_time_ms: 0,
@@ -123,10 +170,12 @@ pub async fn handle_init_producer_id(
 
 pub async fn handle_add_partitions_to_txn(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     api_version: i16,
     req: AddPartitionsToTxnRequest,
 ) -> AddPartitionsToTxnResponse {
     inner.sync_coordinators_if_needed();
+    let meta = inner.metadata_cache.load();
     let now_ms = inner.clock.now_ms();
 
     if api_version >= 4 && !req.transactions.is_empty() {
@@ -135,40 +184,101 @@ pub async fn handle_add_partitions_to_txn(
         {
             let mut tc = inner.txn_coordinator.write();
             for t in req.transactions {
+                if !inner.authorizer.is_allowed(
+                    &conn.principal,
+                    &conn.peer_host,
+                    RESOURCE_TRANSACTIONAL_ID,
+                    &t.transactional_id,
+                    OP_WRITE,
+                    &meta.acls,
+                ) {
+                    let topic_results = t
+                        .topics
+                        .into_iter()
+                        .map(|top| AddPartitionsToTxnTopicResult {
+                            name: top.name,
+                            results_by_partition: top
+                                .partitions
+                                .into_iter()
+                                .map(|pid| AddPartitionsToTxnPartitionResult {
+                                    partition_index: pid,
+                                    partition_error_code:
+                                        ErrorCode::TransactionalIdAuthorizationFailed.code(),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            ..Default::default()
+                        })
+                        .collect();
+                    results_by_transaction.push(AddPartitionsToTxnResult {
+                        transactional_id: t.transactional_id,
+                        topic_results,
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 let mut tps = Vec::new();
                 for top in &t.topics {
-                    for &pid in &top.partitions {
-                        tps.push(TopicPartition::new(&top.name, pid));
+                    if inner.authorizer.is_allowed(
+                        &conn.principal,
+                        &conn.peer_host,
+                        RESOURCE_TOPIC,
+                        &top.name,
+                        OP_WRITE,
+                        &meta.acls,
+                    ) {
+                        for &pid in &top.partitions {
+                            tps.push(TopicPartition::new(&top.name, pid));
+                        }
                     }
                 }
-                let code = match tc.add_partitions_to_txn(
-                    &t.transactional_id,
-                    t.producer_id,
-                    t.producer_epoch,
-                    &tps,
-                    now_ms,
-                ) {
-                    Ok(()) => {
-                        tids_to_replicate.push(t.transactional_id.clone());
-                        ErrorCode::None.code()
+                let code = if tps.is_empty() && !t.topics.is_empty() {
+                    ErrorCode::TopicAuthorizationFailed.code()
+                } else {
+                    match tc.add_partitions_to_txn(
+                        &t.transactional_id,
+                        t.producer_id,
+                        t.producer_epoch,
+                        &tps,
+                        now_ms,
+                    ) {
+                        Ok(()) => {
+                            tids_to_replicate.push(t.transactional_id.clone());
+                            ErrorCode::None.code()
+                        }
+                        Err(e) => map_txn_error_code(e.to_error_code(), api_version, 2),
                     }
-                    Err(e) => map_txn_error_code(e.to_error_code(), api_version, 2),
                 };
                 let topic_results = t
                     .topics
                     .into_iter()
-                    .map(|top| AddPartitionsToTxnTopicResult {
-                        name: top.name,
-                        results_by_partition: top
-                            .partitions
-                            .into_iter()
-                            .map(|pid| AddPartitionsToTxnPartitionResult {
-                                partition_index: pid,
-                                partition_error_code: code,
-                                ..Default::default()
-                            })
-                            .collect(),
-                        ..Default::default()
+                    .map(|top| {
+                        let topic_ok = inner.authorizer.is_allowed(
+                            &conn.principal,
+                            &conn.peer_host,
+                            RESOURCE_TOPIC,
+                            &top.name,
+                            OP_WRITE,
+                            &meta.acls,
+                        );
+                        let pcode = if topic_ok {
+                            code
+                        } else {
+                            ErrorCode::TopicAuthorizationFailed.code()
+                        };
+                        AddPartitionsToTxnTopicResult {
+                            name: top.name,
+                            results_by_partition: top
+                                .partitions
+                                .into_iter()
+                                .map(|pid| AddPartitionsToTxnPartitionResult {
+                                    partition_index: pid,
+                                    partition_error_code: pcode,
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            ..Default::default()
+                        }
                     })
                     .collect();
                 results_by_transaction.push(AddPartitionsToTxnResult {
@@ -179,7 +289,18 @@ pub async fn handle_add_partitions_to_txn(
             }
         }
         for tid in tids_to_replicate {
-            replicate_txn_state(inner, &tid).await;
+            if let Err(err) = replicate_txn_state(inner, &tid).await {
+                let ec = err.to_error_code().code();
+                for tr in &mut results_by_transaction {
+                    if tr.transactional_id == tid {
+                        for top in &mut tr.topic_results {
+                            for p in &mut top.results_by_partition {
+                                p.partition_error_code = ec;
+                            }
+                        }
+                    }
+                }
+            }
         }
         return AddPartitionsToTxnResponse {
             throttle_time_ms: 0,
@@ -189,40 +310,103 @@ pub async fn handle_add_partitions_to_txn(
         };
     }
 
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_TRANSACTIONAL_ID,
+        &req.v3_and_below_transactional_id,
+        OP_WRITE,
+        &meta.acls,
+    ) {
+        let results_by_topic_v3_and_below = req
+            .v3_and_below_topics
+            .into_iter()
+            .map(|top| AddPartitionsToTxnTopicResult {
+                name: top.name,
+                results_by_partition: top
+                    .partitions
+                    .into_iter()
+                    .map(|pid| AddPartitionsToTxnPartitionResult {
+                        partition_index: pid,
+                        partition_error_code: ErrorCode::TransactionalIdAuthorizationFailed.code(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        return AddPartitionsToTxnResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::None.code(),
+            results_by_topic_v3_and_below,
+            ..Default::default()
+        };
+    }
+
     let mut tps = Vec::new();
     for top in &req.v3_and_below_topics {
-        for &pid in &top.partitions {
-            tps.push(TopicPartition::new(&top.name, pid));
+        if inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_TOPIC,
+            &top.name,
+            OP_WRITE,
+            &meta.acls,
+        ) {
+            for &pid in &top.partitions {
+                tps.push(TopicPartition::new(&top.name, pid));
+            }
         }
     }
-    let code = match inner.txn_coordinator.write().add_partitions_to_txn(
-        &req.v3_and_below_transactional_id,
-        req.v3_and_below_producer_id,
-        req.v3_and_below_producer_epoch,
-        &tps,
-        now_ms,
-    ) {
-        Ok(()) => ErrorCode::None.code(),
-        Err(e) => map_txn_error_code(e.to_error_code(), api_version, 2),
+    let mut code = if tps.is_empty() && !req.v3_and_below_topics.is_empty() {
+        ErrorCode::TopicAuthorizationFailed.code()
+    } else {
+        match inner.txn_coordinator.write().add_partitions_to_txn(
+            &req.v3_and_below_transactional_id,
+            req.v3_and_below_producer_id,
+            req.v3_and_below_producer_epoch,
+            &tps,
+            now_ms,
+        ) {
+            Ok(()) => ErrorCode::None.code(),
+            Err(e) => map_txn_error_code(e.to_error_code(), api_version, 2),
+        }
     };
-    if code == ErrorCode::None.code() {
-        replicate_txn_state(inner, &req.v3_and_below_transactional_id).await;
+    if code == ErrorCode::None.code()
+        && let Err(err) = replicate_txn_state(inner, &req.v3_and_below_transactional_id).await
+    {
+        code = err.to_error_code().code();
     }
     let results_by_topic_v3_and_below = req
         .v3_and_below_topics
         .into_iter()
-        .map(|top| AddPartitionsToTxnTopicResult {
-            name: top.name,
-            results_by_partition: top
-                .partitions
-                .into_iter()
-                .map(|pid| AddPartitionsToTxnPartitionResult {
-                    partition_index: pid,
-                    partition_error_code: code,
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
+        .map(|top| {
+            let topic_ok = inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                &top.name,
+                OP_WRITE,
+                &meta.acls,
+            );
+            let pcode = if topic_ok {
+                code
+            } else {
+                ErrorCode::TopicAuthorizationFailed.code()
+            };
+            AddPartitionsToTxnTopicResult {
+                name: top.name,
+                results_by_partition: top
+                    .partitions
+                    .into_iter()
+                    .map(|pid| AddPartitionsToTxnPartitionResult {
+                        partition_index: pid,
+                        partition_error_code: pcode,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }
         })
         .collect();
 
@@ -236,11 +420,34 @@ pub async fn handle_add_partitions_to_txn(
 
 pub async fn handle_add_offsets_to_txn(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     api_version: i16,
     req: AddOffsetsToTxnRequest,
 ) -> AddOffsetsToTxnResponse {
+    if !txn_allowed(inner, conn, &req.transactional_id, OP_WRITE) {
+        return AddOffsetsToTxnResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::TransactionalIdAuthorizationFailed.code(),
+            ..Default::default()
+        };
+    }
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        &req.group_id,
+        OP_READ,
+        &meta.acls,
+    ) {
+        return AddOffsetsToTxnResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            ..Default::default()
+        };
+    }
     inner.sync_coordinators_if_needed();
-    let code = match inner.txn_coordinator.write().add_offsets_to_txn(
+    let mut code = match inner.txn_coordinator.write().add_offsets_to_txn(
         &req.transactional_id,
         req.producer_id,
         req.producer_epoch,
@@ -250,8 +457,10 @@ pub async fn handle_add_offsets_to_txn(
         Ok(()) => ErrorCode::None.code(),
         Err(e) => map_txn_error_code(e.to_error_code(), api_version, 2),
     };
-    if code == ErrorCode::None.code() {
-        replicate_txn_state(inner, &req.transactional_id).await;
+    if code == ErrorCode::None.code()
+        && let Err(err) = replicate_txn_state(inner, &req.transactional_id).await
+    {
+        code = err.to_error_code().code();
     }
     AddOffsetsToTxnResponse {
         throttle_time_ms: 0,
@@ -262,8 +471,55 @@ pub async fn handle_add_offsets_to_txn(
 
 pub async fn handle_txn_offset_commit(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: TxnOffsetCommitRequest,
 ) -> TxnOffsetCommitResponse {
+    let meta = inner.metadata_cache.load();
+    let auth_err = if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_TRANSACTIONAL_ID,
+        &req.transactional_id,
+        OP_WRITE,
+        &meta.acls,
+    ) {
+        Some(ErrorCode::TransactionalIdAuthorizationFailed.code())
+    } else if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        &req.group_id,
+        OP_READ,
+        &meta.acls,
+    ) {
+        Some(ErrorCode::GroupAuthorizationFailed.code())
+    } else {
+        None
+    };
+    if let Some(ec) = auth_err {
+        let topics = req
+            .topics
+            .into_iter()
+            .map(|t| TxnOffsetCommitResponseTopic {
+                name: t.name,
+                partitions: t
+                    .partitions
+                    .into_iter()
+                    .map(|p| TxnOffsetCommitResponsePartition {
+                        partition_index: p.partition_index,
+                        error_code: ec,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+        return TxnOffsetCommitResponse {
+            throttle_time_ms: 0,
+            topics,
+            ..Default::default()
+        };
+    }
     inner.sync_coordinators_if_needed();
     let now_ms = inner.clock.now_ms();
     let mut staged = Vec::new();
@@ -280,7 +536,7 @@ pub async fn handle_txn_offset_commit(
             ));
         }
     }
-    let code = match inner.txn_coordinator.write().stage_txn_offsets(
+    let mut code = match inner.txn_coordinator.write().stage_txn_offsets(
         &req.transactional_id,
         req.producer_id,
         req.producer_epoch,
@@ -291,8 +547,10 @@ pub async fn handle_txn_offset_commit(
         Ok(()) => ErrorCode::None.code(),
         Err(e) => map_txn_error_code(e.to_error_code(), 0, i16::MAX),
     };
-    if code == ErrorCode::None.code() {
-        replicate_txn_state(inner, &req.transactional_id).await;
+    if code == ErrorCode::None.code()
+        && let Err(err) = replicate_txn_state(inner, &req.transactional_id).await
+    {
+        code = err.to_error_code().code();
     }
 
     let topics = req
@@ -322,9 +580,17 @@ pub async fn handle_txn_offset_commit(
 
 pub async fn handle_end_txn(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     api_version: i16,
     req: EndTxnRequest,
 ) -> EndTxnResponse {
+    if !txn_allowed(inner, conn, &req.transactional_id, OP_WRITE) {
+        return EndTxnResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::TransactionalIdAuthorizationFailed.code(),
+            ..Default::default()
+        };
+    }
     inner.sync_coordinators_if_needed();
     let now_ms = inner.clock.now_ms();
     let (plan, coord_epoch) = {
@@ -350,45 +616,91 @@ pub async fn handle_end_txn(
 
     // Persist PrepareCommit / PrepareAbort to Raft BEFORE dispatching markers so a Controller
     // crash mid-propagation is seamlessly recovered by the newly elected Controller.
-    replicate_txn_state(inner, &req.transactional_id).await;
-    execute_end_txn_plan(inner, &req.transactional_id, plan, coord_epoch, now_ms).await;
+    if let Err(err) = replicate_txn_state(inner, &req.transactional_id).await {
+        inner
+            .txn_coordinator
+            .write()
+            .rollback_prepare(&req.transactional_id);
+        return EndTxnResponse {
+            throttle_time_ms: 0,
+            error_code: err.to_error_code().code(),
+            ..Default::default()
+        };
+    }
+
+    let code = match execute_end_txn_plan(inner, &req.transactional_id, plan, coord_epoch, now_ms).await {
+        Ok(()) => ErrorCode::None.code(),
+        Err(err) => err.to_error_code().code(),
+    };
 
     EndTxnResponse {
         throttle_time_ms: 0,
-        error_code: ErrorCode::None.code(),
+        error_code: code,
         ..Default::default()
     }
 }
 
 /// Propagates Commit/Abort markers to local & remote partition leaders, commits staged
-/// consumer offsets via Raft, and transitions the transaction to CompleteCommit/CompleteAbort.
+/// consumer offsets via Raft, and transitions the transaction to CompleteCommit/CompleteAbort
+/// ONLY after every partition marker and staged offset batch has been durably confirmed.
 pub async fn execute_end_txn_plan(
     inner: &Arc<BrokerInner>,
     transactional_id: &str,
     plan: EndTxnPlan,
     coord_epoch: i32,
     now_ms: i64,
-) {
+) -> RkResult<()> {
     let meta = inner.metadata_cache.load();
     let mut remote_by_leader: BTreeMap<i32, BTreeMap<String, Vec<i32>>> = BTreeMap::new();
+    let mut all_ok = true;
+    let mut last_err: Option<RkError> = None;
+
     for tp in &plan.partitions {
-        let pmeta = meta
+        let Some(pmeta) = meta
             .topics
             .get(&tp.topic)
-            .and_then(|t| t.partitions.get(&tp.partition));
-        let leader_id = pmeta.map(|p| p.leader).unwrap_or(inner.config.node_id);
-        let leader_epoch = pmeta.map(|p| p.leader_epoch).unwrap_or(0);
-        if leader_id == inner.config.node_id || leader_id < 0 {
-            write_marker_to_partition(
+            .and_then(|t| t.partitions.get(&tp.partition))
+        else {
+            // Topic/partition was deleted; no marker needed.
+            inner
+                .txn_coordinator
+                .write()
+                .mark_partition_marker_written(transactional_id, tp);
+            continue;
+        };
+        let leader_id = pmeta.leader;
+        let leader_epoch = pmeta.leader_epoch;
+        if leader_id < 0 {
+            all_ok = false;
+            last_err = Some(RkError::kafka(
+                ErrorCode::CoordinatorNotAvailable,
+                format!("partition {tp} currently has no active leader for txn marker"),
+            ));
+            continue;
+        }
+        if leader_id == inner.config.node_id {
+            match write_marker_to_partition(
                 inner,
                 tp,
+                pmeta,
                 leader_epoch,
                 plan.producer_id,
                 plan.producer_epoch,
                 coord_epoch,
                 plan.is_commit,
                 now_ms,
-            );
+            ) {
+                Ok(()) => {
+                    inner
+                        .txn_coordinator
+                        .write()
+                        .mark_partition_marker_written(transactional_id, tp);
+                }
+                Err(err) => {
+                    all_ok = false;
+                    last_err = Some(err);
+                }
+            }
         } else {
             remote_by_leader
                 .entry(leader_id)
@@ -400,103 +712,235 @@ pub async fn execute_end_txn_plan(
     }
 
     for (leader_id, by_topic) in remote_by_leader {
-        if let Some(broker) = meta.brokers.get(&leader_id) {
-            let addr = format!("{}:{}", broker.host, broker.port);
-            let topics: Vec<WritableTxnMarkerTopic> = by_topic
-                .into_iter()
-                .map(|(name, partition_indexes)| WritableTxnMarkerTopic {
-                    name,
-                    partition_indexes,
-                    ..Default::default()
-                })
-                .collect();
-            let marker_req = RequestBody::WriteTxnMarkers(WriteTxnMarkersRequest {
-                markers: vec![WritableTxnMarker {
-                    producer_id: plan.producer_id,
-                    producer_epoch: plan.producer_epoch,
-                    transaction_result: plan.is_commit,
-                    topics,
-                    coordinator_epoch: coord_epoch,
-                    ..Default::default()
-                }],
+        let Some(broker) = meta.brokers.get(&leader_id) else {
+            all_ok = false;
+            last_err = Some(RkError::kafka(
+                ErrorCode::CoordinatorNotAvailable,
+                format!("missing broker metadata for leader {leader_id}"),
+            ));
+            continue;
+        };
+        let addr = format!("{}:{}", broker.host, broker.port);
+        let expected_tps: Vec<TopicPartition> = by_topic
+            .iter()
+            .flat_map(|(t, parts)| parts.iter().map(move |&p| TopicPartition::new(t, p)))
+            .collect();
+        let topics: Vec<WritableTxnMarkerTopic> = by_topic
+            .into_iter()
+            .map(|(name, partition_indexes)| WritableTxnMarkerTopic {
+                name,
+                partition_indexes,
                 ..Default::default()
-            });
-            let _ = crate::replication_task::send_kafka_rpc(&addr, 1, 1, &marker_req).await;
+            })
+            .collect();
+        let marker_req = RequestBody::WriteTxnMarkers(WriteTxnMarkersRequest {
+            markers: vec![WritableTxnMarker {
+                producer_id: plan.producer_id,
+                producer_epoch: plan.producer_epoch,
+                transaction_result: plan.is_commit,
+                topics,
+                coordinator_epoch: coord_epoch,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        match crate::replication_task::send_kafka_rpc(inner.as_ref(), &addr, 1, 1, &marker_req).await {
+            Ok(ResponseBody::WriteTxnMarkers(resp)) => {
+                let mut succeeded = std::collections::BTreeSet::new();
+                for mr in resp.markers {
+                    for tr in mr.topics {
+                        for pr in tr.partitions {
+                            let tp = TopicPartition::new(&tr.name, pr.partition_index);
+                            if pr.error_code == ErrorCode::None.code() {
+                                succeeded.insert(tp);
+                            } else {
+                                all_ok = false;
+                                last_err = Some(RkError::kafka(
+                                    ErrorCode::CoordinatorNotAvailable,
+                                    format!(
+                                        "remote WriteTxnMarkers failed for {tp} with code {}",
+                                        pr.error_code
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let mut tc = inner.txn_coordinator.write();
+                for tp in &expected_tps {
+                    if succeeded.contains(tp) {
+                        tc.mark_partition_marker_written(transactional_id, tp);
+                    } else {
+                        all_ok = false;
+                        last_err.get_or_insert_with(|| {
+                            RkError::kafka(
+                                ErrorCode::CoordinatorNotAvailable,
+                                format!("remote WriteTxnMarkers omitted partition {tp}"),
+                            )
+                        });
+                    }
+                }
+            }
+            Ok(_) => {
+                all_ok = false;
+                last_err = Some(RkError::kafka(
+                    ErrorCode::CoordinatorNotAvailable,
+                    format!("unexpected response to WriteTxnMarkers from {addr}"),
+                ));
+            }
+            Err(err) => {
+                all_ok = false;
+                last_err = Some(RkError::kafka(
+                    ErrorCode::CoordinatorNotAvailable,
+                    format!("remote WriteTxnMarkers RPC to {addr} failed: {err}"),
+                ));
+            }
         }
     }
 
-    // Apply staged consumer group offsets atomically on Commit (locally + Raft replicated)
+    // Apply staged consumer group offsets atomically on Commit ONLY after Raft confirms them.
     if plan.is_commit && !plan.group_offsets_to_commit.is_empty() {
-        let mut repl_groups = Vec::new();
-        {
-            let mut gc = inner.group_coordinator.write();
-            for (group_id, commits) in plan.group_offsets_to_commit {
-                let repl_recs: Vec<(TopicPartition, ReplicatedOffsetRecord)> = commits
-                    .iter()
-                    .map(|(tp, co)| {
-                        (
-                            tp.clone(),
-                            ReplicatedOffsetRecord {
-                                offset: co.offset,
-                                leader_epoch: co.leader_epoch,
-                                metadata: co.metadata.clone(),
-                                commit_timestamp_ms: co.commit_timestamp_ms,
-                            },
-                        )
-                    })
-                    .collect();
-                gc.commit_offsets(&group_id, commits);
-                repl_groups.push((group_id, repl_recs));
+        let mut any_committed = false;
+        for (group_id, commits) in plan.group_offsets_to_commit {
+            let repl_recs: Vec<(TopicPartition, ReplicatedOffsetRecord)> = commits
+                .iter()
+                .map(|(tp, co)| {
+                    (
+                        tp.clone(),
+                        ReplicatedOffsetRecord {
+                            offset: co.offset,
+                            leader_epoch: co.leader_epoch,
+                            metadata: co.metadata.clone(),
+                            commit_timestamp_ms: co.commit_timestamp_ms,
+                        },
+                    )
+                })
+                .collect();
+            match inner
+                .raft
+                .propose(MetadataCommand::CommitGroupOffsets {
+                    group_id: group_id.clone(),
+                    offsets: repl_recs,
+                })
+                .await
+            {
+                Ok(MetadataApplyResult::Ok) => {
+                    inner
+                        .group_coordinator
+                        .write()
+                        .commit_offsets(&group_id, commits);
+                    inner
+                        .txn_coordinator
+                        .write()
+                        .mark_group_offsets_committed(transactional_id, &group_id);
+                    any_committed = true;
+                }
+                Ok(MetadataApplyResult::Error(ec, msg)) => {
+                    all_ok = false;
+                    last_err = Some(RkError::kafka(ec, msg));
+                }
+                Ok(_) => {
+                    inner
+                        .group_coordinator
+                        .write()
+                        .commit_offsets(&group_id, commits);
+                    inner
+                        .txn_coordinator
+                        .write()
+                        .mark_group_offsets_committed(transactional_id, &group_id);
+                    any_committed = true;
+                }
+                Err(err) => {
+                    all_ok = false;
+                    last_err = Some(RkError::kafka(
+                        ErrorCode::CoordinatorNotAvailable,
+                        format!("raft CommitGroupOffsets failed for '{group_id}': {err}"),
+                    ));
+                }
             }
         }
-        for (group_id, offsets) in repl_groups {
-            let _ = inner
-                .raft
-                .propose(MetadataCommand::CommitGroupOffsets { group_id, offsets })
-                .await;
+        if any_committed {
+            inner.persist_offsets();
         }
-        inner.persist_offsets();
+    }
+
+    if !all_ok {
+        // Persist partial progress while keeping transaction in PrepareCommit/PrepareAbort so
+        // Controller recovery retries only the remaining partitions/groups.
+        let _ = replicate_txn_state(inner, transactional_id).await;
+        return Err(last_err.unwrap_or_else(|| {
+            RkError::kafka(
+                ErrorCode::CoordinatorNotAvailable,
+                format!("EndTxn for '{transactional_id}' did not complete all partitions"),
+            )
+        }));
     }
 
     inner
         .txn_coordinator
         .write()
         .complete_end_txn(transactional_id, plan.is_commit, now_ms);
-    replicate_txn_state(inner, transactional_id).await;
+    replicate_txn_state(inner, transactional_id).await?;
+    Ok(())
 }
 
 pub fn handle_write_txn_markers(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: WriteTxnMarkersRequest,
 ) -> WriteTxnMarkersResponse {
     let now_ms = inner.clock.now_ms();
     let meta = inner.metadata_cache.load();
+    let cluster_ok = inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_CLUSTER,
+        "kafka-cluster",
+        OP_CLUSTER_ACTION,
+        &meta.acls,
+    );
     let mut results = Vec::with_capacity(req.markers.len());
     for m in req.markers {
         let mut topic_res = Vec::with_capacity(m.topics.len());
         for t in m.topics {
             let mut part_res = Vec::with_capacity(t.partition_indexes.len());
             for pid in t.partition_indexes {
+                if !cluster_ok {
+                    part_res.push(WritableTxnMarkerPartitionResult {
+                        partition_index: pid,
+                        error_code: ErrorCode::ClusterAuthorizationFailed.code(),
+                        ..Default::default()
+                    });
+                    continue;
+                }
                 let tp = TopicPartition::new(&t.name, pid);
-                let epoch = meta
+                let code = match meta
                     .topics
                     .get(&t.name)
                     .and_then(|tm| tm.partitions.get(&pid))
-                    .map(|p| p.leader_epoch)
-                    .unwrap_or(0);
-                write_marker_to_partition(
-                    inner,
-                    &tp,
-                    epoch,
-                    m.producer_id,
-                    m.producer_epoch,
-                    m.coordinator_epoch,
-                    m.transaction_result,
-                    now_ms,
-                );
+                {
+                    None => ErrorCode::UnknownTopicOrPartition.code(),
+                    Some(pmeta) if pmeta.leader != inner.config.node_id => {
+                        ErrorCode::NotLeaderOrFollower.code()
+                    }
+                    Some(pmeta) => match write_marker_to_partition(
+                        inner,
+                        &tp,
+                        pmeta,
+                        pmeta.leader_epoch,
+                        m.producer_id,
+                        m.producer_epoch,
+                        m.coordinator_epoch,
+                        m.transaction_result,
+                        now_ms,
+                    ) {
+                        Ok(()) => ErrorCode::None.code(),
+                        Err(e) => e.to_error_code().code(),
+                    },
+                };
                 part_res.push(WritableTxnMarkerPartitionResult {
                     partition_index: pid,
-                    error_code: ErrorCode::None.code(),
+                    error_code: code,
                     ..Default::default()
                 });
             }
@@ -522,19 +966,18 @@ pub fn handle_write_txn_markers(
 fn write_marker_to_partition(
     inner: &Arc<BrokerInner>,
     tp: &TopicPartition,
+    pmeta: &rk_metadata::PartitionMetadata,
     leader_epoch: i32,
     producer_id: i64,
     producer_epoch: i16,
     coordinator_epoch: i32,
     is_commit: bool,
     now_ms: i64,
-) {
-    let Ok(log_arc) = inner.storage.get_or_create_partition(tp) else {
-        return;
-    };
+) -> RkResult<()> {
+    let log_arc = inner.storage.get_or_create_partition(tp)?;
     let mut log = log_arc.write();
     let next_offset = log.log_end_offset();
-    if let Ok(marker) = build_txn_control_batch(
+    let marker = build_txn_control_batch(
         next_offset,
         leader_epoch,
         now_ms,
@@ -542,8 +985,18 @@ fn write_marker_to_partition(
         producer_epoch,
         coordinator_epoch,
         is_commit,
-    ) {
-        let _ = log.append_raw(marker, leader_epoch, now_ms, true);
+    )?;
+    let single_isr = pmeta.isr.len() <= 1;
+    let ar = log.append_raw(marker, leader_epoch, now_ms, single_isr)?;
+    if single_isr {
+        log.set_high_watermark(ar.next_offset);
+    } else {
+        let mut lst = inner
+            .leader_states
+            .entry(tp.clone())
+            .or_insert_with(|| LeaderReplicaState::from_metadata(pmeta, ar.base_offset, now_ms));
+        let new_hw = lst.update_leader_leo(ar.next_offset);
+        log.set_high_watermark(new_hw);
     }
 
     let first_offset = inner
@@ -553,12 +1006,12 @@ fn write_marker_to_partition(
 
     if !is_commit && let Some(first_off) = first_offset {
         let hw = log.high_watermark();
-        let _ = log.record_aborted_txn(AbortedTxn {
+        log.record_aborted_txn(AbortedTxn {
             producer_id,
             first_offset: first_off,
             last_offset: next_offset,
             last_stable_offset: hw,
-        });
+        })?;
     }
 
     let lso = inner
@@ -567,15 +1020,13 @@ fn write_marker_to_partition(
         .map(|psm| psm.compute_lso(log.high_watermark()))
         .unwrap_or_else(|| log.high_watermark());
     log.set_last_stable_offset(lso);
-    let new_leo = log.log_end_offset();
-    if let Some(mut lst) = inner.leader_states.get_mut(tp) {
-        lst.update_leader_leo(new_leo);
-    }
     inner.purgatory.notify_hw_advanced(tp);
+    Ok(())
 }
 
 pub fn handle_describe_transactions(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeTransactionsRequest,
 ) -> DescribeTransactionsResponse {
     inner.sync_coordinators_if_needed();
@@ -583,39 +1034,48 @@ pub fn handle_describe_transactions(
     let states = req
         .transactional_ids
         .into_iter()
-        .map(|tid| match tc.describe(&tid) {
-            Some(meta) => {
-                let mut by_topic: BTreeMap<String, Vec<i32>> = BTreeMap::new();
-                for tp in &meta.partitions {
-                    by_topic
-                        .entry(tp.topic.clone())
-                        .or_default()
-                        .push(tp.partition);
-                }
-                TransactionState {
-                    error_code: ErrorCode::None.code(),
-                    transactional_id: meta.transactional_id.clone(),
-                    transaction_state: meta.state.as_kafka_str().to_string(),
-                    transaction_timeout_ms: meta.txn_timeout_ms,
-                    transaction_start_time_ms: meta.txn_start_ms,
-                    producer_id: meta.producer_id,
-                    producer_epoch: meta.producer_epoch,
-                    topics: by_topic
-                        .into_iter()
-                        .map(|(topic, partitions)| TopicData {
-                            topic,
-                            partitions,
-                            ..Default::default()
-                        })
-                        .collect(),
+        .map(|tid| {
+            if !txn_allowed(inner, conn, &tid, OP_DESCRIBE) {
+                return TransactionState {
+                    error_code: ErrorCode::TransactionalIdAuthorizationFailed.code(),
+                    transactional_id: tid,
                     ..Default::default()
-                }
+                };
             }
-            None => TransactionState {
-                error_code: ErrorCode::TransactionalIdNotFound.code(),
-                transactional_id: tid,
-                ..Default::default()
-            },
+            match tc.describe(&tid) {
+                Some(meta) => {
+                    let mut by_topic: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+                    for tp in &meta.partitions {
+                        by_topic
+                            .entry(tp.topic.clone())
+                            .or_default()
+                            .push(tp.partition);
+                    }
+                    TransactionState {
+                        error_code: ErrorCode::None.code(),
+                        transactional_id: meta.transactional_id.clone(),
+                        transaction_state: meta.state.as_kafka_str().to_string(),
+                        transaction_timeout_ms: meta.txn_timeout_ms,
+                        transaction_start_time_ms: meta.txn_start_ms,
+                        producer_id: meta.producer_id,
+                        producer_epoch: meta.producer_epoch,
+                        topics: by_topic
+                            .into_iter()
+                            .map(|(topic, partitions)| TopicData {
+                                topic,
+                                partitions,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }
+                }
+                None => TransactionState {
+                    error_code: ErrorCode::TransactionalIdNotFound.code(),
+                    transactional_id: tid,
+                    ..Default::default()
+                },
+            }
         })
         .collect();
     DescribeTransactionsResponse {
@@ -627,6 +1087,7 @@ pub fn handle_describe_transactions(
 
 pub fn handle_list_transactions(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: ListTransactionsRequest,
 ) -> ListTransactionsResponse {
     inner.sync_coordinators_if_needed();
@@ -635,11 +1096,12 @@ pub fn handle_list_transactions(
         .list()
         .into_iter()
         .filter(|m| {
-            (req.state_filters.is_empty()
-                || req
-                    .state_filters
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case(m.state.as_kafka_str())))
+            txn_allowed(inner, conn, &m.transactional_id, OP_DESCRIBE)
+                && (req.state_filters.is_empty()
+                    || req
+                        .state_filters
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(m.state.as_kafka_str())))
                 && (req.producer_id_filters.is_empty()
                     || req.producer_id_filters.contains(&m.producer_id))
         })
@@ -660,16 +1122,33 @@ pub fn handle_list_transactions(
 
 pub fn handle_describe_producers(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: DescribeProducersRequest,
 ) -> DescribeProducersResponse {
+    let meta = inner.metadata_cache.load();
     let topics = req
         .topics
         .into_iter()
         .map(|t| {
+            let topic_ok = inner.authorizer.is_allowed(
+                &conn.principal,
+                &conn.peer_host,
+                RESOURCE_TOPIC,
+                &t.name,
+                OP_READ,
+                &meta.acls,
+            );
             let partitions = t
                 .partition_indexes
                 .into_iter()
                 .map(|pid| {
+                    if !topic_ok {
+                        return PartitionResponse {
+                            partition_index: pid,
+                            error_code: ErrorCode::TopicAuthorizationFailed.code(),
+                            ..Default::default()
+                        };
+                    }
                     let tp = TopicPartition::new(&t.name, pid);
                     let active_producers = inner
                         .producer_states

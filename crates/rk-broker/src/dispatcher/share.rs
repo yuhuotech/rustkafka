@@ -25,7 +25,7 @@ use rk_protocol::messages::share_group_heartbeat_response::{
     Assignment as HbAssignment, ShareGroupHeartbeatResponse, TopicPartitions as HbTopicPartitions,
 };
 use rk_protocol::{Record, RecordBatchBuilder, decode_batch_records};
-use rk_security::{OP_READ, RESOURCE_TOPIC};
+use rk_security::{OP_DESCRIBE, OP_READ, RESOURCE_GROUP, RESOURCE_TOPIC};
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
@@ -38,6 +38,21 @@ pub fn handle_share_group_heartbeat(
     req: ShareGroupHeartbeatRequest,
 ) -> ShareGroupHeartbeatResponse {
     let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        &req.group_id,
+        OP_READ,
+        &meta.acls,
+    ) {
+        return ShareGroupHeartbeatResponse {
+            throttle_time_ms: 0,
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            error_message: Some("not authorized to access share group".into()),
+            ..Default::default()
+        };
+    }
     let now_ms = inner.clock.now_ms();
     let out = inner.share_coordinator.write().heartbeat(
         ShareHeartbeatInput {
@@ -81,12 +96,30 @@ pub fn handle_share_group_heartbeat(
 
 pub fn handle_share_group_describe(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: ShareGroupDescribeRequest,
 ) -> ShareGroupDescribeResponse {
     let meta = inner.metadata_cache.load();
     let sc = inner.share_coordinator.read();
     let mut groups = Vec::with_capacity(req.group_ids.len());
     for gid in req.group_ids {
+        if !inner.authorizer.is_allowed(
+            &conn.principal,
+            &conn.peer_host,
+            RESOURCE_GROUP,
+            &gid,
+            OP_DESCRIBE,
+            &meta.acls,
+        ) {
+            groups.push(DescribedGroup {
+                error_code: ErrorCode::GroupAuthorizationFailed.code(),
+                error_message: Some("not authorized to describe share group".into()),
+                group_id: gid,
+                authorized_operations: i32::MIN,
+                ..Default::default()
+            });
+            continue;
+        }
         if let Some(g) = sc.describe_group(&gid) {
             let members = g
                 .members
@@ -159,6 +192,21 @@ pub async fn handle_share_fetch(
         return ShareFetchResponse {
             error_code: ErrorCode::InvalidRequest.code(),
             error_message: Some("ShareFetch requires group_id and member_id".into()),
+            ..Default::default()
+        };
+    }
+    let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        &group_id,
+        OP_READ,
+        &meta.acls,
+    ) {
+        return ShareFetchResponse {
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            error_message: Some("not authorized to read from share group".into()),
             ..Default::default()
         };
     }
@@ -539,6 +587,7 @@ fn read_acquired_records(
 
 pub fn handle_share_acknowledge(
     inner: &Arc<BrokerInner>,
+    conn: &ConnectionContext,
     req: ShareAcknowledgeRequest,
 ) -> ShareAcknowledgeResponse {
     let group_id = req.group_id.unwrap_or_default();
@@ -552,6 +601,40 @@ pub fn handle_share_acknowledge(
     }
 
     let meta = inner.metadata_cache.load();
+    if !inner.authorizer.is_allowed(
+        &conn.principal,
+        &conn.peer_host,
+        RESOURCE_GROUP,
+        &group_id,
+        OP_READ,
+        &meta.acls,
+    ) {
+        return ShareAcknowledgeResponse {
+            error_code: ErrorCode::GroupAuthorizationFailed.code(),
+            error_message: Some("not authorized to acknowledge share group records".into()),
+            ..Default::default()
+        };
+    }
+
+    // Validate session epoch BEFORE applying any ACK mutations so stale/fenced epochs
+    // can never mutate acquired record state.
+    let closing_session = req.share_session_epoch == -1;
+    if !closing_session
+        && let Err(ec) = inner.share_coordinator.write().validate_session(
+            &group_id,
+            &member_id,
+            req.share_session_epoch,
+            &[],
+            &[],
+        )
+    {
+        return ShareAcknowledgeResponse {
+            error_code: ec.code(),
+            error_message: Some(ec.to_string()),
+            ..Default::default()
+        };
+    }
+
     let now_ms = inner.clock.now_ms();
     let mut topic_resps = Vec::with_capacity(req.topics.len());
 
@@ -620,14 +703,15 @@ pub fn handle_share_acknowledge(
         });
     }
 
-    // Validate/close session epoch after processing ACKs
-    if let Err(ec) = inner.share_coordinator.write().validate_session(
-        &group_id,
-        &member_id,
-        req.share_session_epoch,
-        &[],
-        &[],
-    ) {
+    if closing_session
+        && let Err(ec) = inner.share_coordinator.write().validate_session(
+            &group_id,
+            &member_id,
+            req.share_session_epoch,
+            &[],
+            &[],
+        )
+    {
         return ShareAcknowledgeResponse {
             error_code: ec.code(),
             error_message: Some(ec.to_string()),

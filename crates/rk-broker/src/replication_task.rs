@@ -1,51 +1,213 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use rk_common::{ErrorCode, NodeId, RkResult, TopicPartition};
-use rk_metadata::MetadataCommand;
+use rk_common::{ErrorCode, NodeId, RkError, RkResult, TopicPartition};
+use rk_config::AuthMode;
+use rk_metadata::{MetadataApplyResult, MetadataCommand};
 use rk_protocol::messages::fetch_request::{FetchPartition, FetchRequest, FetchTopic};
 use rk_protocol::messages::offset_for_leader_epoch_request::{
     OffsetForLeaderEpochRequest, OffsetForLeaderPartition, OffsetForLeaderTopic,
 };
+use rk_protocol::messages::sasl_authenticate_request::SaslAuthenticateRequest;
+use rk_protocol::messages::sasl_handshake_request::SaslHandshakeRequest;
 use rk_protocol::{
     ApiKey, RequestBody, ResponseBody, decode_response_frame, encode_request_frame,
 };
 use rk_replication::{LeaderReplicaState, compute_follower_truncation};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rk_security::{ScramClientSession, resolve_tls_server_name};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
 use crate::broker::BrokerInner;
 
+async fn exchange_kafka_frame<S>(
+    stream: &mut S,
+    api_version: i16,
+    correlation_id: i32,
+    body: &RequestBody,
+) -> RkResult<ResponseBody>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let frame = encode_request_frame(api_version, correlation_id, Some("rk-replica-fetcher"), body)?;
+    stream.write_all(&frame).await?;
+    stream.flush().await?;
+
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf).await?;
+    let resp_len = u32::from_be_bytes(len_buf) as usize;
+    let mut payload = vec![0u8; resp_len];
+    stream.read_exact(&mut payload).await?;
+    let (_, resp) = decode_response_frame(body.api_key(), api_version, Bytes::from(payload))?;
+    Ok(resp)
+}
+
+fn resolve_inter_broker_credentials(inner: &BrokerInner) -> Option<(String, String)> {
+    let sec = &inner.config.security;
+    if let (Some(u), Some(p)) = (&sec.inter_broker_username, &sec.inter_broker_password) {
+        return Some((u.clone(), p.clone()));
+    }
+    // Auto-select a configured super-user present in static_users when explicit inter-broker
+    // credentials are not set.
+    for su in &sec.super_users {
+        let user = su.strip_prefix("User:").unwrap_or(su.as_str());
+        if let Some(pass) = sec.static_users.get(user) {
+            return Some((user.to_string(), pass.clone()));
+        }
+    }
+    None
+}
+
+async fn authenticate_inter_broker_stream<S>(inner: &BrokerInner, stream: &mut S) -> RkResult<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match inner.config.security.auth {
+        AuthMode::None => Ok(()),
+        AuthMode::Plain => {
+            let (user, pass) = resolve_inter_broker_credentials(inner).ok_or_else(|| {
+                RkError::Security(
+                    "inter-broker SASL/PLAIN requires inter_broker_username/password or super_user in static_users"
+                        .into(),
+                )
+            })?;
+            let hs = RequestBody::SaslHandshake(SaslHandshakeRequest {
+                mechanism: "PLAIN".into(),
+            });
+            match exchange_kafka_frame(stream, 1, -100, &hs).await? {
+                ResponseBody::SaslHandshake(r) if r.error_code == ErrorCode::None.code() => {}
+                ResponseBody::SaslHandshake(r) => {
+                    return Err(RkError::Security(format!(
+                        "inter-broker SaslHandshake PLAIN failed: {}",
+                        r.error_code
+                    )));
+                }
+                _ => {
+                    return Err(RkError::Security(
+                        "unexpected response to inter-broker SaslHandshake".into(),
+                    ));
+                }
+            }
+            let auth_payload = format!("\0{user}\0{pass}");
+            let auth = RequestBody::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::from(auth_payload),
+                ..Default::default()
+            });
+            match exchange_kafka_frame(stream, 2, -101, &auth).await? {
+                ResponseBody::SaslAuthenticate(r) if r.error_code == ErrorCode::None.code() => {
+                    Ok(())
+                }
+                ResponseBody::SaslAuthenticate(r) => Err(RkError::Security(format!(
+                    "inter-broker SaslAuthenticate PLAIN failed: {}",
+                    r.error_code
+                ))),
+                _ => Err(RkError::Security(
+                    "unexpected response to inter-broker SaslAuthenticate".into(),
+                )),
+            }
+        }
+        AuthMode::Scram => {
+            let (user, pass) = resolve_inter_broker_credentials(inner).ok_or_else(|| {
+                RkError::Security(
+                    "inter-broker SASL/SCRAM requires inter_broker_username/password or super_user in static_users"
+                        .into(),
+                )
+            })?;
+            let hs = RequestBody::SaslHandshake(SaslHandshakeRequest {
+                mechanism: "SCRAM-SHA-256".into(),
+            });
+            match exchange_kafka_frame(stream, 1, -100, &hs).await? {
+                ResponseBody::SaslHandshake(r) if r.error_code == ErrorCode::None.code() => {}
+                ResponseBody::SaslHandshake(r) => {
+                    return Err(RkError::Security(format!(
+                        "inter-broker SaslHandshake SCRAM failed: {}",
+                        r.error_code
+                    )));
+                }
+                _ => {
+                    return Err(RkError::Security(
+                        "unexpected response to inter-broker SaslHandshake".into(),
+                    ));
+                }
+            }
+            let (client_sess, first_msg) = ScramClientSession::start(&user, &pass);
+            let step1 = RequestBody::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::from(first_msg),
+                ..Default::default()
+            });
+            let server_first = match exchange_kafka_frame(stream, 2, -101, &step1).await? {
+                ResponseBody::SaslAuthenticate(r) if r.error_code == ErrorCode::None.code() => {
+                    r.auth_bytes
+                }
+                ResponseBody::SaslAuthenticate(r) => {
+                    return Err(RkError::Security(format!(
+                        "inter-broker SCRAM step1 failed: {}",
+                        r.error_code
+                    )));
+                }
+                _ => {
+                    return Err(RkError::Security(
+                        "unexpected response to inter-broker SCRAM step1".into(),
+                    ));
+                }
+            };
+            let final_msg = client_sess.respond_to_server_first(&server_first)?;
+            let step2 = RequestBody::SaslAuthenticate(SaslAuthenticateRequest {
+                auth_bytes: Bytes::from(final_msg),
+                ..Default::default()
+            });
+            match exchange_kafka_frame(stream, 2, -102, &step2).await? {
+                ResponseBody::SaslAuthenticate(r) if r.error_code == ErrorCode::None.code() => {
+                    Ok(())
+                }
+                ResponseBody::SaslAuthenticate(r) => Err(RkError::Security(format!(
+                    "inter-broker SCRAM step2 failed: {}",
+                    r.error_code
+                ))),
+                _ => Err(RkError::Security(
+                    "unexpected response to inter-broker SCRAM step2".into(),
+                )),
+            }
+        }
+        other => Err(RkError::Security(format!(
+            "inter-broker authentication mode {other:?} requires inter-broker listener or Plain/Scram credentials"
+        ))),
+    }
+}
+
 pub(crate) async fn send_kafka_rpc(
+    inner: &BrokerInner,
     addr: &str,
     api_version: i16,
     correlation_id: i32,
     body: &RequestBody,
 ) -> RkResult<ResponseBody> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
+    let tcp = tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(addr))
         .await
-        .map_err(|_| rk_common::RkError::Timeout(format!("connect timeout to {addr}")))??;
-    let frame = encode_request_frame(api_version, correlation_id, Some("rk-replica-fetcher"), body)?;
+        .map_err(|_| RkError::Timeout(format!("connect timeout to {addr}")))??;
     tokio::time::timeout(Duration::from_secs(3), async {
-        stream.write_all(&frame).await?;
-        stream.flush().await?;
-
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await?;
-        let resp_len = u32::from_be_bytes(len_buf) as usize;
-        let mut payload = vec![0u8; resp_len];
-        stream.read_exact(&mut payload).await?;
-        Ok::<Vec<u8>, rk_common::RkError>(payload)
+        if let Some(connector) = &inner.tls_connector {
+            let server_name = resolve_tls_server_name(
+                addr,
+                inner.config.security.inter_broker_tls_server_name.as_deref(),
+            )?;
+            let mut tls = connector
+                .connect(server_name, tcp)
+                .await
+                .map_err(|e| RkError::Security(format!("inter-broker TLS handshake to {addr}: {e}")))?;
+            authenticate_inter_broker_stream(inner, &mut tls).await?;
+            exchange_kafka_frame(&mut tls, api_version, correlation_id, body).await
+        } else {
+            let mut tcp = tcp;
+            authenticate_inter_broker_stream(inner, &mut tcp).await?;
+            exchange_kafka_frame(&mut tcp, api_version, correlation_id, body).await
+        }
     })
     .await
-    .map_err(|_| rk_common::RkError::Timeout(format!("rpc timeout to {addr}")))?
-    .and_then(|payload| {
-        let (_, resp) = decode_response_frame(body.api_key(), api_version, Bytes::from(payload))?;
-        Ok(resp)
-    })
+    .map_err(|_| RkError::Timeout(format!("rpc timeout to {addr}")))?
 }
 
 /// Background multi-node data-plane replication loop:
@@ -88,7 +250,7 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
                             LeaderReplicaState::from_metadata(part, leo, now_init),
                         );
                     } else if let Some(mut st) = inner.leader_states.get_mut(&tp) {
-                        st.isr = part.isr.iter().copied().collect();
+                        st.sync_metadata(part, now_init);
                     }
                 }
             }
@@ -119,55 +281,89 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
             };
             let leader_addr = format!("{}:{}", leader_broker.host, leader_broker.port);
 
-            // Step A: On new leader_epoch, perform KIP-101 OffsetForLeaderEpoch truncation check
+            // Step A: On new leader_epoch, perform KIP-101 OffsetForLeaderEpoch truncation check.
+            // Only mark the epoch synced after both the RPC and any required truncation succeed.
+            let mut unsynced_tps: HashSet<TopicPartition> = HashSet::new();
             for (tname, pid, epoch) in &parts {
                 let tp = TopicPartition::new(tname, *pid);
                 if synced_epochs.get(&tp) != Some(epoch) {
-                    if let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) {
-                        let (local_leo, local_epoch) = {
-                            let guard = log_arc.read();
-                            (guard.log_end_offset(), guard.end_offset_for_epoch(*epoch).0)
-                        };
-                        if local_epoch >= 0 {
-                            let req = RequestBody::OffsetForLeaderEpoch(OffsetForLeaderEpochRequest {
-                                replica_id: my_id,
-                                topics: vec![OffsetForLeaderTopic {
-                                    topic: tname.clone(),
-                                    partitions: vec![OffsetForLeaderPartition {
-                                        partition: *pid,
-                                        current_leader_epoch: *epoch,
-                                        leader_epoch: local_epoch,
-                                        ..Default::default()
-                                    }],
-                                    ..Default::default()
-                                }],
+                    let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) else {
+                        unsynced_tps.insert(tp);
+                        continue;
+                    };
+                    let (local_leo, local_epoch) = {
+                        let guard = log_arc.read();
+                        (guard.log_end_offset(), guard.end_offset_for_epoch(*epoch).0)
+                    };
+                    if local_epoch < 0 {
+                        synced_epochs.insert(tp, *epoch);
+                        continue;
+                    }
+                    let req = RequestBody::OffsetForLeaderEpoch(OffsetForLeaderEpochRequest {
+                        replica_id: my_id,
+                        topics: vec![OffsetForLeaderTopic {
+                            topic: tname.clone(),
+                            partitions: vec![OffsetForLeaderPartition {
+                                partition: *pid,
+                                current_leader_epoch: *epoch,
+                                leader_epoch: local_epoch,
                                 ..Default::default()
-                            });
-                            corr_id = corr_id.wrapping_add(1);
-                            if let Ok(ResponseBody::OffsetForLeaderEpoch(resp)) =
-                                send_kafka_rpc(&leader_addr, 4, corr_id, &req).await
-                                && let Some(tr) = resp.topics.first()
-                                && let Some(pr) = tr.partitions.first()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+                    corr_id = corr_id.wrapping_add(1);
+                    let ok = match send_kafka_rpc(inner.as_ref(), &leader_addr, 4, corr_id, &req).await {
+                        Ok(ResponseBody::OffsetForLeaderEpoch(resp)) => {
+                            if let Some(pr) = resp.topics.first().and_then(|tr| tr.partitions.first())
                                 && pr.error_code == ErrorCode::None.code()
-                                && let Some(trunc_to) = compute_follower_truncation(
+                            {
+                                if let Some(trunc_to) = compute_follower_truncation(
                                     local_leo,
                                     local_epoch,
                                     pr.leader_epoch,
                                     pr.end_offset,
-                                )
-                            {
-                                let _ = log_arc.write().truncate_to(trunc_to);
+                                ) {
+                                    match log_arc.write().truncate_to(trunc_to) {
+                                        Ok(()) => {
+                                            inner.rebuild_partition_producer_state(&tp, &log_arc);
+                                            true
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                partition = %tp,
+                                                trunc_to,
+                                                %err,
+                                                "follower truncation failed; retrying epoch sync on next tick"
+                                            );
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    true
+                                }
+                            } else {
+                                false
                             }
                         }
+                        _ => false,
+                    };
+                    if ok {
+                        synced_epochs.insert(tp, *epoch);
+                    } else {
+                        unsynced_tps.insert(tp);
                     }
-                    synced_epochs.insert(tp, *epoch);
                 }
             }
 
-            // Step B: Batch FetchRequest for all follower partitions hosted on this leader
+            // Step B: Batch FetchRequest for all epoch-synced follower partitions on this leader
             let mut fetch_topics: HashMap<String, Vec<FetchPartition>> = HashMap::new();
             for (tname, pid, epoch) in &parts {
                 let tp = TopicPartition::new(tname, *pid);
+                if unsynced_tps.contains(&tp) {
+                    continue;
+                }
                 if let Ok(log_arc) = inner.storage.get_or_create_partition(&tp) {
                     let leo = log_arc.read().log_end_offset();
                     fetch_topics
@@ -181,6 +377,9 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
                             ..Default::default()
                         });
                 }
+            }
+            if fetch_topics.is_empty() {
+                continue;
             }
 
             let req = RequestBody::Fetch(FetchRequest {
@@ -201,7 +400,7 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
             });
             corr_id = corr_id.wrapping_add(1);
             if let Ok(ResponseBody::Fetch(resp)) =
-                send_kafka_rpc(&leader_addr, 11, corr_id, &req).await
+                send_kafka_rpc(inner.as_ref(), &leader_addr, 11, corr_id, &req).await
             {
                 for topic_resp in resp.responses {
                     for part_resp in topic_resp.partitions {
@@ -213,10 +412,19 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
                             let mut log = log_arc.write();
                             if let Some(records) = part_resp.records
                                 && !records.is_empty()
+                                && log.append_follower_batches(records.clone()).is_ok()
                             {
-                                let _ = log.append_follower_batches(records);
+                                inner.apply_follower_batches_to_producer_state(
+                                    &tp, &records, &mut log,
+                                );
                             }
                             log.set_high_watermark(part_resp.high_watermark);
+                            let lso = inner
+                                .producer_states
+                                .get(&tp)
+                                .map(|psm| psm.compute_lso(log.high_watermark()))
+                                .unwrap_or_else(|| log.high_watermark());
+                            log.set_last_stable_offset(lso);
                             inner.purgatory.notify_hw_advanced(&tp);
                         }
                     }
@@ -224,28 +432,56 @@ pub async fn run_replication_loop(inner: Arc<BrokerInner>, mut shutdown_rx: watc
             }
         }
 
-        // 2. Leader ISR shrink check pass
+        // 2. Leader ISR shrink check pass: commit AlterPartition via Raft BEFORE advancing HW
         let now_ms = inner.clock.now_ms();
         let max_lag = inner.config.advanced.replica_lag_time_max_ms;
-        let mut shrink_cmds = Vec::new();
+        let mut shrink_plans = Vec::new();
         for mut entry in inner.leader_states.iter_mut() {
             let tp = entry.key().clone();
             let epoch = entry.value().leader_epoch;
             if let Some(decision) = entry.value_mut().check_isr_shrink(now_ms, max_lag) {
-                if let Some(log_arc) = inner.storage.get_partition(&tp) {
-                    log_arc.write().set_high_watermark(decision.new_high_watermark);
-                    inner.purgatory.notify_hw_advanced(&tp);
-                }
-                shrink_cmds.push(MetadataCommand::AlterPartition {
-                    topic: tp.topic,
-                    partition: tp.partition,
-                    leader_epoch: epoch,
-                    new_isr: decision.new_isr,
-                });
+                shrink_plans.push((
+                    tp.clone(),
+                    decision.new_high_watermark,
+                    MetadataCommand::AlterPartition {
+                        topic: tp.topic,
+                        partition: tp.partition,
+                        leader_epoch: epoch,
+                        new_isr: decision.new_isr,
+                    },
+                ));
             }
         }
-        for cmd in shrink_cmds {
-            let _ = inner.raft.propose(cmd).await;
+        for (tp, new_hw, cmd) in shrink_plans {
+            match inner.raft.propose(cmd).await {
+                Ok(MetadataApplyResult::Ok) => {
+                    if let Some(log_arc) = inner.storage.get_partition(&tp) {
+                        let mut log = log_arc.write();
+                        log.set_high_watermark(new_hw);
+                        let lso = inner
+                            .producer_states
+                            .get(&tp)
+                            .map(|psm| psm.compute_lso(log.high_watermark()))
+                            .unwrap_or_else(|| log.high_watermark());
+                        log.set_last_stable_offset(lso);
+                    }
+                    inner.purgatory.notify_hw_advanced(&tp);
+                }
+                _ => {
+                    // Revert local leader_states ISR to committed metadata so unconfirmed shrink
+                    // never advances HW prematurely.
+                    let latest = inner.metadata_cache.load();
+                    if let Some(part) = latest
+                        .topics
+                        .get(&tp.topic)
+                        .and_then(|t| t.partitions.get(&tp.partition))
+                        && let Some(mut st) = inner.leader_states.get_mut(&tp)
+                    {
+                        st.sync_metadata(part, now_ms);
+                    }
+                    inner.purgatory.notify_hw_advanced(&tp);
+                }
+            }
         }
 
         // 3. Controller peer liveness monitor (~1s interval):

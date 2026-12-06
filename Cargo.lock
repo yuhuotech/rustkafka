@@ -1370,23 +1370,27 @@ dependencies = [
 
 [[package]]
 name = "rk-admin-http"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
+ "base64",
  "bytes",
  "rk-broker",
  "rk-common",
+ "rk-config",
  "rk-metadata",
  "rk-protocol",
+ "rk-security",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "rk-broker"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1395,6 +1399,7 @@ dependencies = [
  "dashmap",
  "parking_lot",
  "rand 0.8.8",
+ "rcgen",
  "rk-common",
  "rk-config",
  "rk-coordinator",
@@ -1415,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "rk-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "clap",
@@ -1432,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "rk-common"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1442,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "rk-config"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "rk-common",
  "serde",
@@ -1452,7 +1457,7 @@ dependencies = [
 
 [[package]]
 name = "rk-coordinator"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "parking_lot",
@@ -1464,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "rk-metadata"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arc-swap",
  "rk-common",
@@ -1476,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "rk-protocol"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1493,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "rk-protocol-gen"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1501,24 +1506,29 @@ dependencies = [
 
 [[package]]
 name = "rk-raft"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bincode",
+ "crc32c",
  "openraft",
  "parking_lot",
+ "rcgen",
  "rk-common",
  "rk-metadata",
+ "rk-security",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "uuid",
 ]
 
 [[package]]
 name = "rk-replication"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bytes",
  "dashmap",
@@ -1535,7 +1545,7 @@ dependencies = [
 
 [[package]]
 name = "rk-security"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1561,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "rk-server"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "clap",
  "rk-cli",
@@ -1571,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "rk-storage"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "bytes",

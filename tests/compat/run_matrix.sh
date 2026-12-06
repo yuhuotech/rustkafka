@@ -43,9 +43,15 @@ trap cleanup EXIT
 
 if [[ " $TARGETS " == *" rustkafka "* ]]; then
   BIN="$ROOT_DIR/target/release/rustkafka"
-  if [[ ! -x "$BIN" ]]; then
-    cargo build --release --bin rustkafka --manifest-path "$ROOT_DIR/Cargo.toml"
+  if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+    cargo build --release --locked --bin rustkafka --manifest-path "$ROOT_DIR/Cargo.toml"
+  elif [[ ! -x "$BIN" ]]; then
+    echo "ERROR: SKIP_BUILD=1 set but $BIN does not exist" >&2
+    exit 1
   fi
+  GIT_REV="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  BIN_SHA="$(shasum -a 256 "$BIN" 2>/dev/null | awk '{print $1}' || sha256sum "$BIN" | awk '{print $1}')"
+  echo ">>> Testing RustKafka binary commit=${GIT_REV} sha256=${BIN_SHA}"
   "$BIN" start --ephemeral --listen 127.0.0.1:29098 --cluster-addr 127.0.0.1:29099 --http-addr 127.0.0.1:28080 >/tmp/rustkafka-compat.log 2>&1 &
   RK_PID=$!
   for _ in $(seq 1 40); do

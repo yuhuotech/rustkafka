@@ -74,6 +74,19 @@ impl Segment {
 
     /// Opens an existing segment and performs crash-safe torn-write validation & index recovery.
     pub fn open_and_recover(dir: &Path, base_offset: Offset, io: &dyn StorageIo) -> RkResult<Self> {
+        Self::open_and_recover_with_policy(dir, base_offset, io, true)
+    }
+
+    /// Opens an existing segment with explicit truncation policy:
+    /// - Sealed segments (`allow_tail_truncate = false`) never silently truncate on corruption.
+    /// - Active segments after an unclean crash (`allow_tail_truncate = true`) truncate torn tails,
+    ///   but still reject mid-segment corruption when valid batches exist after the corrupt frame.
+    pub fn open_and_recover_with_policy(
+        dir: &Path,
+        base_offset: Offset,
+        io: &dyn StorageIo,
+        allow_tail_truncate: bool,
+    ) -> RkResult<Self> {
         let (log_path, index_path, timeindex_path, txnindex_path) = Self::paths(dir, base_offset);
         let raw = io.read_all(&log_path)?;
         let mut valid_len = 0usize;
@@ -88,6 +101,12 @@ impl Segment {
                 Ok(hdr) => {
                     let frame_len = hdr.total_frame_len();
                     if valid_len + frame_len > raw.len() {
+                        if !allow_tail_truncate {
+                            return Err(RkError::CorruptData(format!(
+                                "truncated batch in sealed segment {} at byte {valid_len}",
+                                log_path.display()
+                            )));
+                        }
                         break;
                     }
                     if since_idx >= INDEX_INTERVAL_BYTES {
@@ -100,7 +119,24 @@ impl Segment {
                     next_offset = hdr.next_offset();
                     max_timestamp = max_timestamp.max(hdr.max_timestamp);
                 }
-                Err(_) => {
+                Err(err) => {
+                    if !allow_tail_truncate {
+                        return Err(RkError::CorruptData(format!(
+                            "corrupt batch in sealed segment {} at byte {valid_len}: {err}",
+                            log_path.display()
+                        )));
+                    }
+                    // Guard against silent truncation of mid-segment CRC corruption when intact
+                    // batches follow the damaged frame.
+                    if let Ok(unchecked) = parse_batch_header_unchecked(&raw[valid_len..]) {
+                        let next_pos = valid_len.saturating_add(unchecked.total_frame_len());
+                        if next_pos < raw.len() && parse_batch_header(&raw[next_pos..]).is_ok() {
+                            return Err(RkError::CorruptData(format!(
+                                "mid-segment corruption in {} at byte {valid_len} followed by intact batches: {err}",
+                                log_path.display()
+                            )));
+                        }
+                    }
                     // Torn write or corrupt trailing frame: truncate cleanly to last valid boundary
                     break;
                 }
@@ -120,7 +156,7 @@ impl Segment {
         // Persist rebuilt sparse indexes so lookups are exact
         io.write_all_overwrite(&index_path, &offset_index.encode_all())?;
         io.write_all_overwrite(&timeindex_path, &time_index.encode_all())?;
-        let txn_index = TxnIndex::load(&txnindex_path, io).unwrap_or_default();
+        let txn_index = TxnIndex::load(&txnindex_path, io)?;
 
         Ok(Self {
             base_offset,

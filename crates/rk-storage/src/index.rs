@@ -243,10 +243,27 @@ impl TxnIndex {
     }
 
     pub fn append(&mut self, txn: AbortedTxn, path: &Path, io: &dyn StorageIo) -> RkResult<()> {
+        if self.entries.iter().any(|existing| {
+            existing.producer_id == txn.producer_id
+                && existing.first_offset == txn.first_offset
+                && existing.last_offset == txn.last_offset
+        }) {
+            return Ok(());
+        }
         self.entries.push(txn);
         let bytes = serde_json::to_vec(&self.entries)
             .map_err(|e| RkError::Internal(format!("serialize txnindex: {e}")))?;
-        io.write_all_overwrite(path, &bytes)
+        io.write_atomic_durable(path, &bytes)
+    }
+
+    pub fn entries(&self) -> &[AbortedTxn] {
+        &self.entries
+    }
+
+    pub fn is_aborted(&self, producer_id: ProducerId, offset: Offset) -> bool {
+        self.entries.iter().any(|t| {
+            t.producer_id == producer_id && offset >= t.first_offset && offset <= t.last_offset
+        })
     }
 
     pub fn collect(&self, fetch_offset: Offset, upper_offset: Offset) -> Vec<AbortedTxn> {
@@ -262,7 +279,7 @@ impl TxnIndex {
         if io.exists(path) {
             let bytes = serde_json::to_vec(&self.entries)
                 .map_err(|e| RkError::Internal(format!("serialize txnindex: {e}")))?;
-            io.write_all_overwrite(path, &bytes)?;
+            io.write_atomic_durable(path, &bytes)?;
         }
         Ok(())
     }

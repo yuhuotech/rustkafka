@@ -7,9 +7,14 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use rk_common::{ErrorCode, LeaderEpoch, Offset, RkError, RkResult, TimestampMs};
 use rk_config::FlushPolicy;
-use rk_protocol::{RecordBatchHeader, patch_validated_batch, split_raw_batches};
+use rk_protocol::{
+    RECORD_BATCH_HEADER_LEN, RecordBatchHeader, parse_batch_header_unchecked, patch_validated_batch,
+    split_raw_batches,
+};
 
-use crate::compaction::{CompactionStats, compact_sealed_segments};
+use crate::compaction::{
+    CompactionStats, SealedSegmentCompactInput, StagedCompaction, prepare_compaction,
+};
 use crate::hot_tail::{GlobalHotTailBudget, HotTailRing};
 use crate::index::{AbortedTxn, LeaderEpochIndex};
 use crate::io::{FileSlice, StorageIo};
@@ -43,6 +48,7 @@ pub struct SealedSegmentSnapshot {
     pub max_timestamp: TimestampMs,
     pub size_bytes: u64,
     pub raw_log_bytes: Bytes,
+    pub aborted_txns: Vec<AbortedTxn>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,11 +87,22 @@ pub struct PartitionLog {
     pending_sealed_flush: Mutex<Vec<PathBuf>>,
 }
 
+const LOG_START_OFFSET_FILE: &str = "log-start-offset-checkpoint";
+
 impl PartitionLog {
     pub fn open(
         dir: impl AsRef<Path>,
         config: PartitionLogConfig,
         io: Arc<dyn StorageIo>,
+    ) -> RkResult<Self> {
+        Self::open_with_clean_flag(dir, config, io, false)
+    }
+
+    pub fn open_with_clean_flag(
+        dir: impl AsRef<Path>,
+        config: PartitionLogConfig,
+        io: Arc<dyn StorageIo>,
+        clean_shutdown: bool,
     ) -> RkResult<Self> {
         let dir = dir.as_ref().to_path_buf();
         io.create_dir_all(&dir)?;
@@ -108,18 +125,30 @@ impl PartitionLog {
             let seg = Segment::create(&dir, 0, io.as_ref())?;
             segments.insert(0, seg);
         } else {
-            for base in base_offsets {
-                let seg = Segment::open_and_recover(&dir, base, io.as_ref())?;
+            let total = base_offsets.len();
+            for (idx, base) in base_offsets.into_iter().enumerate() {
+                let is_active = idx + 1 == total;
+                // Only the active segment may truncate a torn tail after an unclean crash.
+                let allow_tail_truncate = is_active && !clean_shutdown;
+                let seg = Segment::open_and_recover_with_policy(
+                    &dir,
+                    base,
+                    io.as_ref(),
+                    allow_tail_truncate,
+                )?;
                 segments.insert(base, seg);
             }
         }
 
-        let log_start_offset = *segments.keys().next().unwrap_or(&0);
+        let min_seg_base = *segments.keys().next().unwrap_or(&0);
         let leo = segments
             .values()
             .next_back()
             .map(|s| s.next_offset)
             .unwrap_or(0);
+        let log_start_offset = Self::load_log_start_offset(&dir, io.as_ref())?
+            .map(|persisted| persisted.max(min_seg_base).min(leo))
+            .unwrap_or(min_seg_base);
         let epoch_path = dir.join("leader-epoch-checkpoint");
         let epoch_index = LeaderEpochIndex::load(&epoch_path, io.as_ref())?;
         let hot_tail = HotTailRing::with_global_budget(
@@ -142,6 +171,51 @@ impl PartitionLog {
         })
     }
 
+    fn load_log_start_offset(dir: &Path, io: &dyn StorageIo) -> RkResult<Option<Offset>> {
+        let path = dir.join(LOG_START_OFFSET_FILE);
+        if !io.exists(&path) {
+            return Ok(None);
+        }
+        let raw = io.read_all(&path)?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|e| RkError::CorruptData(format!("corrupt {LOG_START_OFFSET_FILE}: {e}")))?;
+        let parsed = text.trim().parse::<Offset>().map_err(|e| {
+            RkError::CorruptData(format!("invalid offset in {LOG_START_OFFSET_FILE}: {e}"))
+        })?;
+        Ok(Some(parsed))
+    }
+
+    fn persist_log_start_offset(&self) -> RkResult<()> {
+        let path = self.dir.join(LOG_START_OFFSET_FILE);
+        let payload = format!("{}\n", self.log_start_offset);
+        self.io.write_atomic_durable(&path, payload.as_bytes())
+    }
+
+    /// Iterates every validated RecordBatch across all local segments in offset order.
+    /// Used at broker startup to rebuild `ProducerStateManager`, `.txnindex`, and `LSO`.
+    pub fn scan_all_batches<F>(&self, mut visitor: F) -> RkResult<()>
+    where
+        F: FnMut(&RecordBatchHeader, &[u8]) -> RkResult<()>,
+    {
+        for seg in self.segments.values() {
+            if seg.size_bytes == 0 {
+                continue;
+            }
+            let raw = self.io.read_all(&seg.log_path)?;
+            let mut cursor = 0usize;
+            while cursor + RECORD_BATCH_HEADER_LEN <= raw.len() {
+                let hdr = parse_batch_header_unchecked(&raw[cursor..])?;
+                let frame_len = hdr.total_frame_len();
+                if cursor + frame_len > raw.len() {
+                    break;
+                }
+                visitor(&hdr, &raw[cursor..cursor + frame_len])?;
+                cursor += frame_len;
+            }
+        }
+        Ok(())
+    }
+
     pub fn log_start_offset(&self) -> Offset {
         self.log_start_offset
     }
@@ -159,7 +233,17 @@ impl PartitionLog {
 
     pub fn set_log_start_offset(&mut self, offset: Offset) {
         let clamped = offset.clamp(0, self.log_end_offset());
-        self.log_start_offset = clamped;
+        if clamped != self.log_start_offset {
+            self.log_start_offset = clamped;
+            if let Err(err) = self.persist_log_start_offset() {
+                tracing::error!(
+                    dir = %self.dir.display(),
+                    offset = clamped,
+                    %err,
+                    "failed to persist log_start_offset checkpoint"
+                );
+            }
+        }
     }
 
     pub fn log_end_offset(&self) -> Offset {
@@ -473,7 +557,7 @@ impl PartitionLog {
         Ok(())
     }
 
-    fn collect_aborted_txns(&self, fetch_offset: Offset, upper_offset: Offset) -> Vec<AbortedTxn> {
+    pub fn collect_aborted_txns(&self, fetch_offset: Offset, upper_offset: Offset) -> Vec<AbortedTxn> {
         let mut out = Vec::new();
         for seg in self.segments.values() {
             if seg.next_offset <= fetch_offset {
@@ -527,10 +611,18 @@ impl PartitionLog {
         Ok(())
     }
 
-    /// Advances `log_start_offset` (for `DeleteRecords`) and deletes fully superseded sealed segments.
+    /// Advances `log_start_offset` (for `DeleteRecords`), persists the checkpoint durably,
+    /// and deletes fully superseded sealed segments.
     pub fn delete_records_before(&mut self, new_start_offset: Offset) -> RkResult<Offset> {
         let clamped = new_start_offset.clamp(self.log_start_offset, self.high_watermark);
+        let prev = self.log_start_offset;
         self.log_start_offset = clamped;
+        if clamped != prev
+            && let Err(err) = self.persist_log_start_offset()
+        {
+            self.log_start_offset = prev;
+            return Err(err);
+        }
         let active_base = *self.segments.keys().next_back().unwrap_or(&0);
         let deletable: Vec<Offset> = self
             .segments
@@ -594,53 +686,106 @@ impl PartitionLog {
         }
 
         if let Some(&first_base) = self.segments.keys().next() {
-            self.log_start_offset = self.log_start_offset.max(first_base);
+            let next_start = self.log_start_offset.max(first_base);
+            if next_start != self.log_start_offset {
+                self.log_start_offset = next_start;
+                self.persist_log_start_offset()?;
+            }
         }
         Ok(deleted)
     }
 
-    /// Runs Log Compaction over all sealed segments (never touching the active open segment).
+    /// Snapshots sealed segment descriptors under a brief read lock so compaction I/O can
+    /// execute on a blocking thread without holding the partition write lock.
+    pub fn snapshot_sealed_for_compaction(
+        &self,
+    ) -> Option<(Arc<dyn StorageIo>, Vec<SealedSegmentCompactInput>)> {
+        if self.segments.len() <= 1 {
+            return None;
+        }
+        let active_base = *self.segments.keys().next_back()?;
+        let inputs: Vec<SealedSegmentCompactInput> = self
+            .segments
+            .iter()
+            .filter(|(base, _)| **base < active_base)
+            .map(|(_, seg)| SealedSegmentCompactInput {
+                base_offset: seg.base_offset,
+                log_path: seg.log_path.clone(),
+                txn_index: seg.txn_index.clone(),
+            })
+            .collect();
+        if inputs.is_empty() {
+            None
+        } else {
+            Some((Arc::clone(&self.io), inputs))
+        }
+    }
+
+    /// Atomically swaps pre-staged `.log.cleaned` files into sealed segments while NEVER
+    /// removing the active segment or losing existing segments if an I/O error occurs.
+    pub fn apply_staged_compaction(&mut self, staged: StagedCompaction) -> RkResult<CompactionStats> {
+        let Some(&active_base) = self.segments.keys().next_back() else {
+            return Ok(staged.stats);
+        };
+        let mut applied_any = false;
+        for st in staged.segments {
+            if st.base_offset >= active_base || !self.segments.contains_key(&st.base_offset) {
+                let _ = self.io.remove_file(&st.tmp_log_path);
+                continue;
+            }
+            if st.is_empty {
+                let _ = self.io.remove_file(&st.tmp_log_path);
+                if let Some(seg) = self.segments.remove(&st.base_offset) {
+                    seg.delete_files(self.io.as_ref())?;
+                    applied_any = true;
+                }
+            } else {
+                let log_path = self.segments[&st.base_offset].log_path.clone();
+                if let Err(err) = self.io.rename(&st.tmp_log_path, &log_path) {
+                    let _ = self.io.remove_file(&st.tmp_log_path);
+                    return Err(err);
+                }
+                self.io.sync_dir(&self.dir)?;
+                let rebuilt = Segment::open_and_recover_with_policy(
+                    &self.dir,
+                    st.base_offset,
+                    self.io.as_ref(),
+                    false,
+                )?;
+                self.segments.insert(st.base_offset, rebuilt);
+                applied_any = true;
+            }
+        }
+        if applied_any {
+            if let Some(&first_base) = self.segments.keys().next() {
+                let next_start = self.log_start_offset.max(first_base);
+                if next_start != self.log_start_offset {
+                    self.log_start_offset = next_start;
+                    self.persist_log_start_offset()?;
+                }
+            }
+            self.hot_tail.clear();
+        }
+        Ok(staged.stats)
+    }
+
+    /// Runs Log Compaction over all sealed segments (never touching the active open segment
+    /// and preserving all live segments if any I/O step fails).
     pub fn compact(
         &mut self,
         now_ms: TimestampMs,
         delete_retention_ms: i64,
     ) -> RkResult<CompactionStats> {
-        if self.segments.len() <= 1 {
+        let Some((io, inputs)) = self.snapshot_sealed_for_compaction() else {
             return Ok(CompactionStats {
                 segments_cleaned: 0,
                 records_in: 0,
                 records_out: 0,
                 tombstones_removed: 0,
             });
-        }
-        let active_base = *self.segments.keys().next_back().unwrap();
-        let active_seg = self.segments.remove(&active_base).unwrap();
-        let mut sealed: Vec<Segment> = self.segments.values().map(|s| s.base_offset).collect::<Vec<_>>()
-            .into_iter()
-            .filter_map(|b| self.segments.remove(&b))
-            .collect();
-
-        let stats = compact_sealed_segments(
-            &self.dir,
-            &mut sealed,
-            now_ms,
-            delete_retention_ms,
-            self.io.as_ref(),
-        )?;
-
-        for s in sealed {
-            if s.size_bytes == 0 {
-                s.delete_files(self.io.as_ref())?;
-            } else {
-                self.segments.insert(s.base_offset, s);
-            }
-        }
-        self.segments.insert(active_base, active_seg);
-        if let Some(&first_base) = self.segments.keys().next() {
-            self.log_start_offset = self.log_start_offset.max(first_base);
-        }
-        self.hot_tail.clear();
-        Ok(stats)
+        };
+        let staged = prepare_compaction(&inputs, now_ms, delete_retention_ms, io.as_ref())?;
+        self.apply_staged_compaction(staged)
     }
 
     pub fn flush(&self) -> RkResult<()> {
@@ -705,6 +850,7 @@ impl PartitionLog {
                 max_timestamp: seg.max_timestamp,
                 size_bytes: raw.len() as u64,
                 raw_log_bytes: Bytes::from(raw),
+                aborted_txns: seg.txn_index.entries().to_vec(),
             });
         }
         Ok(out)

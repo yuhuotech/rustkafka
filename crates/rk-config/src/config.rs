@@ -126,6 +126,18 @@ pub struct SecurityConfig {
     pub kerberos_service_name: String,
     #[serde(default = "default_kerberos_clock_skew_secs")]
     pub kerberos_allowed_clock_skew_secs: i64,
+    #[serde(default)]
+    pub admin_http_token: Option<String>,
+    #[serde(default)]
+    pub inter_broker_username: Option<String>,
+    #[serde(default)]
+    pub inter_broker_password: Option<String>,
+    #[serde(default)]
+    pub inter_broker_tls_server_name: Option<String>,
+    #[serde(default)]
+    pub cluster_tls: bool,
+    #[serde(default)]
+    pub cluster_auth_token: Option<String>,
 }
 
 fn default_auth_mode() -> AuthMode {
@@ -164,6 +176,12 @@ impl Default for SecurityConfig {
             kerberos_keytab_path: None,
             kerberos_service_name: default_kerberos_service_name(),
             kerberos_allowed_clock_skew_secs: default_kerberos_clock_skew_secs(),
+            admin_http_token: None,
+            inter_broker_username: None,
+            inter_broker_password: None,
+            inter_broker_tls_server_name: None,
+            cluster_tls: false,
+            cluster_auth_token: None,
         }
     }
 }
@@ -380,7 +398,7 @@ fn default_cluster_addr() -> String {
     "0.0.0.0:9093".to_string()
 }
 fn default_http_addr() -> String {
-    "0.0.0.0:18080".to_string()
+    "127.0.0.1:18080".to_string()
 }
 fn default_data_dirs() -> Vec<PathBuf> {
     vec![PathBuf::from("./data")]
@@ -601,9 +619,11 @@ impl Config {
                     .into(),
             ));
         }
-        if self.security.tls && (self.security.cert_path.is_none() || self.security.key_path.is_none()) {
+        if (self.security.tls || self.security.cluster_tls)
+            && (self.security.cert_path.is_none() || self.security.key_path.is_none())
+        {
             return Err(RkError::Config(
-                "security.tls=true requires both cert_path and key_path".into(),
+                "security.tls=true or cluster_tls=true requires both cert_path and key_path".into(),
             ));
         }
         if self.security.require_client_cert && self.security.ca_cert_path.is_none() {
@@ -689,6 +709,21 @@ impl Config {
                 status: CheckStatus::Ok,
                 detail: format!("tls={}, auth={:?}, acl={}", self.security.tls, self.security.auth, self.security.acl_enabled),
                 recommendation: None,
+            });
+        }
+
+        if let Ok(addr) = self.http_addr.parse::<SocketAddr>()
+            && !addr.ip().is_loopback()
+            && self.security.admin_http_token.is_none()
+            && self.security.auth == AuthMode::None
+        {
+            checks.push(DoctorCheck {
+                name: "security.admin_http".into(),
+                status: CheckStatus::Warn,
+                detail: format!("http_addr={} is non-loopback without admin_http_token", self.http_addr),
+                recommendation: Some(
+                    "Bind http_addr to 127.0.0.1:18080 or configure security.admin_http_token".into(),
+                ),
             });
         }
 
