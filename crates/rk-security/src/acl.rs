@@ -1,5 +1,5 @@
-use std::net::IpAddr;
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use rk_metadata::AclBinding;
 

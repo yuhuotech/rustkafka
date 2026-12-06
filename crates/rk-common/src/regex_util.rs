@@ -1,17 +1,9 @@
-mod rk_common_internal_err {
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct RegexError(pub String);
+use thiserror::Error;
 
-    impl std::fmt::Display for RegexError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str(&self.0)
-        }
-    }
-
-    impl std::error::Error for RegexError {}
-}
-
-pub use rk_common_internal_err::RegexError as BoundedRegexError;
+/// Error returned when compiling an invalid or oversized [`BoundedRegex`] pattern.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
+pub struct BoundedRegexError(pub String);
 
 const MAX_PATTERN_LEN: usize = 1024;
 const MAX_NFA_STATES: usize = 2048;
@@ -24,7 +16,10 @@ enum CharMatcher {
     Digit(bool),
     Word(bool),
     Space(bool),
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
 }
 
 impl CharMatcher {
@@ -81,9 +76,7 @@ impl BoundedRegex {
             )));
         }
 
-        let mut compiler = Compiler {
-            insts: Vec::new(),
-        };
+        let mut compiler = Compiler { insts: Vec::new() };
         compiler.emit(&ast)?;
         compiler.push(Inst::Match)?;
         Ok(Self {
@@ -94,8 +87,9 @@ impl BoundedRegex {
     /// Returns `true` if `text` matches anywhere (substring match unless anchored with `^`/`$`).
     pub fn is_match(&self, text: &str) -> bool {
         let chars: Vec<char> = text.chars().collect();
+        let mut scratch = MatchScratch::new(self.program.len());
         for start in 0..=chars.len() {
-            if self.match_from(&chars, start, false) {
+            if self.match_from(&chars, start, false, &mut scratch) {
                 return true;
             }
         }
@@ -106,77 +100,122 @@ impl BoundedRegex {
     /// semantics used by Kafka KIP-848 `subscribed_topic_regex` and `ListTransactions v2`).
     pub fn is_full_match(&self, text: &str) -> bool {
         let chars: Vec<char> = text.chars().collect();
-        self.match_from(&chars, 0, true)
+        let mut scratch = MatchScratch::new(self.program.len());
+        self.match_from(&chars, 0, true, &mut scratch)
     }
 
-    fn match_from(&self, chars: &[char], start: usize, require_end: bool) -> bool {
-        let n = self.program.len();
-        let mut current = Vec::new();
-        let mut next = Vec::new();
-        let mut visited = vec![0u32; n];
-        let mut epoch = 1u32;
+    fn match_from(
+        &self,
+        chars: &[char],
+        start: usize,
+        require_end: bool,
+        scratch: &mut MatchScratch,
+    ) -> bool {
+        scratch.current.clear();
+        scratch.next.clear();
+        scratch.advance_epoch();
 
-        self.add_state(&mut current, 0, start, chars.len(), &mut visited, epoch);
+        self.add_state(0, start, chars.len(), scratch, true);
         for (offset, &ch) in chars.iter().enumerate().skip(start) {
-            if !require_end && current.iter().any(|&pc| matches!(self.program[pc], Inst::Match)) {
+            if !require_end
+                && scratch
+                    .current
+                    .iter()
+                    .any(|&pc| matches!(self.program[pc], Inst::Match))
+            {
                 return true;
             }
-            if current.is_empty() {
+            if scratch.current.is_empty() {
                 return false;
             }
-            next.clear();
-            epoch = epoch.wrapping_add(1).max(1);
-            for &pc in &current {
+            scratch.next.clear();
+            scratch.advance_epoch();
+            for i in 0..scratch.current.len() {
+                let pc = scratch.current[i];
                 if let Inst::Char(ref matcher, target) = self.program[pc]
                     && matcher.matches(ch)
                 {
-                    self.add_state(&mut next, target, offset + 1, chars.len(), &mut visited, epoch);
+                    self.add_state(target, offset + 1, chars.len(), scratch, false);
                 }
             }
-            std::mem::swap(&mut current, &mut next);
+            std::mem::swap(&mut scratch.current, &mut scratch.next);
         }
-        current
+        scratch
+            .current
             .iter()
             .any(|&pc| matches!(self.program[pc], Inst::Match))
     }
 
     fn add_state(
         &self,
-        list: &mut Vec<usize>,
         pc: usize,
         pos: usize,
         len: usize,
-        visited: &mut [u32],
-        epoch: u32,
+        scratch: &mut MatchScratch,
+        into_current: bool,
     ) {
-        let mut stack = vec![pc];
-        while let Some(cur) = stack.pop() {
-            if cur >= self.program.len() || visited[cur] == epoch {
+        scratch.stack.clear();
+        scratch.stack.push(pc);
+        let epoch = scratch.epoch;
+        while let Some(cur) = scratch.stack.pop() {
+            if cur >= self.program.len() || scratch.visited[cur] == epoch {
                 continue;
             }
-            visited[cur] = epoch;
+            scratch.visited[cur] = epoch;
             match self.program[cur] {
                 Inst::Split(a, b) => {
-                    stack.push(b);
-                    stack.push(a);
+                    scratch.stack.push(b);
+                    scratch.stack.push(a);
                 }
                 Inst::Jump(target) => {
-                    stack.push(target);
+                    scratch.stack.push(target);
                 }
                 Inst::AnchorStart(target) => {
                     if pos == 0 {
-                        stack.push(target);
+                        scratch.stack.push(target);
                     }
                 }
                 Inst::AnchorEnd(target) => {
                     if pos == len {
-                        stack.push(target);
+                        scratch.stack.push(target);
                     }
                 }
                 Inst::Char(..) | Inst::Match => {
-                    list.push(cur);
+                    if into_current {
+                        scratch.current.push(cur);
+                    } else {
+                        scratch.next.push(cur);
+                    }
                 }
             }
+        }
+    }
+}
+
+struct MatchScratch {
+    current: Vec<usize>,
+    next: Vec<usize>,
+    stack: Vec<usize>,
+    visited: Vec<u32>,
+    epoch: u32,
+}
+
+impl MatchScratch {
+    fn new(program_len: usize) -> Self {
+        Self {
+            current: Vec::new(),
+            next: Vec::new(),
+            stack: Vec::new(),
+            visited: vec![0; program_len],
+            epoch: 0,
+        }
+    }
+
+    fn advance_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.visited.fill(0);
+            self.epoch = 1;
         }
     }
 }
@@ -347,9 +386,7 @@ impl<'a> Parser<'a> {
             '^' => Ok(Ast::AnchorStart),
             '$' => Ok(Ast::AnchorEnd),
             '.' => Ok(Ast::Atom(CharMatcher::Any)),
-            '*' | '+' | '?' | '}' => Err(BoundedRegexError(format!(
-                "dangling quantifier '{ch}'"
-            ))),
+            '*' | '+' | '?' | '}' => Err(BoundedRegexError(format!("dangling quantifier '{ch}'"))),
             '(' => {
                 // Support non-capturing `(?:...)`
                 if self.peek() == Some('?') {
@@ -406,9 +443,9 @@ impl<'a> Parser<'a> {
             }
             first = false;
             let item = if c == '\\' {
-                let esc = self
-                    .next()
-                    .ok_or_else(|| BoundedRegexError("unclosed escape in character class".into()))?;
+                let esc = self.next().ok_or_else(|| {
+                    BoundedRegexError("unclosed escape in character class".into())
+                })?;
                 match esc {
                     'd' => {
                         ranges.push(('0', '9'));
@@ -422,11 +459,14 @@ impl<'a> Parser<'a> {
                         continue;
                     }
                     's' => {
-                        for sc in [' ', '\t', '\n', '\r'] {
+                        for sc in [' ', '\t', '\n', '\r', '\x0c'] {
                             ranges.push((sc, sc));
                         }
                         continue;
                     }
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
                     other => other,
                 }
             } else {
@@ -592,5 +632,33 @@ mod tests {
         let redos = BoundedRegex::compile("(a+)+$").unwrap();
         let evil = format!("{}b", "a".repeat(200));
         assert!(!redos.is_full_match(&evil));
+    }
+
+    #[test]
+    fn handles_character_classes_shorthands_quantifiers_and_limits() {
+        // Negated classes, shorthands, non-capturing groups, non-greedy markers, and escapes
+        let re = BoundedRegex::compile(r"^(?:[\s]+)?[^0-9]+-\d{2,3}-\D-\W-\S$").unwrap();
+        assert!(re.is_full_match(" \x0cabc-42-x-!-k"));
+        assert!(!re.is_full_match("123-42-x-!-k"));
+        assert!(!re.is_full_match("abc-4-x-!-k"));
+
+        // Non-greedy & open-ended `{n,}`
+        let lazy = BoundedRegex::compile(r"a+?b{2,}").unwrap();
+        assert!(lazy.is_match("zzzaabbb"));
+        assert!(!lazy.is_match("zzzaab"));
+
+        // Escaped control chars inside character class
+        let ws_class = BoundedRegex::compile(r"^[\t\n\r]+$").unwrap();
+        assert!(ws_class.is_full_match("\t\n\r"));
+        assert!(!ws_class.is_full_match("nrt"));
+
+        // UTF-8 inputs
+        let utf8 = BoundedRegex::compile("^主题-[0-9]+$").unwrap();
+        assert!(utf8.is_full_match("主题-99"));
+
+        // Bounded limits reject abusive patterns
+        assert!(BoundedRegex::compile(&"a".repeat(MAX_PATTERN_LEN + 1)).is_err());
+        assert!(BoundedRegex::compile("a{65}").is_err());
+        assert!(BoundedRegex::compile("a{5,2}").is_err());
     }
 }

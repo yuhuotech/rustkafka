@@ -48,7 +48,13 @@ impl ProducerStateManager {
         base_sequence: i32,
         last_offset_delta: i32,
     ) -> RkResult<SequenceCheckResult> {
-        self.validate_batch_inner(producer_id, producer_epoch, base_sequence, last_offset_delta, None)
+        self.validate_batch_inner(
+            producer_id,
+            producer_epoch,
+            base_sequence,
+            last_offset_delta,
+            None,
+        )
     }
 
     /// Validates producer epoch, transactional/non-transactional consistency, and the
@@ -163,12 +169,15 @@ impl ProducerStateManager {
         }
         let delta = (last_offset - first_offset).max(0) as i32;
         let last_sequence = wrap_add_seq(base_sequence, delta);
-        let entry = self.producers.entry(producer_id).or_insert_with(|| ProducerEntry {
-            producer_epoch,
-            recent_batches: VecDeque::with_capacity(MAX_SEQUENCE_WINDOW),
-            current_txn_first_offset: None,
-            last_timestamp: timestamp,
-        });
+        let entry = self
+            .producers
+            .entry(producer_id)
+            .or_insert_with(|| ProducerEntry {
+                producer_epoch,
+                recent_batches: VecDeque::with_capacity(MAX_SEQUENCE_WINDOW),
+                current_txn_first_offset: None,
+                last_timestamp: timestamp,
+            });
         if producer_epoch < entry.producer_epoch {
             // Never allow a stale epoch to pollute or overwrite a newer epoch's window
             return;
@@ -213,12 +222,15 @@ impl ProducerStateManager {
         producer_id: ProducerId,
         marker_epoch: ProducerEpoch,
     ) -> Option<Offset> {
-        let entry = self.producers.entry(producer_id).or_insert_with(|| ProducerEntry {
-            producer_epoch: marker_epoch,
-            recent_batches: VecDeque::with_capacity(MAX_SEQUENCE_WINDOW),
-            current_txn_first_offset: None,
-            last_timestamp: 0,
-        });
+        let entry = self
+            .producers
+            .entry(producer_id)
+            .or_insert_with(|| ProducerEntry {
+                producer_epoch: marker_epoch,
+                recent_batches: VecDeque::with_capacity(MAX_SEQUENCE_WINDOW),
+                current_txn_first_offset: None,
+                last_timestamp: 0,
+            });
         if marker_epoch < entry.producer_epoch {
             return None;
         }
@@ -252,30 +264,26 @@ impl ProducerStateManager {
         lso
     }
 
-    pub fn active_producers(&self) -> Vec<(ProducerId, ProducerEpoch, i32, Offset, Option<Offset>)> {
-        self.producers
-            .iter()
-            .map(|(&pid, e)| {
-                let (last_seq, last_off) = e
-                    .recent_batches
-                    .back()
-                    .map(|b| (b.last_sequence, b.last_offset))
-                    .unwrap_or((-1, -1));
-                (
-                    pid,
-                    e.producer_epoch,
-                    last_seq,
-                    last_off,
-                    e.current_txn_first_offset,
-                )
-            })
+    pub fn active_producers(
+        &self,
+    ) -> Vec<(ProducerId, ProducerEpoch, i32, Offset, Option<Offset>)> {
+        self.active_producers_detailed()
+            .into_iter()
+            .map(|(pid, ep, seq, off, txn, _)| (pid, ep, seq, off, txn))
             .collect()
     }
 
     /// Detailed active producer snapshot including real `last_timestamp` for `DescribeProducers`.
     pub fn active_producers_detailed(
         &self,
-    ) -> Vec<(ProducerId, ProducerEpoch, i32, Offset, Option<Offset>, TimestampMs)> {
+    ) -> Vec<(
+        ProducerId,
+        ProducerEpoch,
+        i32,
+        Offset,
+        Option<Offset>,
+        TimestampMs,
+    )> {
         self.producers
             .iter()
             .map(|(&pid, e)| {
@@ -297,7 +305,8 @@ impl ProducerStateManager {
     }
 }
 
-fn wrap_add_seq(base: i32, delta: i32) -> i32 {
+/// Adds `delta` to `base` modulo `2^31` per Kafka's 31-bit non-negative producer sequence space.
+pub fn wrap_add_seq(base: i32, delta: i32) -> i32 {
     let sum = i64::from(base) + i64::from(delta);
     let modulus = i64::from(i32::MAX) + 1;
     (sum.rem_euclid(modulus)) as i32

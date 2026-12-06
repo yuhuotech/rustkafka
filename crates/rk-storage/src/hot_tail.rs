@@ -52,8 +52,21 @@ impl GlobalHotTailBudget {
     }
 
     pub fn release(&self, bytes: usize) {
-        if bytes > 0 {
-            self.used_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.used_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.used_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
         }
     }
 }
@@ -102,6 +115,16 @@ impl HotTailRing {
         }
     }
 
+    fn evict_front(&mut self) -> bool {
+        let Some(evicted) = self.entries.pop_front() else {
+            return false;
+        };
+        let len = evicted.raw.len();
+        self.used_bytes = self.used_bytes.saturating_sub(len);
+        self.release_global(len);
+        true
+    }
+
     pub fn push(&mut self, header: RecordBatchHeader, raw: Bytes) {
         let len = raw.len();
         if self.max_bytes == 0 || len > self.max_bytes {
@@ -115,21 +138,14 @@ impl HotTailRing {
             self.clear();
         }
         while self.used_bytes + len > self.max_bytes {
-            if let Some(evicted) = self.entries.pop_front() {
-                let elen = evicted.raw.len();
-                self.used_bytes = self.used_bytes.saturating_sub(elen);
-                self.release_global(elen);
-            } else {
+            if !self.evict_front() {
                 break;
             }
         }
         if let Some(ref g) = self.global_budget {
+            let g = Arc::clone(g);
             while !g.try_reserve(len) {
-                if let Some(evicted) = self.entries.pop_front() {
-                    let elen = evicted.raw.len();
-                    self.used_bytes = self.used_bytes.saturating_sub(elen);
-                    g.release(elen);
-                } else {
+                if !self.evict_front() {
                     // Global cap saturated by other partitions; clear local ring so no hole forms.
                     self.clear();
                     return;
@@ -178,14 +194,15 @@ impl HotTailRing {
     }
 
     pub fn truncate_from(&mut self, offset: Offset) {
-        while let Some(back) = self.entries.back() {
-            if back.header.base_offset >= offset {
-                let removed = self.entries.pop_back().unwrap();
+        while self
+            .entries
+            .back()
+            .is_some_and(|back| back.header.base_offset >= offset)
+        {
+            if let Some(removed) = self.entries.pop_back() {
                 let rlen = removed.raw.len();
                 self.used_bytes = self.used_bytes.saturating_sub(rlen);
                 self.release_global(rlen);
-            } else {
-                break;
             }
         }
     }

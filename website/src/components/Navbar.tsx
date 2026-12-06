@@ -46,7 +46,7 @@ export function Navbar({ theme, onToggleTheme }: NavbarProps) {
             height={30}
           />
           <span className="brand-name">RustKafka</span>
-          <span className="version-pill mono">v0.1.8</span>
+          <span className="version-pill mono">v0.1.9</span>
         </a>
 
         <nav className="nav-links" aria-label="Main navigation">

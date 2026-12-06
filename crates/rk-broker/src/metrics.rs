@@ -63,7 +63,11 @@ impl BrokerMetrics {
         }
     }
 
-    pub fn snapshot(&self, memory_allocated_bytes: usize, memory_budget_bytes: usize) -> MetricsSnapshot {
+    pub fn snapshot(
+        &self,
+        memory_allocated_bytes: usize,
+        memory_budget_bytes: usize,
+    ) -> MetricsSnapshot {
         MetricsSnapshot {
             requests_total: self.requests_total.load(Ordering::Relaxed),
             request_errors_total: self.request_errors_total.load(Ordering::Relaxed),
@@ -103,63 +107,189 @@ impl BrokerMetrics {
         let sum_ms = self.latency_sum_us.load(Ordering::Relaxed) as f64 / 1_000.0;
 
         let mut out = String::with_capacity(2048);
-        let _ = writeln!(out, "# HELP rustkafka_requests_total Total Kafka protocol requests handled.");
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_requests_total Total Kafka protocol requests handled."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_requests_total counter");
         let _ = writeln!(out, "rustkafka_requests_total {}", s.requests_total);
-        let _ = writeln!(out, "# HELP rustkafka_request_errors_total Total failed Kafka protocol requests.");
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_request_errors_total Total failed Kafka protocol requests."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_request_errors_total counter");
-        let _ = writeln!(out, "rustkafka_request_errors_total {}", s.request_errors_total);
-        let _ = writeln!(out, "# HELP rustkafka_active_connections Current number of active client connections.");
+        let _ = writeln!(
+            out,
+            "rustkafka_request_errors_total {}",
+            s.request_errors_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_active_connections Current number of active client connections."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_active_connections gauge");
         let _ = writeln!(out, "rustkafka_active_connections {}", s.active_connections);
-        let _ = writeln!(out, "# HELP rustkafka_produce_requests_total Total Produce requests handled.");
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_produce_requests_total Total Produce requests handled."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_produce_requests_total counter");
-        let _ = writeln!(out, "rustkafka_produce_requests_total {}", s.produce_requests_total);
-        let _ = writeln!(out, "# HELP rustkafka_fetch_requests_total Total Fetch requests handled.");
+        let _ = writeln!(
+            out,
+            "rustkafka_produce_requests_total {}",
+            s.produce_requests_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_fetch_requests_total Total Fetch requests handled."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_fetch_requests_total counter");
-        let _ = writeln!(out, "rustkafka_fetch_requests_total {}", s.fetch_requests_total);
-        let _ = writeln!(out, "# HELP rustkafka_messages_in_total Total messages appended to partition logs.");
+        let _ = writeln!(
+            out,
+            "rustkafka_fetch_requests_total {}",
+            s.fetch_requests_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_messages_in_total Total messages appended to partition logs."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_messages_in_total counter");
         let _ = writeln!(out, "rustkafka_messages_in_total {}", s.messages_in_total);
-        let _ = writeln!(out, "# HELP rustkafka_bytes_in_total Total record bytes ingested.");
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_bytes_in_total Total record bytes ingested."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_bytes_in_total counter");
         let _ = writeln!(out, "rustkafka_bytes_in_total {}", s.bytes_in_total);
-        let _ = writeln!(out, "# HELP rustkafka_bytes_out_total Total record bytes served to consumers and followers.");
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_bytes_out_total Total record bytes served to consumers and followers."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_bytes_out_total counter");
         let _ = writeln!(out, "rustkafka_bytes_out_total {}", s.bytes_out_total);
-        let _ = writeln!(out, "# HELP rustkafka_hot_tail_hits_total Total Fetch reads served from in-memory hot tail cache.");
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_hot_tail_hits_total Total Fetch reads served from in-memory hot tail cache."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_hot_tail_hits_total counter");
-        let _ = writeln!(out, "rustkafka_hot_tail_hits_total {}", s.hot_tail_hits_total);
-        let _ = writeln!(out, "# HELP rustkafka_cold_disk_reads_total Total Fetch reads served from disk or tiered storage.");
+        let _ = writeln!(
+            out,
+            "rustkafka_hot_tail_hits_total {}",
+            s.hot_tail_hits_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_cold_disk_reads_total Total Fetch reads served from disk or tiered storage."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_cold_disk_reads_total counter");
-        let _ = writeln!(out, "rustkafka_cold_disk_reads_total {}", s.cold_disk_reads_total);
-        let _ = writeln!(out, "# HELP rustkafka_throttled_requests_total Total quota-throttled requests.");
+        let _ = writeln!(
+            out,
+            "rustkafka_cold_disk_reads_total {}",
+            s.cold_disk_reads_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_throttled_requests_total Total quota-throttled requests."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_throttled_requests_total counter");
-        let _ = writeln!(out, "rustkafka_throttled_requests_total {}", s.throttled_requests_total);
-        let _ = writeln!(out, "# HELP rustkafka_memory_allocated_bytes Current memory allocated across request permits and caches.");
+        let _ = writeln!(
+            out,
+            "rustkafka_throttled_requests_total {}",
+            s.throttled_requests_total
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_memory_allocated_bytes Current memory allocated across request permits and caches."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_memory_allocated_bytes gauge");
-        let _ = writeln!(out, "rustkafka_memory_allocated_bytes {}", s.memory_allocated_bytes);
-        let _ = writeln!(out, "# HELP rustkafka_memory_budget_bytes Configured broker memory budget in bytes.");
+        let _ = writeln!(
+            out,
+            "rustkafka_memory_allocated_bytes {}",
+            s.memory_allocated_bytes
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_memory_budget_bytes Configured broker memory budget in bytes."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_memory_budget_bytes gauge");
-        let _ = writeln!(out, "rustkafka_memory_budget_bytes {}", s.memory_budget_bytes);
-        let _ = writeln!(out, "# HELP rustkafka_topics Number of active topics in cluster metadata.");
+        let _ = writeln!(
+            out,
+            "rustkafka_memory_budget_bytes {}",
+            s.memory_budget_bytes
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_topics Number of active topics in cluster metadata."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_topics gauge");
         let _ = writeln!(out, "rustkafka_topics {topic_count}");
-        let _ = writeln!(out, "# HELP rustkafka_partitions Number of active partitions in cluster metadata.");
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_partitions Number of active partitions in cluster metadata."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_partitions gauge");
         let _ = writeln!(out, "rustkafka_partitions {partition_count}");
-        let _ = writeln!(out, "# HELP rustkafka_under_replicated_partitions Number of partitions with ISR < replica count.");
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_under_replicated_partitions Number of partitions with ISR < replica count."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_under_replicated_partitions gauge");
-        let _ = writeln!(out, "rustkafka_under_replicated_partitions {under_replicated_partitions}");
-        let _ = writeln!(out, "# HELP rustkafka_request_latency_ms Kafka request processing latency distribution in milliseconds.");
+        let _ = writeln!(
+            out,
+            "rustkafka_under_replicated_partitions {under_replicated_partitions}"
+        );
+        let _ = writeln!(
+            out,
+            "# HELP rustkafka_request_latency_ms Kafka request processing latency distribution in milliseconds."
+        );
         let _ = writeln!(out, "# TYPE rustkafka_request_latency_ms histogram");
         let _ = writeln!(out, "rustkafka_request_latency_ms_bucket{{le=\"1\"}} {b1}");
         let _ = writeln!(out, "rustkafka_request_latency_ms_bucket{{le=\"5\"}} {b5}");
-        let _ = writeln!(out, "rustkafka_request_latency_ms_bucket{{le=\"20\"}} {b20}");
-        let _ = writeln!(out, "rustkafka_request_latency_ms_bucket{{le=\"100\"}} {b100}");
-        let _ = writeln!(out, "rustkafka_request_latency_ms_bucket{{le=\"+Inf\"}} {b_inf}");
+        let _ = writeln!(
+            out,
+            "rustkafka_request_latency_ms_bucket{{le=\"20\"}} {b20}"
+        );
+        let _ = writeln!(
+            out,
+            "rustkafka_request_latency_ms_bucket{{le=\"100\"}} {b100}"
+        );
+        let _ = writeln!(
+            out,
+            "rustkafka_request_latency_ms_bucket{{le=\"+Inf\"}} {b_inf}"
+        );
         let _ = writeln!(out, "rustkafka_request_latency_ms_sum {sum_ms:.3}");
         let _ = writeln!(out, "rustkafka_request_latency_ms_count {b_inf}");
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_buckets_accumulate_and_render_prometheus() {
+        let m = BrokerMetrics::default();
+        m.record_latency_us(500); // <= 1ms
+        m.record_latency_us(3_000); // <= 5ms
+        m.record_latency_us(15_000); // <= 20ms
+        m.record_latency_us(80_000); // <= 100ms
+        m.record_latency_us(250_000); // > 100ms
+
+        let snap = m.snapshot(1024, 4096);
+        assert_eq!(snap.latency_le_1ms, 1);
+        assert_eq!(snap.latency_le_5ms, 1);
+        assert_eq!(snap.latency_le_20ms, 1);
+        assert_eq!(snap.latency_le_100ms, 1);
+        assert_eq!(snap.latency_gt_100ms, 1);
+
+        let prom = m.render_prometheus(1024, 4096, 3, 12, 1);
+        assert!(prom.contains("rustkafka_request_latency_ms_bucket{le=\"1\"} 1"));
+        assert!(prom.contains("rustkafka_request_latency_ms_bucket{le=\"5\"} 2"));
+        assert!(prom.contains("rustkafka_request_latency_ms_bucket{le=\"20\"} 3"));
+        assert!(prom.contains("rustkafka_request_latency_ms_bucket{le=\"100\"} 4"));
+        assert!(prom.contains("rustkafka_request_latency_ms_bucket{le=\"+Inf\"} 5"));
+        assert!(prom.contains("rustkafka_request_latency_ms_count 5"));
+        assert!(prom.contains("rustkafka_under_replicated_partitions 1"));
     }
 }

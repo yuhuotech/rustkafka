@@ -1,6 +1,6 @@
 use clap::Parser;
 use mimalloc::MiMalloc;
-use rk_cli::{Cli, run_cli};
+use rk_cli::{Cli, CliOutput, run_cli};
 use tracing_subscriber::EnvFilter;
 
 // Use mimalloc as the default global allocator so multi-threaded broker workloads
@@ -26,11 +26,10 @@ async fn main() {
 
     let cli = Cli::parse();
     match run_cli(cli).await {
-        Ok(output) => {
-            if !output.is_empty() && output != "stopped" {
-                println!("{output}");
-            }
+        Ok(CliOutput::Text(output)) if !output.is_empty() => {
+            println!("{output}");
         }
+        Ok(CliOutput::Text(_) | CliOutput::Silent) => {}
         Err(err) => {
             eprintln!("error: {err}");
             std::process::exit(1);

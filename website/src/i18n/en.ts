@@ -18,7 +18,7 @@ export const en: Dictionary = {
     themeLight: 'Switch to light mode',
   },
   hero: {
-    badge: 'v0.1.8 Released · 100% Safe Rust · Apache-2.0',
+    badge: 'v0.1.9 Released · 100% Safe Rust · Apache-2.0',
     headlineLine1: 'Kafka Protocol Compatible.',
     headlineAccent: 'Zero JVM. 3 ms Cold Start.',
     subtitle:
@@ -148,10 +148,10 @@ export const en: Dictionary = {
       cli:
         'Sub-10 ms native diagnostics, topic/group ops, quorum inspection, and built-in load generator — no JVM shell scripts required.',
     },
-    binariesTitle: 'Prebuilt Cross-Platform Release Binaries (v0.1.8)',
+    binariesTitle: 'Prebuilt Cross-Platform Release Binaries (v0.1.9)',
     binariesSub:
       'Automated GitHub Releases with SHA256SUMS for Linux glibc, fully static Linux musl (Alpine/scratch containers), macOS, and Windows.',
-    downloadBtn: 'Download v0.1.8 Releases',
+    downloadBtn: 'Download v0.1.9 Releases',
   },
   console: {
     eyebrow: 'Built-in Management Console',
@@ -314,11 +314,11 @@ export const en: Dictionary = {
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + remote JWKS & audience checks', status: 'PASS' },
       { name: 'Kafka 4.4.0 KafkaShareConsumer', detail: 'KIP-932 v2 acquire/ACK + Share Offsets Admin APIs (90–92)', status: 'PASS' },
     ],
-    maturityTitle: 'Transparent Engineering Status (v0.1.8)',
+    maturityTitle: 'Transparent Engineering Status (v0.1.9)',
     maturityDesc:
       'We publish both our verification suite and our full production-readiness audit & retest records openly — no hidden caveats.',
     maturityDone:
-      'Closed in v0.1.8: Full zero-trust enterprise production, 24/7 longevity & Kafka 3.9–4.4.0 protocol audit (all 28 P0 blockers + P1/P2 hardening items closed: deadlock/Slowloris/decompression-bomb/storage-durability/OpenRaft-WAL/ISR-KIP-101/KIP-227/KIP-848/KIP-932/KIP-1071/TLS-SASL-ACL-Quota/Web-Console-XSS/CLI-TLS-SASL/CI & ops drills), 8/8 external client stacks & 115 workspace tests passing, plus security/durability, Blue-Green RPO=0 rollback, and 3-node RF=3 dual-SIGKILL drills.',
+      'Closed in v0.1.9: Building on v0.1.8’s full zero-trust production audit (28 P0 + all P1/P2 items), completed a full 14-crate open-source engineering refactoring (60 large files decomposed into 159 cohesive modules + 16 integration test files, max file LOC reduced by 85%, 21 unused dependencies removed, rustfmt/CONTRIBUTING standards & CI formatting gate added, and 20+ deep coordinator/storage/security/redaction bugs fixed), with 146/146 workspace tests passing cleanly even under macOS default ulimit -n 256.',
     maturityNext:
       'Remaining physical-environment sign-off: running the bundled 3-node RF=3 soak harness (--mode external --duration-secs 259200) across 3 physical Linux failure domains with real power-loss testing (OpenRaft does not mix into Apache KRaft quorums in-place; production migration uses the Blue-Green workflow).',
     readReview: 'Read Production Readiness Audit',
@@ -326,7 +326,7 @@ export const en: Dictionary = {
   footer: {
     ctaTitle: 'Start Streaming in 3 Milliseconds.',
     ctaSub: 'Download a single static binary for Linux, macOS, or Windows, or build straight from source with Cargo.',
-    ctaDownload: 'Download v0.1.8',
+    ctaDownload: 'Download v0.1.9',
     ctaStar: 'View on GitHub',
     tagline: 'Kafka-compatible distributed event streaming in 100% Safe Rust. Zero JVM, single binary, built-in console.',
     docsHeading: 'Documentation',
@@ -335,7 +335,7 @@ export const en: Dictionary = {
     linkOps: 'Deployment & HA Guide',
     linkTesting: 'Testing & Benchmark Report',
     linkReview: 'Production Readiness Review',
-    linkReleases: 'GitHub Releases (v0.1.8)',
+    linkReleases: 'GitHub Releases (v0.1.9)',
     linkIssues: 'Issues & Discussions',
     linkLicense: 'Apache-2.0 License',
     copyright: 'RustKafka · Open-source under Apache License 2.0',

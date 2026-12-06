@@ -1,9 +1,11 @@
 [package]
 name = "rk-protocol-gen"
+description = "Build-time Kafka wire protocol Rust code generator from official Apache Kafka JSON schemas"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
@@ -11,3 +13,6 @@ workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

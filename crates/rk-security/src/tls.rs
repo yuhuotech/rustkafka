@@ -10,6 +10,8 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::der::read_der_tlv;
+
 /// Builds a pure-Rust `rustls` TLS/mTLS acceptor from PEM files (no OpenSSL dependency).
 pub fn build_tls_acceptor(
     cert_path: &Path,
@@ -177,7 +179,9 @@ pub fn extract_peer_principal(certs: &[CertificateDer<'_>]) -> Option<String> {
             let (val_tag, val_bytes, _) = read_der_tlv(rest_atv)?;
             // PrintableString(0x13), UTF8String(0x0C), IA5String(0x16), TeletexString(0x14), BMPString(0x1E)
             let val_str = match val_tag {
-                0x0C | 0x13 | 0x14 | 0x16 => std::str::from_utf8(val_bytes).ok().map(str::to_string),
+                0x0C | 0x13 | 0x14 | 0x16 => {
+                    std::str::from_utf8(val_bytes).ok().map(str::to_string)
+                }
                 0x1E if val_bytes.len().is_multiple_of(2) => {
                     let units: Vec<u16> = val_bytes
                         .as_chunks::<2>()
@@ -208,29 +212,6 @@ pub fn extract_peer_principal(certs: &[CertificateDer<'_>]) -> Option<String> {
     } else {
         None
     }
-}
-
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let &tag = input.first()?;
-    let &len_byte = input.get(1)?;
-    let (len, hdr_len) = if len_byte & 0x80 == 0 {
-        (len_byte as usize, 2usize)
-    } else {
-        let num_octets = (len_byte & 0x7F) as usize;
-        if num_octets == 0 || num_octets > 4 || input.len() < 2 + num_octets {
-            return None;
-        }
-        let mut l = 0usize;
-        for &b in &input[2..2 + num_octets] {
-            l = (l << 8) | (b as usize);
-        }
-        (l, 2 + num_octets)
-    };
-    let end = hdr_len.checked_add(len)?;
-    if end > input.len() {
-        return None;
-    }
-    Some((tag, &input[hdr_len..end], &input[end..]))
 }
 
 fn load_certs(path: &Path) -> RkResult<Vec<CertificateDer<'static>>> {

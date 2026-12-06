@@ -71,6 +71,8 @@ RustKafka 是一个使用 Rust 从零重写、**单一静态二进制**的分布
 | [cluster-ops-and-dx.md](cluster-ops-and-dx.md) | 单机/嵌入式/集群三种模式、零配置与自动调优机制、CLI 与内置 Web UI、Controller Raft + ISR/ELR 高可用、安全与监控 |
 | [testing-and-roadmap.md](testing-and-roadmap.md) | ≥80% 单测行覆盖率 CI 门禁、多语言官方客户端兼容性测试矩阵、确定性故障仿真（DST）、Fuzzing 与 M0–M5 开发路线图 |
 | [testing-report.md](testing-report.md) | L1–L4 实测验证报告：84.60% 行覆盖率、49/49 跨版本多协议栈兼容矩阵、安全与 3 节点混沌故障转移实测及已知边界清单 |
+| [enterprise-audit-report-v0.1.8.md](enterprise-audit-report-v0.1.8.md) | `v0.1.8` 企业级生产部署、7×24 长稳运行与 Kafka 3.9–4.4.0 协议全量零信任审核与整改闭环报告 |
+| [engineering-refactor-v0.1.9.md](engineering-refactor-v0.1.9.md) | `v0.1.9` 全仓软件工程微重构报告：14 个 Crate 模块化拆分、依赖治理、测试金字塔重构、缺陷修复清单与工程规范落地 |
 
 ---
 

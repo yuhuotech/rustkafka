@@ -139,3 +139,40 @@ impl Purgatory {
         tokio::time::timeout(timeout, fut).await.is_ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn subscribe_before_notify_has_zero_lost_wakeups_and_remove_wakes() {
+        let p = Purgatory::new();
+        let tp1 = TopicPartition::new("t", 0);
+        let tp2 = TopicPartition::new("t", 1);
+
+        // Notify fired after subscribe but BEFORE wait must wake immediately
+        let mut rx = p.subscribe_fetch(&tp1);
+        p.notify_new_data(&tp1);
+        assert!(Purgatory::wait_changed_with_timeout(&mut rx, Duration::from_millis(50)).await);
+
+        // Multi-partition wait wakes when second partition advances HW
+        let mut rxs = vec![p.subscribe_fetch(&tp1), p.subscribe_fetch(&tp2)];
+        p.notify_hw_advanced(&tp2);
+        assert!(
+            Purgatory::wait_any_changed_with_timeout(&mut rxs, Duration::from_millis(50)).await
+        );
+
+        // Timeout returns false when no event arrives
+        assert!(!Purgatory::wait_changed_with_timeout(&mut rx, Duration::from_millis(10)).await);
+
+        // Removing partition drops sender and wakes waiter to re-check
+        let mut rx_del = p.subscribe_hw(&tp1);
+        p.remove_partition(&tp1);
+        assert!(Purgatory::wait_changed_with_timeout(&mut rx_del, Duration::from_millis(50)).await);
+
+        // Removing group drops join/sync senders
+        let mut rx_grp = p.subscribe_group_join("g1");
+        p.remove_group("g1");
+        assert!(Purgatory::wait_changed_with_timeout(&mut rx_grp, Duration::from_millis(50)).await);
+    }
+}

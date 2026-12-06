@@ -57,9 +57,9 @@ fn detect_memory_bytes() -> u64 {
         return limit;
     }
     // 2. Container cgroup v1 limit
-    if let Some(limit) = parse_cgroup_memory_limit(Path::new(
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    )) {
+    if let Some(limit) =
+        parse_cgroup_memory_limit(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+    {
         return limit;
     }
     // 3. Linux /proc/meminfo
@@ -72,7 +72,7 @@ fn detect_memory_bytes() -> u64 {
     4 * 1024 * 1024 * 1024
 }
 
-pub(crate) fn parse_cgroup_cpu_max(path: &Path) -> Option<usize> {
+fn parse_cgroup_cpu_max(path: &Path) -> Option<usize> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut parts = text.split_whitespace();
     let quota_str = parts.next()?;
@@ -88,7 +88,7 @@ pub(crate) fn parse_cgroup_cpu_max(path: &Path) -> Option<usize> {
     Some(quota.div_ceil(period).max(1) as usize)
 }
 
-pub(crate) fn parse_cgroup_memory_limit(path: &Path) -> Option<u64> {
+fn parse_cgroup_memory_limit(path: &Path) -> Option<u64> {
     let text = std::fs::read_to_string(path).ok()?;
     let trimmed = text.trim();
     if trimmed == "max" {
@@ -103,7 +103,7 @@ pub(crate) fn parse_cgroup_memory_limit(path: &Path) -> Option<u64> {
     Some(val)
 }
 
-pub(crate) fn parse_proc_meminfo(content: &str) -> Option<u64> {
+fn parse_proc_meminfo(content: &str) -> Option<u64> {
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;

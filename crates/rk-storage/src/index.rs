@@ -54,7 +54,9 @@ impl OffsetIndex {
 
     pub fn append(&mut self, offset: Offset, position: u64) -> RkResult<Option<[u8; 8]>> {
         if offset < self.base_offset {
-            return Err(RkError::CorruptData("offset below segment base_offset".into()));
+            return Err(RkError::CorruptData(
+                "offset below segment base_offset".into(),
+            ));
         }
         let rel = u32::try_from(offset - self.base_offset)
             .map_err(|_| RkError::CorruptData("relative offset overflow".into()))?;
@@ -153,7 +155,9 @@ impl TimeIndex {
         }
         let raw = io.read_all(path)?;
         if raw.len() % 12 != 0 {
-            return Err(RkError::CorruptData("corrupt .timeindex file length".into()));
+            return Err(RkError::CorruptData(
+                "corrupt .timeindex file length".into(),
+            ));
         }
         let mut entries = Vec::with_capacity(raw.len() / 12);
         for chunk in raw.as_chunks::<12>().0 {
@@ -257,6 +261,12 @@ impl TxnIndex {
         Ok(Self { entries })
     }
 
+    fn persist_entries(entries: &[AbortedTxn], path: &Path, io: &dyn StorageIo) -> RkResult<()> {
+        let bytes = serde_json::to_vec(entries)
+            .map_err(|e| RkError::Internal(format!("serialize txnindex: {e}")))?;
+        io.write_atomic_durable(path, &bytes)
+    }
+
     pub fn append(&mut self, txn: AbortedTxn, path: &Path, io: &dyn StorageIo) -> RkResult<()> {
         if self.entries.iter().any(|existing| {
             existing.producer_id == txn.producer_id
@@ -265,10 +275,12 @@ impl TxnIndex {
         }) {
             return Ok(());
         }
-        self.entries.push(txn);
-        let bytes = serde_json::to_vec(&self.entries)
-            .map_err(|e| RkError::Internal(format!("serialize txnindex: {e}")))?;
-        io.write_atomic_durable(path, &bytes)
+        // Persist before committing to memory so disk write errors never diverge state.
+        let mut next = self.entries.clone();
+        next.push(txn);
+        Self::persist_entries(&next, path, io)?;
+        self.entries = next;
+        Ok(())
     }
 
     pub fn entries(&self) -> &[AbortedTxn] {
@@ -290,23 +302,35 @@ impl TxnIndex {
     }
 
     pub fn truncate_to(&mut self, offset: Offset, path: &Path, io: &dyn StorageIo) -> RkResult<()> {
-        self.entries.retain(|t| t.last_offset < offset);
+        let next: Vec<AbortedTxn> = self
+            .entries
+            .iter()
+            .filter(|t| t.last_offset < offset)
+            .cloned()
+            .collect();
         if io.exists(path) {
-            let bytes = serde_json::to_vec(&self.entries)
-                .map_err(|e| RkError::Internal(format!("serialize txnindex: {e}")))?;
-            io.write_atomic_durable(path, &bytes)?;
+            Self::persist_entries(&next, path, io)?;
         }
+        self.entries = next;
         Ok(())
     }
 
-    pub fn prune_below(&mut self, min_offset: Offset, path: &Path, io: &dyn StorageIo) -> RkResult<()> {
-        let prev_len = self.entries.len();
-        self.entries.retain(|t| t.last_offset >= min_offset);
-        if self.entries.len() != prev_len && io.exists(path) {
-            let bytes = serde_json::to_vec(&self.entries)
-                .map_err(|e| RkError::Internal(format!("serialize txnindex: {e}")))?;
-            io.write_atomic_durable(path, &bytes)?;
+    pub fn prune_below(
+        &mut self,
+        min_offset: Offset,
+        path: &Path,
+        io: &dyn StorageIo,
+    ) -> RkResult<()> {
+        let next: Vec<AbortedTxn> = self
+            .entries
+            .iter()
+            .filter(|t| t.last_offset >= min_offset)
+            .cloned()
+            .collect();
+        if next.len() != self.entries.len() && io.exists(path) {
+            Self::persist_entries(&next, path, io)?;
         }
+        self.entries = next;
         Ok(())
     }
 }
@@ -354,7 +378,11 @@ impl LeaderEpochIndex {
     }
 
     /// Resolves `(leader_epoch, end_offset)` for Kafka `OffsetsForLeaderEpoch`.
-    pub fn end_offset_for(&self, requested_epoch: LeaderEpoch, log_end_offset: Offset) -> (LeaderEpoch, Offset) {
+    pub fn end_offset_for(
+        &self,
+        requested_epoch: LeaderEpoch,
+        log_end_offset: Offset,
+    ) -> (LeaderEpoch, Offset) {
         if self.entries.is_empty() || requested_epoch < 0 {
             return (-1, -1);
         }

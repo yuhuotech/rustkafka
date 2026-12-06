@@ -1,9 +1,11 @@
 [package]
 name = "rk-cli"
+description = "Unified CLI tool and Kafka wire client (start, topic, group, cluster, config, doctor, perf) for RustKafka"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
@@ -17,11 +19,9 @@ rk-common = { workspace = true }
 rk-config = { workspace = true }
 rk-protocol = { workspace = true }
 rk-security = { workspace = true }
-serde_json = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 toml = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }

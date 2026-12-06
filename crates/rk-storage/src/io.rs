@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
+use rk_common::fs::unique_tmp_path;
 use rk_common::{RkError, RkResult};
 
 #[cfg(unix)]
@@ -20,6 +21,15 @@ const MAX_CACHED_FDS: usize = 64;
 const MAX_CACHED_FDS: usize = 512;
 const MAX_POOLED_READ_BUFS: usize = 32;
 const MAX_POOLED_BUF_CAP: usize = 4 * 1024 * 1024;
+/// Unix `ENFILE` (system-wide open file table overflow).
+const ERRNO_ENFILE: i32 = 23;
+/// Unix `EMFILE` (per-process open file descriptor limit reached).
+const ERRNO_EMFILE: i32 = 24;
+
+#[inline]
+fn is_fd_exhausted(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(ERRNO_ENFILE | ERRNO_EMFILE))
+}
 
 /// Recycled page-faulted read buffer returned to the pool automatically when the last
 /// zero-copy `Bytes` slice drops after `writev(2)` completes — eliminates Linux `mmap`/`munmap`
@@ -74,14 +84,7 @@ pub trait StorageIo: Send + Sync + std::fmt::Debug {
         Ok(())
     }
     fn write_atomic_durable(&self, path: &Path, data: &[u8]) -> RkResult<()> {
-        static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut tmp_name = path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
-        tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
-        let tmp = path.with_file_name(tmp_name);
+        let tmp = unique_tmp_path(path);
         if let Err(err) = self.write_all_overwrite(&tmp, data) {
             let _ = self.remove_file(&tmp);
             return Err(err);
@@ -125,21 +128,99 @@ type CachedReader = Arc<File>;
 #[cfg(not(unix))]
 type CachedReader = Arc<Mutex<File>>;
 
+/// Bounded concurrent FD cache pairing each entry with an approximate LRU touch stamp so
+/// removal, directory eviction, and half-capacity pruning always stay synchronized.
+#[derive(Debug)]
+struct FdCache<V> {
+    entries: DashMap<PathBuf, V>,
+    lru: DashMap<PathBuf, u64>,
+    touch_seq: AtomicU64,
+}
+
+impl<V> Default for FdCache<V> {
+    fn default() -> Self {
+        Self {
+            entries: DashMap::new(),
+            lru: DashMap::new(),
+            touch_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<V: Clone> FdCache<V> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn get_and_touch(&self, path: &Path) -> Option<V> {
+        let entry = self.entries.get(path)?;
+        let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
+        self.lru.insert(path.to_path_buf(), seq);
+        Some(entry.value().clone())
+    }
+
+    fn get_without_touch(&self, path: &Path) -> Option<V> {
+        self.entries.get(path).map(|e| e.value().clone())
+    }
+
+    fn evict_if_full(&self, max_entries: usize) {
+        if self.entries.len() < max_entries {
+            return;
+        }
+        let mut keys: Vec<(PathBuf, u64)> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let seq = self.lru.get(e.key()).map(|v| *v.value()).unwrap_or(0);
+                (e.key().clone(), seq)
+            })
+            .collect();
+        keys.sort_unstable_by_key(|(_, seq)| *seq);
+        for (k, _) in keys.into_iter().take(max_entries / 2) {
+            self.entries.remove(&k);
+            self.lru.remove(&k);
+        }
+    }
+
+    fn insert_or_get(&self, path: PathBuf, value: V) -> V {
+        let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
+        self.lru.insert(path.clone(), seq);
+        let entry = self.entries.entry(path).or_insert(value);
+        entry.value().clone()
+    }
+
+    fn remove(&self, path: &Path) {
+        self.entries.remove(path);
+        self.lru.remove(path);
+    }
+
+    fn remove_under(&self, dir: &Path) {
+        self.entries.retain(|k, _| !k.starts_with(dir));
+        self.lru.retain(|k, _| !k.starts_with(dir));
+    }
+
+    fn clear(&self) {
+        self.entries.clear();
+        self.lru.clear();
+    }
+
+    #[cfg(test)]
+    fn lru_len(&self) -> usize {
+        self.lru.len()
+    }
+}
+
 /// High-performance POSIX file I/O backend with bounded open-FD caching:
 /// - Appends reuse cached append-mode FDs + `write_vectored` (eliminates open/fstat/close per batch).
 /// - Reads on Unix reuse cached FDs + lock-free `FileExt::read_at` (`pread(2)`) for concurrent consumers.
 #[derive(Debug, Default)]
 pub struct PosixIo {
-    writers: DashMap<PathBuf, Arc<Mutex<CachedWriter>>>,
-    readers: DashMap<PathBuf, CachedReader>,
+    writers: FdCache<Arc<Mutex<CachedWriter>>>,
+    readers: FdCache<CachedReader>,
     read_pool: Arc<Mutex<Vec<Vec<u8>>>>,
-    /// Monotonic generation bumped on every `invalidate`/`clear_fd_caches` so concurrent
-    /// `File::open` calls cannot re-insert an unlinked pre-compaction inode into the cache.
+    /// Monotonic generation bumped on every invalidation/close so concurrent `File::open`
+    /// calls cannot re-insert an unlinked or sealed inode into the cache.
     invalidation_gen: AtomicU64,
-    /// Monotonic touch sequence used for approximate LRU eviction of open FDs.
-    touch_seq: AtomicU64,
-    writer_lru: DashMap<PathBuf, u64>,
-    reader_lru: DashMap<PathBuf, u64>,
 }
 
 impl PosixIo {
@@ -167,54 +248,23 @@ impl PosixIo {
         self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
         self.writers.remove(path);
         self.readers.remove(path);
-        self.writer_lru.remove(path);
-        self.reader_lru.remove(path);
     }
 
     fn clear_fd_caches(&self) {
         self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
         self.writers.clear();
         self.readers.clear();
-        self.writer_lru.clear();
-        self.reader_lru.clear();
-    }
-
-    fn evict_oldest(
-        cache_keys: Vec<(PathBuf, u64)>,
-        count: usize,
-        remove_fn: impl Fn(&PathBuf),
-    ) {
-        let mut sorted = cache_keys;
-        sorted.sort_unstable_by_key(|(_, seq)| *seq);
-        for (k, _) in sorted.into_iter().take(count) {
-            remove_fn(&k);
-        }
     }
 
     fn get_or_open_writer(&self, path: &Path) -> RkResult<Arc<Mutex<CachedWriter>>> {
-        if let Some(w) = self.writers.get(path) {
-            let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
-            self.writer_lru.insert(path.to_path_buf(), seq);
-            return Ok(Arc::clone(w.value()));
+        if let Some(w) = self.writers.get_and_touch(path) {
+            return Ok(w);
         }
-        if self.writers.len() >= MAX_CACHED_FDS {
-            let keys: Vec<(PathBuf, u64)> = self
-                .writers
-                .iter()
-                .map(|e| {
-                    let s = self.writer_lru.get(e.key()).map(|v| *v.value()).unwrap_or(0);
-                    (e.key().clone(), s)
-                })
-                .collect();
-            Self::evict_oldest(keys, MAX_CACHED_FDS / 2, |k| {
-                self.writers.remove(k);
-                self.writer_lru.remove(k);
-            });
-        }
+        self.writers.evict_if_full(MAX_CACHED_FDS);
         let gen_before = self.invalidation_gen.load(Ordering::Acquire);
         let file = match OpenOptions::new().create(true).append(true).open(path) {
             Ok(f) => f,
-            Err(err) if matches!(err.raw_os_error(), Some(23 | 24)) => {
+            Err(err) if is_fd_exhausted(&err) => {
                 self.clear_fd_caches();
                 OpenOptions::new().create(true).append(true).open(path)?
             }
@@ -226,43 +276,22 @@ impl PosixIo {
             len,
         }));
         if self.invalidation_gen.load(Ordering::Acquire) != gen_before {
-            // A concurrent rename/truncate/remove invalidated caches while opening; return
+            // A concurrent rename/truncate/remove/close invalidated caches while opening; return
             // the freshly opened handle without caching a potentially stale inode.
             return Ok(entry);
         }
-        let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
-        self.writer_lru.insert(path.to_path_buf(), seq);
-        let arc = self
-            .writers
-            .entry(path.to_path_buf())
-            .or_insert_with(|| Arc::clone(&entry));
-        Ok(Arc::clone(arc.value()))
+        Ok(self.writers.insert_or_get(path.to_path_buf(), entry))
     }
 
     fn get_or_open_reader(&self, path: &Path) -> RkResult<CachedReader> {
-        if let Some(r) = self.readers.get(path) {
-            let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
-            self.reader_lru.insert(path.to_path_buf(), seq);
-            return Ok(Arc::clone(r.value()));
+        if let Some(r) = self.readers.get_and_touch(path) {
+            return Ok(r);
         }
-        if self.readers.len() >= MAX_CACHED_FDS {
-            let keys: Vec<(PathBuf, u64)> = self
-                .readers
-                .iter()
-                .map(|e| {
-                    let s = self.reader_lru.get(e.key()).map(|v| *v.value()).unwrap_or(0);
-                    (e.key().clone(), s)
-                })
-                .collect();
-            Self::evict_oldest(keys, MAX_CACHED_FDS / 2, |k| {
-                self.readers.remove(k);
-                self.reader_lru.remove(k);
-            });
-        }
+        self.readers.evict_if_full(MAX_CACHED_FDS);
         let gen_before = self.invalidation_gen.load(Ordering::Acquire);
         let file = match File::open(path) {
             Ok(f) => f,
-            Err(err) if matches!(err.raw_os_error(), Some(23 | 24)) => {
+            Err(err) if is_fd_exhausted(&err) => {
                 self.clear_fd_caches();
                 File::open(path)?
             }
@@ -275,13 +304,7 @@ impl PosixIo {
         if self.invalidation_gen.load(Ordering::Acquire) != gen_before {
             return Ok(entry);
         }
-        let seq = self.touch_seq.fetch_add(1, Ordering::Relaxed);
-        self.reader_lru.insert(path.to_path_buf(), seq);
-        let arc = self
-            .readers
-            .entry(path.to_path_buf())
-            .or_insert_with(|| Arc::clone(&entry));
-        Ok(Arc::clone(arc.value()))
+        Ok(self.readers.insert_or_get(path.to_path_buf(), entry))
     }
 }
 
@@ -449,8 +472,8 @@ impl StorageIo for PosixIo {
     }
 
     fn file_len(&self, path: &Path) -> RkResult<u64> {
-        if let Some(w) = self.writers.get(path) {
-            return Ok(w.value().lock().len);
+        if let Some(w) = self.writers.get_without_touch(path) {
+            return Ok(w.lock().len);
         }
         Ok(std::fs::metadata(path)?.len())
     }
@@ -460,8 +483,8 @@ impl StorageIo for PosixIo {
         // invoking fdatasync(2), so concurrent appends are never stalled by disk flush latency.
         let cached = self
             .writers
-            .get(path)
-            .map(|w| Arc::clone(&w.value().lock().file));
+            .get_without_touch(path)
+            .map(|w| Arc::clone(&w.lock().file));
         if let Some(file) = cached {
             file.sync_data()?;
             return Ok(());
@@ -512,20 +535,18 @@ impl StorageIo for PosixIo {
     }
 
     fn close_writer(&self, path: &Path) {
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
         self.writers.remove(path);
     }
 
     fn close_dir(&self, dir: &Path) {
-        self.writers.retain(|k, _| !k.starts_with(dir));
-        self.readers.retain(|k, _| !k.starts_with(dir));
+        self.invalidation_gen.fetch_add(1, Ordering::AcqRel);
+        self.writers.remove_under(dir);
+        self.readers.remove_under(dir);
     }
 
     fn pooled_memory_bytes(&self) -> usize {
-        self.read_pool
-            .lock()
-            .iter()
-            .map(Vec::capacity)
-            .sum()
+        self.read_pool.lock().iter().map(Vec::capacity).sum()
     }
 }
 
@@ -579,7 +600,9 @@ impl FaultInjectingIo {
             if cur.saturating_add(incoming) > quota {
                 return Err(RkError::Io(std::io::Error::new(
                     std::io::ErrorKind::StorageFull,
-                    format!("ENOSPC: simulated disk full (used={cur}, incoming={incoming}, quota={quota})"),
+                    format!(
+                        "ENOSPC: simulated disk full (used={cur}, incoming={incoming}, quota={quota})"
+                    ),
                 )));
             }
         }
@@ -686,5 +709,44 @@ impl StorageIo for FaultInjectingIo {
 
     fn pooled_memory_bytes(&self) -> usize {
         self.inner.pooled_memory_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_writer_and_close_dir_prune_lru_and_bump_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("part-0");
+        let io = PosixIo::new();
+        io.create_dir_all(&sub).unwrap();
+        let p1 = sub.join("000.log");
+        let p2 = sub.join("001.log");
+
+        io.append_vectored(&p1, &[b"hello"]).unwrap();
+        io.append_vectored(&p2, &[b"world"]).unwrap();
+        let _ = io.read_at(&p1, 0, 5).unwrap();
+        let _ = io.read_at(&p2, 0, 5).unwrap();
+
+        assert_eq!(io.cached_writer_count(), 2);
+        assert_eq!(io.writers.lru_len(), 2);
+        assert_eq!(io.cached_reader_count(), 2);
+        assert_eq!(io.readers.lru_len(), 2);
+
+        let gen0 = io.invalidation_gen.load(Ordering::Acquire);
+        io.close_writer(&p1);
+        assert!(io.invalidation_gen.load(Ordering::Acquire) > gen0);
+        assert_eq!(io.cached_writer_count(), 1);
+        assert_eq!(io.writers.lru_len(), 1);
+
+        let gen1 = io.invalidation_gen.load(Ordering::Acquire);
+        io.close_dir(&sub);
+        assert!(io.invalidation_gen.load(Ordering::Acquire) > gen1);
+        assert_eq!(io.cached_writer_count(), 0);
+        assert_eq!(io.writers.lru_len(), 0);
+        assert_eq!(io.cached_reader_count(), 0);
+        assert_eq!(io.readers.lru_len(), 0);
     }
 }

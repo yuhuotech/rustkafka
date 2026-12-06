@@ -1,16 +1,17 @@
 [package]
 name = "rk-coordinator"
+description = "Consumer group (Classic & KIP-848), Share group (KIP-932), Streams group (KIP-1071), idempotent, and EOS transaction coordinators for RustKafka"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
 bytes = { workspace = true }
-parking_lot = { workspace = true }
 rk-common = { workspace = true }
 rk-metadata = { workspace = true }
 serde = { workspace = true }

@@ -18,7 +18,7 @@ export const ko: Dictionary = {
     themeLight: '라이트 모드로 전환',
   },
   hero: {
-    badge: 'v0.1.8 릴리스 · 100% Safe Rust · Apache-2.0',
+    badge: 'v0.1.9 릴리스 · 100% Safe Rust · Apache-2.0',
     headlineLine1: 'Kafka 프로토콜 호환.',
     headlineAccent: 'JVM 없음, 3 ms 즉시 기동.',
     subtitle:
@@ -148,10 +148,10 @@ export const ko: Dictionary = {
       cli:
         '10ms 네이티브 진단, 토픽/그룹 관리, Quorum 확인 및 내장 부하 생성기를 JVM 스크립트 없이 바로 실행합니다.',
     },
-    binariesTitle: '크로스 플랫폼 사전 빌드 바이너리 (v0.1.8)',
+    binariesTitle: '크로스 플랫폼 사전 빌드 바이너리 (v0.1.9)',
     binariesSub:
       'Linux glibc, 완전 정적 Linux musl(Alpine/scratch 컨테이너용), macOS, Windows용 SHA256SUMS 포함 릴리스를 제공합니다.',
-    downloadBtn: 'v0.1.8 릴리스 다운로드',
+    downloadBtn: 'v0.1.9 릴리스 다운로드',
   },
   console: {
     eyebrow: '내장 웹 관리 콘솔',
@@ -310,10 +310,10 @@ export const ko: Dictionary = {
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + 원격 JWKS 및 aud 검증', status: 'PASS' },
       { name: 'Kafka 4.4.0 KafkaShareConsumer', detail: 'KIP-932 v2 점유/ACK + Share Offsets 관리 API (90–92)', status: 'PASS' },
     ],
-    maturityTitle: '투명한 엔지니어링 성숙도 (v0.1.8)',
+    maturityTitle: '투명한 엔지니어링 성숙도 (v0.1.9)',
     maturityDesc: '전체 테스트 리포트와 1차·재감사 시정 결과를 숨김없이 공개합니다.',
     maturityDone:
-      'v0.1.8 완료: 전 리포지토리 프로덕션 장기 안정성 및 Kafka 3.9–4.4.0 호환성 제로트러스트 감사·전면 시정(28개 P0 및 전체 P1/P2 강화 완료: 데드락/Slowloris/압축 폭탄/스토리지·JBOD 내구성/OpenRaft WAL/ISR·KIP-101/KIP-227/KIP-848/KIP-932/KIP-1071/보안·ACL·쿼터/Web 콘솔 XSS/CLI TLS+SASL/CI 및 운영 스크립트), 8/8 클라이언트 스택·115개 워크스페이스 테스트 통과, 보안/영속성·Blue-Green RPO=0 롤백·3노드 RF=3 이중 SIGKILL 훈련 통과.',
+      'v0.1.9 완료: v0.1.8 제로트러스트 프로덕션 감사(28개 P0 + 전체 P1/P2) 기반 위에 전체 14개 Crate의 모듈화 리팩터링과 코드 품질 거버넌스 완료(60개 대형 파일을 159개 모듈 + 16개 통합 테스트 파일로 분리, 최대 파일 길이 85% 감소, 불필요 의존성 21건 제거, rustfmt/CONTRIBUTING 및 CI 포맷 게이트 도입, 20건 이상의 심층 결함 수정). 기본 ulimit -n 256 환경에서도 전체 146/146 워크스페이스 테스트 통과.',
     maturityNext:
       '유일한 물리 환경 사인오프 항목: 독립 3개 물리 Linux 장애 도메인 호스트에서 내장 하니스(--mode external --duration-secs 259200)로 24–72시간 장기 부하 및 실제 정전 검증 수행(OpenRaft는 Apache KRaft 쿼럼에 혼합 참여하지 않으며 Blue-Green 방식으로 전환).',
     readReview: '프로덕션 준비 감사 보기',
@@ -321,7 +321,7 @@ export const ko: Dictionary = {
   footer: {
     ctaTitle: '3밀리초 만에 JVM 없는 스트리밍을 시작하세요.',
     ctaSub: 'Linux, macOS, Windows용 단일 정적 바이너리를 다운로드하거나 Cargo로 바로 빌드할 수 있습니다.',
-    ctaDownload: 'v0.1.8 다운로드',
+    ctaDownload: 'v0.1.9 다운로드',
     ctaStar: 'GitHub에서 보기',
     tagline: '100% Safe Rust 기반 Kafka 호환 분산 이벤트 스트리밍 플랫폼. JVM 없음, 단일 바이너리, 내장 Web 콘솔.',
     docsHeading: '문서',
@@ -330,7 +330,7 @@ export const ko: Dictionary = {
     linkOps: '배포 및 HA 가이드',
     linkTesting: '테스트 & 벤치마크 리포트',
     linkReview: '프로덕션 준비 감사',
-    linkReleases: 'GitHub Releases (v0.1.8)',
+    linkReleases: 'GitHub Releases (v0.1.9)',
     linkIssues: 'Issues & 토론',
     linkLicense: 'Apache-2.0 라이선스',
     copyright: 'RustKafka · Apache License 2.0 오픈소스',

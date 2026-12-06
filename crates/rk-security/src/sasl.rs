@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
@@ -10,8 +11,21 @@ use rk_metadata::ScramCredentialRecord;
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 
+use crate::jwks::{extract_bearer_token, parse_numeric_date};
+
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha512 = Hmac<Sha512>;
+
+const MIN_SCRAM_ITERATIONS: i32 = 4096;
+const MAX_SCRAM_ITERATIONS: i32 = 1_000_000;
+
+/// Compares two secret tokens in constant time without leaking token length by comparing
+/// their fixed-width SHA-256 digests with `subtle::ConstantTimeEq`.
+pub fn constant_time_token_eq(a: &[u8], b: &[u8]) -> bool {
+    let da = Sha256::digest(a);
+    let db = Sha256::digest(b);
+    bool::from(da.as_slice().ct_eq(db.as_slice()))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaslMechanism {
@@ -48,6 +62,65 @@ impl SaslMechanism {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScramHash {
+    Sha256,
+    Sha512,
+}
+
+impl ScramHash {
+    fn from_sha512(sha512: bool) -> Self {
+        if sha512 { Self::Sha512 } else { Self::Sha256 }
+    }
+
+    fn from_mechanism(mechanism: SaslMechanism) -> RkResult<Self> {
+        match mechanism {
+            SaslMechanism::ScramSha256 => Ok(Self::Sha256),
+            SaslMechanism::ScramSha512 => Ok(Self::Sha512),
+            other => Err(RkError::kafka(
+                ErrorCode::UnsupportedSaslMechanism,
+                format!("{} is not a SCRAM mechanism", other.as_str()),
+            )),
+        }
+    }
+
+    fn mechanism_name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "SCRAM-SHA-256",
+            Self::Sha512 => "SCRAM-SHA-512",
+        }
+    }
+
+    fn pbkdf2(self, password: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
+        match self {
+            Self::Sha256 => {
+                let mut out = vec![0u8; 32];
+                pbkdf2_hmac::<Sha256>(password, salt, iterations, &mut out);
+                out
+            }
+            Self::Sha512 => {
+                let mut out = vec![0u8; 64];
+                pbkdf2_hmac::<Sha512>(password, salt, iterations, &mut out);
+                out
+            }
+        }
+    }
+
+    fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => hmac_sha256(key, data),
+            Self::Sha512 => hmac_sha512(key, data),
+        }
+    }
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Sha256 => Sha256::digest(data).to_vec(),
+            Self::Sha512 => Sha512::digest(data).to_vec(),
+        }
+    }
+}
+
 /// Authenticates RFC 4616 SASL/PLAIN payload (`[authzid]\0authcid\0passwd`).
 pub fn authenticate_plain(payload: &[u8], users: &HashMap<String, String>) -> RkResult<String> {
     let parts: Vec<&[u8]> = payload.split(|&b| b == 0).collect();
@@ -59,10 +132,12 @@ pub fn authenticate_plain(payload: &[u8], users: &HashMap<String, String>) -> Rk
     }
     let authzid = std::str::from_utf8(parts[0])
         .map_err(|_| RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid authzid utf8"))?;
-    let user = std::str::from_utf8(parts[1])
-        .map_err(|_| RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid username utf8"))?;
-    let pass = std::str::from_utf8(parts[2])
-        .map_err(|_| RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid password utf8"))?;
+    let user = std::str::from_utf8(parts[1]).map_err(|_| {
+        RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid username utf8")
+    })?;
+    let pass = std::str::from_utf8(parts[2]).map_err(|_| {
+        RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid password utf8")
+    })?;
     if user.is_empty() {
         return Err(RkError::kafka(
             ErrorCode::SaslAuthenticationFailed,
@@ -75,10 +150,15 @@ pub fn authenticate_plain(payload: &[u8], users: &HashMap<String, String>) -> Rk
             "SASL/PLAIN authzid does not match authcid",
         ));
     }
-    let expected = users.get(user).ok_or_else(|| {
-        RkError::kafka(ErrorCode::SaslAuthenticationFailed, "authentication failed")
-    })?;
-    if !crate::constant_time_token_eq(expected.as_bytes(), pass.as_bytes()) {
+    // Always execute the constant-time hash comparison even when the user is unknown
+    // to reduce username-existence timing side channels.
+    const DUMMY_SECRET: &[u8] = b"rustkafka-dummy-secret-comparison";
+    let (user_exists, expected_bytes) = match users.get(user) {
+        Some(pw) => (true, pw.as_bytes()),
+        None => (false, DUMMY_SECRET),
+    };
+    let password_matches = constant_time_token_eq(expected_bytes, pass.as_bytes());
+    if !user_exists || !password_matches {
         return Err(RkError::kafka(
             ErrorCode::SaslAuthenticationFailed,
             "authentication failed",
@@ -88,13 +168,26 @@ pub fn authenticate_plain(payload: &[u8], users: &HashMap<String, String>) -> Rk
 }
 
 /// RFC 5802 / 7677 SCRAM-SHA-256 & SCRAM-SHA-512 client exchange with mutual server verification.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ScramClientSession {
     password: String,
-    sha512: bool,
+    hash: ScramHash,
     client_nonce: String,
     client_first_bare: String,
     expected_server_sig: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for ScramClientSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScramClientSession")
+            .field("mechanism", &self.hash.mechanism_name())
+            .field("password", &"[REDACTED]")
+            .field(
+                "has_expected_server_sig",
+                &self.expected_server_sig.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl ScramClientSession {
@@ -112,7 +205,7 @@ impl ScramClientSession {
         (
             Self {
                 password: password.to_string(),
-                sha512,
+                hash: ScramHash::from_sha512(sha512),
                 client_nonce,
                 client_first_bare,
                 expected_server_sig: None,
@@ -140,22 +233,21 @@ impl ScramClientSession {
                 iterations = i.parse::<u32>().ok();
             }
         }
-        let (combined_nonce, salt_b64, iterations) =
-            match (combined_nonce, salt_b64, iterations) {
-                (Some(r), Some(s), Some(i))
-                    if r.starts_with(&self.client_nonce)
-                        && r.len() > self.client_nonce.len()
-                        && (4096..=1_000_000).contains(&i) =>
-                {
-                    (r, s, i)
-                }
-                _ => {
-                    return Err(RkError::kafka(
-                        ErrorCode::SaslAuthenticationFailed,
-                        "malformed or unsafe SCRAM server-first challenge",
-                    ));
-                }
-            };
+        let (combined_nonce, salt_b64, iterations) = match (combined_nonce, salt_b64, iterations) {
+            (Some(r), Some(s), Some(i))
+                if r.starts_with(&self.client_nonce)
+                    && r.len() > self.client_nonce.len()
+                    && (MIN_SCRAM_ITERATIONS as u32..=MAX_SCRAM_ITERATIONS as u32).contains(&i) =>
+            {
+                (r, s, i)
+            }
+            _ => {
+                return Err(RkError::kafka(
+                    ErrorCode::SaslAuthenticationFailed,
+                    "malformed or unsafe SCRAM server-first challenge",
+                ));
+            }
+        };
         let salt = B64.decode(salt_b64).map_err(|_| {
             RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid SCRAM salt")
         })?;
@@ -164,35 +256,21 @@ impl ScramClientSession {
             "{},{server_first},{client_final_no_proof}",
             self.client_first_bare
         );
-        let (proof, server_sig) = if self.sha512 {
-            let mut salted = [0u8; 64];
-            pbkdf2_hmac::<Sha512>(self.password.as_bytes(), &salt, iterations, &mut salted);
-            let client_key = hmac_sha512(&salted, b"Client Key");
-            let server_key = hmac_sha512(&salted, b"Server Key");
-            let stored_key = Sha512::digest(&client_key);
-            let client_sig = hmac_sha512(&stored_key, auth_msg.as_bytes());
-            let server_sig = hmac_sha512(&server_key, auth_msg.as_bytes());
-            let proof: Vec<u8> = client_key
-                .iter()
-                .zip(client_sig.iter())
-                .map(|(a, b)| a ^ b)
-                .collect();
-            (proof, server_sig)
-        } else {
-            let mut salted = [0u8; 32];
-            pbkdf2_hmac::<Sha256>(self.password.as_bytes(), &salt, iterations, &mut salted);
-            let client_key = hmac_sha256(&salted, b"Client Key");
-            let server_key = hmac_sha256(&salted, b"Server Key");
-            let stored_key = Sha256::digest(&client_key);
-            let client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
-            let server_sig = hmac_sha256(&server_key, auth_msg.as_bytes());
-            let proof: Vec<u8> = client_key
-                .iter()
-                .zip(client_sig.iter())
-                .map(|(a, b)| a ^ b)
-                .collect();
-            (proof, server_sig)
-        };
+
+        let salted = self
+            .hash
+            .pbkdf2(self.password.as_bytes(), &salt, iterations);
+        let client_key = self.hash.hmac(&salted, b"Client Key");
+        let server_key = self.hash.hmac(&salted, b"Server Key");
+        let stored_key = self.hash.digest(&client_key);
+        let client_sig = self.hash.hmac(&stored_key, auth_msg.as_bytes());
+        let server_sig = self.hash.hmac(&server_key, auth_msg.as_bytes());
+        let proof: Vec<u8> = client_key
+            .iter()
+            .zip(client_sig.iter())
+            .map(|(a, b)| a ^ b)
+            .collect();
+
         self.expected_server_sig = Some(server_sig);
         Ok(format!("{client_final_no_proof},p={}", B64.encode(proof)).into_bytes())
     }
@@ -243,16 +321,10 @@ pub fn build_scram_credential(
     iterations: i32,
     sha512: bool,
 ) -> ScramCredentialRecord {
-    let iters = iterations.max(4096) as u32;
-    if sha512 {
-        let mut salted = [0u8; 64];
-        pbkdf2_hmac::<Sha512>(password.as_bytes(), &salt, iters, &mut salted);
-        build_scram_credential_from_salted(&salted, salt, iters as i32, true)
-    } else {
-        let mut salted = [0u8; 32];
-        pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iters, &mut salted);
-        build_scram_credential_from_salted(&salted, salt, iters as i32, false)
-    }
+    let iters = iterations.clamp(MIN_SCRAM_ITERATIONS, MAX_SCRAM_ITERATIONS);
+    let hash = ScramHash::from_sha512(sha512);
+    let salted = hash.pbkdf2(password.as_bytes(), &salt, iters as u32);
+    build_scram_credential_from_salted(&salted, salt, iters, sha512)
 }
 
 /// Derives RFC 5802 `StoredKey` and `ServerKey` from a client-supplied `SaltedPassword`
@@ -263,29 +335,17 @@ pub fn build_scram_credential_from_salted(
     iterations: i32,
     sha512: bool,
 ) -> ScramCredentialRecord {
-    let iters = iterations.max(4096);
-    if sha512 {
-        let client_key = hmac_sha512(salted_password, b"Client Key");
-        let stored_key = Sha512::digest(&client_key).to_vec();
-        let server_key = hmac_sha512(salted_password, b"Server Key");
-        ScramCredentialRecord {
-            mechanism: "SCRAM-SHA-512".into(),
-            iterations: iters,
-            salt,
-            stored_key,
-            server_key,
-        }
-    } else {
-        let client_key = hmac_sha256(salted_password, b"Client Key");
-        let stored_key = Sha256::digest(&client_key).to_vec();
-        let server_key = hmac_sha256(salted_password, b"Server Key");
-        ScramCredentialRecord {
-            mechanism: "SCRAM-SHA-256".into(),
-            iterations: iters,
-            salt,
-            stored_key,
-            server_key,
-        }
+    let iters = iterations.clamp(MIN_SCRAM_ITERATIONS, MAX_SCRAM_ITERATIONS);
+    let hash = ScramHash::from_sha512(sha512);
+    let client_key = hash.hmac(salted_password, b"Client Key");
+    let stored_key = hash.digest(&client_key);
+    let server_key = hash.hmac(salted_password, b"Server Key");
+    ScramCredentialRecord {
+        mechanism: hash.mechanism_name().into(),
+        iterations: iters,
+        salt,
+        stored_key,
+        server_key,
     }
 }
 
@@ -324,9 +384,9 @@ fn unescape_scram_username(raw: &str) -> RkResult<String> {
     Ok(out)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ScramServerSession {
-    mechanism: SaslMechanism,
+    hash: ScramHash,
     username: String,
     expected_cbind: String,
     client_first_bare: String,
@@ -335,12 +395,24 @@ pub struct ScramServerSession {
     credential: ScramCredentialRecord,
 }
 
+impl fmt::Debug for ScramServerSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScramServerSession")
+            .field("mechanism", &self.hash.mechanism_name())
+            .field("username", &self.username)
+            .field("iterations", &self.credential.iterations)
+            .field("credential", &"[REDACTED]")
+            .finish()
+    }
+}
+
 impl ScramServerSession {
     pub fn start(
         mechanism: SaslMechanism,
         client_first_msg: &[u8],
         lookup_credential: impl FnOnce(&str, &str) -> Option<ScramCredentialRecord>,
     ) -> RkResult<(Self, Vec<u8>)> {
+        let hash = ScramHash::from_mechanism(mechanism)?;
         let msg = std::str::from_utf8(client_first_msg).map_err(|_| {
             RkError::kafka(ErrorCode::SaslAuthenticationFailed, "authentication failed")
         })?;
@@ -391,7 +463,7 @@ impl ScramServerSession {
 
         Ok((
             Self {
-                mechanism,
+                hash,
                 username,
                 expected_cbind,
                 client_first_bare: bare.to_string(),
@@ -440,12 +512,9 @@ impl ScramServerSession {
             self.client_first_bare, self.server_first, without_proof
         );
 
-        let sha512 = matches!(self.mechanism, SaslMechanism::ScramSha512);
-        let client_sig = if sha512 {
-            hmac_sha512(&self.credential.stored_key, auth_message.as_bytes())
-        } else {
-            hmac_sha256(&self.credential.stored_key, auth_message.as_bytes())
-        };
+        let client_sig = self
+            .hash
+            .hmac(&self.credential.stored_key, auth_message.as_bytes());
         if client_proof.len() != client_sig.len() {
             return Err(RkError::kafka(
                 ErrorCode::SaslAuthenticationFailed,
@@ -457,11 +526,7 @@ impl ScramServerSession {
             .zip(client_sig.iter())
             .map(|(a, b)| a ^ b)
             .collect();
-        let computed_stored_key = if sha512 {
-            Sha512::digest(&recovered_client_key).to_vec()
-        } else {
-            Sha256::digest(&recovered_client_key).to_vec()
-        };
+        let computed_stored_key = self.hash.digest(&recovered_client_key);
 
         if computed_stored_key
             .ct_eq(&self.credential.stored_key)
@@ -474,11 +539,9 @@ impl ScramServerSession {
             ));
         }
 
-        let server_sig = if sha512 {
-            hmac_sha512(&self.credential.server_key, auth_message.as_bytes())
-        } else {
-            hmac_sha256(&self.credential.server_key, auth_message.as_bytes())
-        };
+        let server_sig = self
+            .hash
+            .hmac(&self.credential.server_key, auth_message.as_bytes());
         let server_final = format!("v={}", B64.encode(server_sig));
         Ok((format!("User:{}", self.username), server_final.into_bytes()))
     }
@@ -490,19 +553,7 @@ pub fn authenticate_oauthbearer(
     shared_secret: &str,
     now_ms: TimestampMs,
 ) -> RkResult<String> {
-    let text = std::str::from_utf8(payload).map_err(|_| {
-        RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid OAUTHBEARER UTF-8")
-    })?;
-    let token = text
-        .split('\x01')
-        .find_map(|part| part.strip_prefix("auth=Bearer "))
-        .ok_or_else(|| {
-            RkError::kafka(
-                ErrorCode::SaslAuthenticationFailed,
-                "missing OAUTHBEARER Bearer token",
-            )
-        })?;
-
+    let token = extract_bearer_token(payload)?;
     let segments: Vec<&str> = token.split('.').collect();
     if segments.len() != 3 {
         return Err(RkError::kafka(
@@ -510,11 +561,14 @@ pub fn authenticate_oauthbearer(
             "malformed JWT token",
         ));
     }
-    let header_raw = B64URL.decode(segments[0]).map_err(|_| {
-        RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid JWT header")
-    })?;
+    let header_raw = B64URL
+        .decode(segments[0])
+        .map_err(|_| RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid JWT header"))?;
     let header: serde_json::Value = serde_json::from_slice(&header_raw).map_err(|_| {
-        RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid JWT header JSON")
+        RkError::kafka(
+            ErrorCode::SaslAuthenticationFailed,
+            "invalid JWT header JSON",
+        )
     })?;
     if header.get("alg").and_then(|v| v.as_str()) != Some("HS256") {
         return Err(RkError::kafka(
@@ -534,22 +588,19 @@ pub fn authenticate_oauthbearer(
         ));
     }
 
-    let claims_raw = B64URL.decode(segments[1]).map_err(|_| {
-        RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid JWT payload")
-    })?;
+    let claims_raw = B64URL
+        .decode(segments[1])
+        .map_err(|_| RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid JWT payload"))?;
     let claims: serde_json::Value = serde_json::from_slice(&claims_raw).map_err(|_| {
-        RkError::kafka(ErrorCode::SaslAuthenticationFailed, "invalid JWT claims JSON")
+        RkError::kafka(
+            ErrorCode::SaslAuthenticationFailed,
+            "invalid JWT claims JSON",
+        )
     })?;
 
     let exp = claims
         .get("exp")
-        .and_then(|v| {
-            v.as_i64().or_else(|| {
-                v.as_f64()
-                    .filter(|f| f.is_finite())
-                    .map(|f| f.floor() as i64)
-            })
-        })
+        .and_then(parse_numeric_date)
         .ok_or_else(|| {
             RkError::kafka(ErrorCode::SaslAuthenticationFailed, "JWT missing exp claim")
         })?;

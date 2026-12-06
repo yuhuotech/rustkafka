@@ -10,7 +10,7 @@ struct RateWindow {
     bytes_in_window: f64,
 }
 
-/// Sliding-window Kafka client quota throttler (`producer_byte_rate`, `consumer_byte_rate`).
+/// Fixed 1-second window Kafka client quota throttler (`producer_byte_rate`, `consumer_byte_rate`).
 #[derive(Debug, Default)]
 pub struct QuotaEnforcer {
     windows: Mutex<HashMap<(String, String), RateWindow>>,
@@ -46,7 +46,7 @@ impl QuotaEnforcer {
         else {
             return 0;
         };
-        if limit_bytes_per_sec <= 0.0 {
+        if !limit_bytes_per_sec.is_finite() || limit_bytes_per_sec <= 0.0 {
             return 0;
         }
 
@@ -121,12 +121,11 @@ fn resolve_quota_limit(
     }
     quotas
         .iter()
-        .find(|q| q.entity_name.is_none() && q.key == quota_key)
+        .find(|q| q.entity_type == "user" && q.entity_name.is_none() && q.key == quota_key)
         .map(|q| {
             (
                 format!(
-                    "default-{}:{}:{}",
-                    q.entity_type,
+                    "default-user:{}:{}",
                     user_short.unwrap_or(""),
                     client_id.unwrap_or("")
                 ),

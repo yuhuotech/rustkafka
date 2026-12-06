@@ -18,7 +18,7 @@ export const zhTW: Dictionary = {
     themeLight: '切換至淺色模式',
   },
   hero: {
-    badge: 'v0.1.8 已發布 · 100% Safe Rust · Apache-2.0 開源',
+    badge: 'v0.1.9 已發布 · 100% Safe Rust · Apache-2.0 開源',
     headlineLine1: '無縫相容 Kafka 協定。',
     headlineAccent: '零 JVM，3 ms 極速啟動。',
     subtitle:
@@ -148,10 +148,10 @@ export const zhTW: Dictionary = {
       cli:
         '10 毫秒啟動原生 CLI，內建環境健檢、主題與消費組維運、Quorum 巡檢與內建壓測工具，徹底告別慢速 Shell 腳本。',
     },
-    binariesTitle: '開箱即用的跨平台發布產物（v0.1.8）',
+    binariesTitle: '開箱即用的跨平台發布產物（v0.1.9）',
     binariesSub:
       'GitHub Releases 自動建置並附帶 SHA256SUMS，涵蓋 Linux glibc、零依賴靜態 Linux musl（適合 Alpine/scratch 容器）、macOS 與 Windows。',
-    downloadBtn: '前往下載 v0.1.8',
+    downloadBtn: '前往下載 v0.1.9',
   },
   console: {
     eyebrow: '內建企業級管理面板',
@@ -310,10 +310,10 @@ export const zhTW: Dictionary = {
       { name: 'Keycloak 26.0.0 OIDC', detail: 'RS256 client_credentials + 遠端 JWKS 熱驗簽與 aud 校驗', status: 'PASS' },
       { name: 'Kafka 4.4.0 KafkaShareConsumer', detail: 'KIP-932 v2 搶佔/確認 + Share Offsets 管理 API (90–92)', status: 'PASS' },
     ],
-    maturityTitle: '透明公開的工程成熟度（v0.1.8）',
+    maturityTitle: '透明公開的工程成熟度（v0.1.9）',
     maturityDesc: '我們堅持「不虛標、不隱藏缺口」，於儲存庫完整公開測試報告、生產替換稽核與複審整改紀錄。',
     maturityDone:
-      'v0.1.8 已閉環：全倉企業級生產部署、7×24 長穩與 Kafka 3.9–4.4.0 協定深度稽核與全量整改（28 項 P0 阻斷及全部 P1/P2 加固閉環，涵蓋死鎖/Slowloris/解壓炸彈/儲存與 JBOD 耐久性/OpenRaft WAL/ISR 與 KIP-101/KIP-227/KIP-848/KIP-932/KIP-1071/全鏈路安全與配額/Web 控制台 XSS/CLI TLS+SASL/CI 與維運腳本），8/8 外部用戶端棧與 115 項工作區測試全通過，安全持久化、藍綠 RPO=0 回滾與 3 節點 RF=3 雙 SIGKILL 演練全通過。',
+      'v0.1.9 已閉環：在 v0.1.8 全倉零信任企業級長穩稽核（28 項 P0 + 全部 P1/P2）基礎上，完成全部 14 個 Crate 的開源工程微重構與模組化治理（60 個大檔拆分為 159 個高內聚模組 + 16 個獨立整合測試檔、最大單檔行數下降 85%、清理 21 處冗餘依賴、建立 rustfmt/CONTRIBUTING 規範與 CI 格式門禁，並修復 20+ 項深層協調/儲存/安全/遮蔽缺陷），全工作區 146/146 項測試在預設 ulimit -n 256 下穩定全通過。',
     maturityNext:
       '唯一剩餘非本機硬體簽收項：於獨立 3 台實體 Linux 故障域主機執行內建壓測腳本（--mode external --duration-secs 259200）完成 24–72 小時容量長穩與真實實體斷電驗證（OpenRaft 不支援原位混入 Apache KRaft Quorum，遷移一律採藍綠雙叢集方案）。',
     readReview: '查看生產替換稽核報告',
@@ -321,7 +321,7 @@ export const zhTW: Dictionary = {
   footer: {
     ctaTitle: '3 毫秒，開啟零 JVM 事件流之旅。',
     ctaSub: '直接下載 Linux / macOS / Windows 單一靜態二進位，或透過 Cargo 從原始碼編譯體驗。',
-    ctaDownload: '下載 v0.1.8 發行版',
+    ctaDownload: '下載 v0.1.9 發行版',
     ctaStar: '造訪 GitHub 儲存庫',
     tagline: '100% Safe Rust 打造的 Kafka 協定相容分散式事件流平台。零 JVM、單二進位、內建 Web 控制台。',
     docsHeading: '技術文件',
@@ -330,7 +330,7 @@ export const zhTW: Dictionary = {
     linkOps: '部署與高可用指南',
     linkTesting: '測試與效能驗證報告',
     linkReview: '生產替換稽核報告',
-    linkReleases: 'GitHub Releases (v0.1.8)',
+    linkReleases: 'GitHub Releases (v0.1.9)',
     linkIssues: 'Issues 與討論',
     linkLicense: 'Apache-2.0 開源授權',
     copyright: 'RustKafka · 基於 Apache License 2.0 開源',

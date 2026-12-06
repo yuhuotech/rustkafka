@@ -62,7 +62,10 @@ impl MemoryBudget {
     }
 
     fn units_for(bytes: usize) -> u32 {
-        let units = bytes.div_ceil(UNIT_BYTES).max(1);
+        if bytes == 0 {
+            return 0;
+        }
+        let units = bytes.div_ceil(UNIT_BYTES);
         u32::try_from(units).unwrap_or(u32::MAX)
     }
 
@@ -152,5 +155,21 @@ mod tests {
         let budget = MemoryBudget::new(2048);
         let err = budget.acquire(8192).await.unwrap_err();
         assert!(matches!(err, RkError::ResourceExhausted(_)));
+    }
+
+    #[tokio::test]
+    async fn zero_byte_permits_do_not_exhaust_budget() {
+        let budget = MemoryBudget::new(1024);
+        let mut zero_permits = Vec::new();
+        for _ in 0..16 {
+            zero_permits.push(budget.try_acquire(0).expect("zero-byte permit succeeds"));
+        }
+        assert_eq!(budget.allocated_bytes(), 0);
+        // Full capacity must still remain available
+        let full = budget.acquire(1024).await.unwrap();
+        assert_eq!(budget.allocated_bytes(), 1024);
+        drop(full);
+        drop(zero_permits);
+        assert_eq!(budget.allocated_bytes(), 0);
     }
 }

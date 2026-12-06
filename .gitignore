@@ -18,6 +18,7 @@ lcov.info
 coverage/
 data/
 !website/src/data/
+!crates/rk-broker/src/dispatcher/data/
 .local-cluster-3node/
 .DS_Store
 *.swp

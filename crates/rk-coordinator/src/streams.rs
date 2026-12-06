@@ -5,9 +5,7 @@ use rk_metadata::ClusterMetadata;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-fn next_positive_i32(v: i32) -> i32 {
-    if !(0..i32::MAX).contains(&v) { 1 } else { v + 1 }
-}
+use crate::next_positive_i32;
 
 /// Endpoint advertised by a KIP-1071 Streams member for interactive queries.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -342,33 +340,41 @@ impl StreamsGroupCoordinator {
 
         let topo_epoch = group.topology.as_ref().map_or(0, |t| t.epoch);
         let endpoint_changed = match group.members.get(&member_id) {
-            Some(existing) => input.user_endpoint.is_some() && existing.user_endpoint != input.user_endpoint,
+            Some(existing) => {
+                input.user_endpoint.is_some() && existing.user_endpoint != input.user_endpoint
+            }
             None => input.user_endpoint.is_some(),
         };
 
-        let member = group.members.entry(member_id.clone()).or_insert_with(|| StreamsMember {
-            member_id: member_id.clone(),
-            member_epoch: 0,
-            instance_id: input.instance_id.clone(),
-            rack_id: input.rack_id.clone(),
-            client_id: input.client_id.clone(),
-            client_host: input.client_host.clone(),
-            rebalance_timeout_ms: if input.rebalance_timeout_ms > 0 {
-                input.rebalance_timeout_ms
-            } else {
-                30_000
-            },
-            topology_epoch: topo_epoch,
-            process_id: input.process_id.clone().unwrap_or_else(|| member_id.clone()),
-            user_endpoint: input.user_endpoint.clone(),
-            client_tags: input.client_tags.clone().unwrap_or_default(),
-            task_offsets: Vec::new(),
-            task_end_offsets: Vec::new(),
-            assignment: StreamsAssignment::default(),
-            target_assignment: StreamsAssignment::default(),
-            reported_owned_active_tasks: reported_owned_set.clone(),
-            last_heartbeat_ms: input.now_ms,
-        });
+        let member = group
+            .members
+            .entry(member_id.clone())
+            .or_insert_with(|| StreamsMember {
+                member_id: member_id.clone(),
+                member_epoch: 0,
+                instance_id: input.instance_id.clone(),
+                rack_id: input.rack_id.clone(),
+                client_id: input.client_id.clone(),
+                client_host: input.client_host.clone(),
+                rebalance_timeout_ms: if input.rebalance_timeout_ms > 0 {
+                    input.rebalance_timeout_ms
+                } else {
+                    30_000
+                },
+                topology_epoch: topo_epoch,
+                process_id: input
+                    .process_id
+                    .clone()
+                    .unwrap_or_else(|| member_id.clone()),
+                user_endpoint: input.user_endpoint.clone(),
+                client_tags: input.client_tags.clone().unwrap_or_default(),
+                task_offsets: Vec::new(),
+                task_end_offsets: Vec::new(),
+                assignment: StreamsAssignment::default(),
+                target_assignment: StreamsAssignment::default(),
+                reported_owned_active_tasks: reported_owned_set.clone(),
+                last_heartbeat_ms: input.now_ms,
+            });
 
         member.last_heartbeat_ms = input.now_ms;
         member.topology_epoch = topo_epoch;
@@ -455,7 +461,10 @@ impl StreamsGroupCoordinator {
                 }
             }
             if !missing.is_empty() {
-                statuses.push((1i8, format!("Missing source topics: {}", missing.join(", "))));
+                statuses.push((
+                    1i8,
+                    format!("Missing source topics: {}", missing.join(", ")),
+                ));
             }
         }
 
@@ -513,7 +522,10 @@ impl StreamsGroupCoordinator {
         if topology_epoch != topo.epoch {
             return Err((
                 ErrorCode::StreamsTopologyFenced,
-                format!("topology epoch {topology_epoch} does not match active epoch {}", topo.epoch),
+                format!(
+                    "topology epoch {topology_epoch} does not match active epoch {}",
+                    topo.epoch
+                ),
             ));
         }
         group.topology_description = Some(description);
@@ -544,7 +556,7 @@ impl StreamsGroupCoordinator {
     }
 
     pub fn export_group(&self, group_id: &str) -> Option<&StreamsGroup> {
-        self.groups.get(group_id)
+        self.describe_group(group_id)
     }
 
     /// Expires crashed KIP-1071 Streams members past `session_timeout_ms` and reassigns their tasks.
@@ -691,14 +703,22 @@ impl StreamsGroupCoordinator {
             for (stid, pids) in &m.assignment.active_tasks {
                 if let Some(topics) = sub_topics.get(stid.as_str()) {
                     for &t in topics {
-                        entry.0.entry(t.to_string()).or_default().extend(pids.iter().copied());
+                        entry
+                            .0
+                            .entry(t.to_string())
+                            .or_default()
+                            .extend(pids.iter().copied());
                     }
                 }
             }
             for (stid, pids) in &m.assignment.standby_tasks {
                 if let Some(topics) = sub_topics.get(stid.as_str()) {
                     for &t in topics {
-                        entry.1.entry(t.to_string()).or_default().extend(pids.iter().copied());
+                        entry
+                            .1
+                            .entry(t.to_string())
+                            .or_default()
+                            .extend(pids.iter().copied());
                     }
                 }
             }

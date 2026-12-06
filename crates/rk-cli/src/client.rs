@@ -120,9 +120,12 @@ impl KafkaWireClient {
                 cfg.client_key.as_deref(),
             )?;
             let server_name = resolve_tls_server_name(bootstrap, cfg.tls_server_name.as_deref())?;
-            let tls = tokio::time::timeout(CLI_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
-                .await
-                .map_err(|_| RkError::Timeout(format!("TLS handshake timed out: {bootstrap}")))??;
+            let tls =
+                tokio::time::timeout(CLI_CONNECT_TIMEOUT, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| {
+                        RkError::Timeout(format!("TLS handshake timed out: {bootstrap}"))
+                    })??;
             WireStream::Tls(Box::new(tls))
         } else {
             WireStream::Plain(tcp)
@@ -151,12 +154,17 @@ impl KafkaWireClient {
             )
             .await?
         else {
-            return Err(RkError::Protocol("unexpected SaslHandshake response".into()));
+            return Err(RkError::Protocol(
+                "unexpected SaslHandshake response".into(),
+            ));
         };
         if hs.error_code != ErrorCode::None.code() {
             return Err(RkError::kafka(
                 ErrorCode::from_code(hs.error_code),
-                format!("SASL handshake failed for mechanism '{mech}' (supported: {:?})", hs.mechanisms),
+                format!(
+                    "SASL handshake failed for mechanism '{mech}' (supported: {:?})",
+                    hs.mechanisms
+                ),
             ));
         }
 
@@ -219,7 +227,9 @@ impl KafkaWireClient {
             )
             .await?
         else {
-            return Err(RkError::Protocol("unexpected SaslAuthenticate response".into()));
+            return Err(RkError::Protocol(
+                "unexpected SaslAuthenticate response".into(),
+            ));
         };
         if resp.error_code != ErrorCode::None.code() {
             return Err(RkError::kafka(

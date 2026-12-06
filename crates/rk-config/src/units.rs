@@ -1,6 +1,23 @@
+//! Human-readable duration and byte-size configuration parsers.
+
 use rk_common::{RkError, RkResult};
 
-/// Parses human-readable duration strings such as "7d", "12h", "30m", "10s", "500ms", or "-1"/"unlimited".
+fn parse_non_negative_scaled(num_part: &str, mult: i64, kind: &str, raw: &str) -> RkResult<i64> {
+    let n: i64 = num_part
+        .trim()
+        .parse()
+        .map_err(|_| RkError::Config(format!("invalid {kind}: {raw}")))?;
+    if n < 0 {
+        return Err(RkError::Config(format!(
+            "negative {kind} not allowed: {raw}"
+        )));
+    }
+    n.checked_mul(mult)
+        .ok_or_else(|| RkError::Config(format!("{kind} overflow: {raw}")))
+}
+
+/// Parses human-readable duration strings such as `"7d"`, `"12h"`, `"30m"`, `"10s"`, `"500ms"`,
+/// or `"-1"` / `"unlimited"` / `"infinite"`.
 pub fn parse_duration_ms(input: &str) -> RkResult<i64> {
     let s = input.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -9,44 +26,27 @@ pub fn parse_duration_ms(input: &str) -> RkResult<i64> {
     if s == "unlimited" || s == "-1" || s == "infinite" {
         return Ok(-1);
     }
-    if let Some(v) = s.strip_suffix("ms") {
-        let n: i64 = v
-            .trim()
-            .parse()
-            .map_err(|_| RkError::Config(format!("invalid duration: {input}")))?;
-        if n < 0 {
-            return Err(RkError::Config(format!(
-                "negative duration not allowed: {input}"
-            )));
-        }
-        return Ok(n);
-    }
-    let (num_part, mult) = if let Some(v) = s.strip_suffix('d') {
-        (v, 86_400_000_i64)
-    } else if let Some(v) = s.strip_suffix('h') {
-        (v, 3_600_000_i64)
-    } else if let Some(v) = s.strip_suffix('m') {
-        (v, 60_000_i64)
-    } else if let Some(v) = s.strip_suffix('s') {
-        (v, 1_000_i64)
-    } else {
-        (s.as_str(), 1_i64)
-    };
 
-    let n: i64 = num_part
-        .trim()
-        .parse()
-        .map_err(|_| RkError::Config(format!("invalid duration: {input}")))?;
-    if n < 0 {
-        return Err(RkError::Config(format!(
-            "negative duration not allowed: {input}"
-        )));
+    let suffixes: &[(&str, i64)] = &[
+        ("ms", 1),
+        ("d", 86_400_000),
+        ("h", 3_600_000),
+        ("m", 60_000),
+        ("s", 1_000),
+    ];
+    for &(suffix, mult) in suffixes {
+        if let Some(num_part) = s.strip_suffix(suffix) {
+            return parse_non_negative_scaled(num_part, mult, "duration", input);
+        }
     }
-    n.checked_mul(mult)
-        .ok_or_else(|| RkError::Config(format!("duration overflow: {input}")))
+    parse_non_negative_scaled(&s, 1, "duration", input)
 }
 
-/// Parses human-readable byte sizes such as "512MB", "100GB", "64KiB", "4096", or "unlimited"/"-1".
+/// Parses human-readable byte sizes such as `"512MB"`, `"100GB"`, `"64KiB"`, `"4096"`,
+/// or `"unlimited"` / `"-1"`.
+///
+/// Both IEC (`KiB`/`MiB`/`GiB`/`TiB`) and SI-style (`KB`/`MB`/`GB`/`TB`) suffixes map to binary
+/// powers of 1024 to match common Kafka/JVM configuration conventions.
 pub fn parse_byte_size(input: &str) -> RkResult<i64> {
     let s = input.trim().to_ascii_uppercase();
     if s.is_empty() {
@@ -67,33 +67,12 @@ pub fn parse_byte_size(input: &str) -> RkResult<i64> {
         ("KB", 1024),
         ("B", 1),
     ];
-
-    for (suffix, mult) in suffixes {
+    for &(suffix, mult) in suffixes {
         if let Some(num_part) = s.strip_suffix(suffix) {
-            let n: i64 = num_part
-                .trim()
-                .parse()
-                .map_err(|_| RkError::Config(format!("invalid byte size: {input}")))?;
-            if n < 0 {
-                return Err(RkError::Config(format!(
-                    "negative byte size not allowed: {input}"
-                )));
-            }
-            return n
-                .checked_mul(*mult)
-                .ok_or_else(|| RkError::Config(format!("byte size overflow: {input}")));
+            return parse_non_negative_scaled(num_part, mult, "byte size", input);
         }
     }
-
-    let n: i64 = s
-        .parse()
-        .map_err(|_| RkError::Config(format!("invalid byte size: {input}")))?;
-    if n < 0 {
-        return Err(RkError::Config(format!(
-            "negative byte size not allowed: {input}"
-        )));
-    }
-    Ok(n)
+    parse_non_negative_scaled(&s, 1, "byte size", input)
 }
 
 #[cfg(test)]
@@ -109,11 +88,13 @@ mod tests {
         assert_eq!(parse_duration_ms("7d").unwrap(), 604_800_000);
         assert_eq!(parse_duration_ms("1234").unwrap(), 1234);
         assert_eq!(parse_duration_ms("unlimited").unwrap(), -1);
+        assert_eq!(parse_duration_ms("infinite").unwrap(), -1);
         assert_eq!(parse_duration_ms("-1").unwrap(), -1);
         assert!(parse_duration_ms("").is_err());
         assert!(parse_duration_ms("-5s").is_err());
         assert!(parse_duration_ms("-500ms").is_err());
         assert!(parse_duration_ms("abc").is_err());
+        assert!(parse_duration_ms("999999999999999d").is_err());
     }
 
     #[test]
@@ -129,5 +110,6 @@ mod tests {
         assert!(parse_byte_size("").is_err());
         assert!(parse_byte_size("-10MB").is_err());
         assert!(parse_byte_size("xyz").is_err());
+        assert!(parse_byte_size("99999999TB").is_err());
     }
 }

@@ -1,9 +1,11 @@
 [package]
 name = "rk-security"
+description = "TLS/mTLS, SASL (PLAIN/SCRAM/OAUTHBEARER/Kerberos GSSAPI), OIDC JWKS, ACL authorizer, and client quota enforcement for RustKafka"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true

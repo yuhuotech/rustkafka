@@ -1,24 +1,18 @@
 [package]
 name = "rk-replication"
+description = "Data-plane Leader/Follower replication state machine, ISR/HW tracking, and KIP-101 epoch truncation for RustKafka"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-bytes = { workspace = true }
-dashmap = { workspace = true }
-parking_lot = { workspace = true }
 rk-common = { workspace = true }
 rk-metadata = { workspace = true }
-rk-protocol = { workspace = true }
-rk-storage = { workspace = true }
-tokio = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 uuid = { workspace = true }

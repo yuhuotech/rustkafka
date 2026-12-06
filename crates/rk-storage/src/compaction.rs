@@ -4,19 +4,28 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 use rk_common::{NO_PRODUCER_ID, Offset, RkResult, TimestampMs};
 use rk_protocol::{
-    Record, RecordBatchBuilder, decode_batch_records, parse_batch_header, split_raw_batches,
+    Record, RecordBatchBuilder, RecordBatchHeader, decode_batch_records, parse_batch_header,
+    split_raw_batches,
 };
 
 use crate::index::{AbortedTxn, TxnIndex};
 use crate::io::StorageIo;
 use crate::segment::Segment;
 
-fn is_batch_aborted(aborted_txns: &[AbortedTxn], producer_id: i64, base_offset: Offset) -> bool {
-    aborted_txns.iter().any(|a| {
-        a.producer_id == producer_id
-            && base_offset >= a.first_offset
-            && base_offset <= a.last_offset
-    })
+fn is_aborted_txn_batch(
+    seg_idx: &TxnIndex,
+    global_aborted: &[AbortedTxn],
+    hdr: &RecordBatchHeader,
+) -> bool {
+    if !hdr.is_transactional() || hdr.producer_id == NO_PRODUCER_ID {
+        return false;
+    }
+    seg_idx.is_aborted(hdr.producer_id, hdr.base_offset)
+        || global_aborted.iter().any(|a| {
+            a.producer_id == hdr.producer_id
+                && hdr.base_offset >= a.first_offset
+                && hdr.base_offset <= a.last_offset
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,11 +105,7 @@ pub fn prepare_compaction(
             if hdr.is_control() {
                 continue;
             }
-            if hdr.is_transactional()
-                && hdr.producer_id != NO_PRODUCER_ID
-                && (seg.txn_index.is_aborted(hdr.producer_id, hdr.base_offset)
-                    || is_batch_aborted(aborted_txns, hdr.producer_id, hdr.base_offset))
-            {
+            if is_aborted_txn_batch(&seg.txn_index, aborted_txns, &hdr) {
                 continue;
             }
             let (_, records) = decode_batch_records(&frame)?;
@@ -137,11 +142,7 @@ pub fn prepare_compaction(
                     kept_batches.push((hdr, frame));
                     continue;
                 }
-                if hdr.is_transactional()
-                    && hdr.producer_id != NO_PRODUCER_ID
-                    && (seg.txn_index.is_aborted(hdr.producer_id, hdr.base_offset)
-                        || is_batch_aborted(aborted_txns, hdr.producer_id, hdr.base_offset))
-                {
+                if is_aborted_txn_batch(&seg.txn_index, aborted_txns, &hdr) {
                     segment_modified = true;
                     continue;
                 }
@@ -178,8 +179,7 @@ pub fn prepare_compaction(
                         // records are always kept and must not trigger endless re-compaction.
                         if rec.key.is_some() && rec.value.is_none() {
                             earliest_kept_tombstone_ts = Some(
-                                earliest_kept_tombstone_ts
-                                    .map_or(rec_ts, |prev| prev.min(rec_ts)),
+                                earliest_kept_tombstone_ts.map_or(rec_ts, |prev| prev.min(rec_ts)),
                             );
                         }
                         kept_records.push(rec);
@@ -196,7 +196,9 @@ pub fn prepare_compaction(
                     kept_batches.push((hdr, frame));
                     continue;
                 }
-                let first_offset = hdr.base_offset.saturating_add(i64::from(kept_records[0].offset_delta));
+                let first_offset = hdr
+                    .base_offset
+                    .saturating_add(i64::from(kept_records[0].offset_delta));
                 let mut builder = RecordBatchBuilder::new(first_offset, hdr.base_timestamp);
                 builder.partition_leader_epoch = hdr.partition_leader_epoch;
                 builder.compression = hdr.compression()?;
@@ -207,7 +209,8 @@ pub fn prepare_compaction(
                 // ProducerStateManager recovery after restart reconstructs the exact last sequence.
                 builder.base_sequence = if hdr.base_sequence >= 0 {
                     let seq_delta = first_offset - hdr.base_offset;
-                    (i64::from(hdr.base_sequence) + seq_delta).rem_euclid(i64::from(i32::MAX)) as i32
+                    (i64::from(hdr.base_sequence) + seq_delta).rem_euclid(i64::from(i32::MAX))
+                        as i32
                 } else {
                     hdr.base_sequence
                 };

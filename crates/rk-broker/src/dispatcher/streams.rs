@@ -3,24 +3,26 @@ use std::sync::Arc;
 
 use rk_common::ErrorCode;
 use rk_coordinator::{
-    StreamsEndpoint, StreamsHeartbeatInput, StreamsSubtopology, StreamsTaskOffset,
-    StreamsTopicInfo, StreamsTopology, StreamsTopologyDescGlobalStore, StreamsTopologyDescNode,
-    StreamsTopologyDescSubtopology, StreamsTopologyDescription,
+    StreamsAssignment, StreamsEndpoint, StreamsHeartbeatInput, StreamsSubtopology,
+    StreamsTaskOffset, StreamsTopicInfo, StreamsTopology, StreamsTopologyDescGlobalStore,
+    StreamsTopologyDescNode, StreamsTopologyDescSubtopology, StreamsTopologyDescription,
 };
 use rk_metadata::MetadataCommand;
 use rk_protocol::messages::streams_group_describe_request::StreamsGroupDescribeRequest;
 use rk_protocol::messages::streams_group_describe_response::{
     Assignment as ProtoStreamsAssignment, DescribedGroup as ProtoDescribedStreamsGroup,
     Endpoint as ProtoDescEndpoint, KeyValue as ProtoDescKv, Member as ProtoStreamsMember,
-    StreamsGroupDescribeResponse, Subtopology as ProtoDescSubtopology,
-    TaskIds as ProtoDescTaskIds, TaskOffset as ProtoDescTaskOffset,
-    TopicInfo as ProtoDescTopicInfo, Topology as ProtoDescTopology,
-    TopologyDescription as ProtoDescTopologyDescription,
+    StreamsGroupDescribeResponse, Subtopology as ProtoDescSubtopology, TaskIds as ProtoDescTaskIds,
+    TaskOffset as ProtoDescTaskOffset, TopicInfo as ProtoDescTopicInfo,
+    Topology as ProtoDescTopology, TopologyDescription as ProtoDescTopologyDescription,
     TopologyDescriptionGlobalStore as ProtoDescGlobalStore,
     TopologyDescriptionNode as ProtoDescNode,
     TopologyDescriptionSubtopology as ProtoDescTopoSubtopology,
 };
-use rk_protocol::messages::streams_group_heartbeat_request::StreamsGroupHeartbeatRequest;
+use rk_protocol::messages::streams_group_heartbeat_request::{
+    StreamsGroupHeartbeatRequest, TaskOffset as ProtoHbReqTaskOffset,
+    TopicInfo as ProtoHbReqTopicInfo,
+};
 use rk_protocol::messages::streams_group_heartbeat_response::{
     Endpoint as ProtoHbEndpoint, EndpointToPartitions, Status as ProtoStreamsStatus,
     StreamsGroupHeartbeatResponse, TaskIds as ProtoHbTaskIds,
@@ -30,31 +32,168 @@ use rk_protocol::messages::streams_group_topology_description_update_request::{
     StreamsGroupTopologyDescriptionUpdateRequest, TopologyDescriptionNode as ProtoUpdNode,
 };
 use rk_protocol::messages::streams_group_topology_description_update_response::StreamsGroupTopologyDescriptionUpdateResponse;
-use rk_security::{OP_DESCRIBE, OP_READ, RESOURCE_GROUP, RESOURCE_TOPIC};
+use rk_security::{OP_DESCRIBE, OP_READ};
 
 use crate::broker::BrokerInner;
 use crate::connection::ConnectionContext;
 
+use super::helpers::{
+    AUTHORIZED_OPS_NOT_REQUESTED, authorize_group, authorize_topic, ensure_is_coordinator,
+};
+
 async fn persist_streams_group(inner: &Arc<BrokerInner>, group_id: &str) -> ErrorCode {
-    let payload = {
+    let encoded = {
         let sc = inner.streams_coordinator.read();
-        sc.export_group(group_id)
-            .and_then(|g| serde_json::to_vec(g).ok())
-    };
-    if let Some(bytes) = payload {
-        match inner
-            .raft
-            .propose(MetadataCommand::UpsertStreamsGroup {
-                group_id: group_id.to_string(),
-                payload: bytes,
-            })
-            .await
-        {
-            Ok(_) => ErrorCode::None,
-            Err(_) => ErrorCode::CoordinatorNotAvailable,
+        match sc.export_group(group_id) {
+            Some(group) => match serde_json::to_vec(group) {
+                Ok(bytes) => Some(bytes),
+                Err(err) => {
+                    tracing::error!(
+                        group_id = %group_id,
+                        %err,
+                        "failed to serialize streams group state for Raft persistence"
+                    );
+                    return ErrorCode::UnknownServerError;
+                }
+            },
+            None => None,
         }
-    } else {
-        ErrorCode::None
+    };
+    let Some(bytes) = encoded else {
+        return ErrorCode::None;
+    };
+    match inner
+        .raft
+        .propose(MetadataCommand::UpsertStreamsGroup {
+            group_id: group_id.to_string(),
+            payload: bytes,
+        })
+        .await
+    {
+        Ok(_) => ErrorCode::None,
+        Err(_) => ErrorCode::CoordinatorNotAvailable,
+    }
+}
+
+fn from_proto_topic_infos(infos: Vec<ProtoHbReqTopicInfo>) -> Vec<StreamsTopicInfo> {
+    infos
+        .into_iter()
+        .map(|ti| StreamsTopicInfo {
+            name: ti.name,
+            partitions: ti.partitions,
+            replication_factor: ti.replication_factor,
+            topic_configs: ti
+                .topic_configs
+                .into_iter()
+                .map(|kv| (kv.key, kv.value))
+                .collect(),
+        })
+        .collect()
+}
+
+fn from_proto_task_offsets(
+    offsets: Option<Vec<ProtoHbReqTaskOffset>>,
+) -> Option<Vec<StreamsTaskOffset>> {
+    offsets.map(|v| {
+        v.into_iter()
+            .map(|o| StreamsTaskOffset {
+                subtopology_id: o.subtopology_id,
+                partition: o.partition,
+                offset: o.offset,
+            })
+            .collect()
+    })
+}
+
+fn to_proto_hb_task_ids(tasks: BTreeMap<String, Vec<i32>>) -> Vec<ProtoHbTaskIds> {
+    tasks
+        .into_iter()
+        .map(|(subtopology_id, partitions)| ProtoHbTaskIds {
+            subtopology_id,
+            partitions,
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn to_proto_hb_topic_partitions(parts: BTreeMap<String, Vec<i32>>) -> Vec<ProtoHbTopicPartition> {
+    parts
+        .into_iter()
+        .map(|(topic, partitions)| ProtoHbTopicPartition {
+            topic,
+            partitions,
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn to_proto_desc_topic_infos(infos: &[StreamsTopicInfo]) -> Vec<ProtoDescTopicInfo> {
+    infos
+        .iter()
+        .map(|ti| ProtoDescTopicInfo {
+            name: ti.name.clone(),
+            partitions: ti.partitions,
+            replication_factor: ti.replication_factor,
+            topic_configs: ti
+                .topic_configs
+                .iter()
+                .map(|(k, v)| ProtoDescKv {
+                    key: k.clone(),
+                    value: v.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn to_proto_desc_task_offsets(offsets: &[StreamsTaskOffset]) -> Vec<ProtoDescTaskOffset> {
+    offsets
+        .iter()
+        .map(|o| ProtoDescTaskOffset {
+            subtopology_id: o.subtopology_id.clone(),
+            partition: o.partition,
+            offset: o.offset,
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn to_proto_desc_task_ids(tasks: &BTreeMap<String, Vec<i32>>) -> Vec<ProtoDescTaskIds> {
+    tasks
+        .iter()
+        .map(|(sid, pids)| ProtoDescTaskIds {
+            subtopology_id: sid.clone(),
+            partitions: pids.clone(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+fn to_proto_streams_assignment(assign: &StreamsAssignment) -> ProtoStreamsAssignment {
+    ProtoStreamsAssignment {
+        active_tasks: to_proto_desc_task_ids(&assign.active_tasks),
+        standby_tasks: to_proto_desc_task_ids(&assign.standby_tasks),
+        warmup_tasks: to_proto_desc_task_ids(&assign.warmup_tasks),
+        ..Default::default()
+    }
+}
+
+fn streams_hb_error(
+    error_code: ErrorCode,
+    message: String,
+    member_id: String,
+    member_epoch: i32,
+) -> StreamsGroupHeartbeatResponse {
+    StreamsGroupHeartbeatResponse {
+        throttle_time_ms: 0,
+        error_code: error_code.code(),
+        error_message: Some(message),
+        member_id,
+        member_epoch,
+        heartbeat_interval_ms: 5_000,
+        ..Default::default()
     }
 }
 
@@ -64,58 +203,30 @@ pub async fn handle_streams_group_heartbeat(
     client_id: Option<&str>,
     req: StreamsGroupHeartbeatRequest,
 ) -> StreamsGroupHeartbeatResponse {
-    if let Err(ec) = super::ensure_is_coordinator(inner).await {
-        return StreamsGroupHeartbeatResponse {
-            throttle_time_ms: 0,
-            error_code: ec.code(),
-            error_message: Some(ec.to_string()),
-            member_id: req.member_id,
-            member_epoch: req.member_epoch,
-            heartbeat_interval_ms: 5_000,
-            ..Default::default()
-        };
+    if let Err(ec) = ensure_is_coordinator(inner).await {
+        return streams_hb_error(ec, ec.to_string(), req.member_id, req.member_epoch);
     }
     inner.sync_coordinators_if_needed();
     let meta = inner.metadata_cache.load();
-    if !inner.authorizer.is_allowed(
-        &conn.principal,
-        &conn.peer_host,
-        RESOURCE_GROUP,
-        &req.group_id,
-        OP_READ,
-        &meta.acls,
-    ) {
-        return StreamsGroupHeartbeatResponse {
-            throttle_time_ms: 0,
-            error_code: ErrorCode::GroupAuthorizationFailed.code(),
-            error_message: Some("not authorized to access streams group".into()),
-            member_id: req.member_id,
-            member_epoch: req.member_epoch,
-            heartbeat_interval_ms: 5_000,
-            ..Default::default()
-        };
+    if !authorize_group(inner, conn, &meta, &req.group_id, OP_READ) {
+        return streams_hb_error(
+            ErrorCode::GroupAuthorizationFailed,
+            "not authorized to access streams group".into(),
+            req.member_id,
+            req.member_epoch,
+        );
     }
     // Enforce Topic READ ACL on declared topology source topics
     if let Some(ref topo) = req.topology {
         for st in &topo.subtopologies {
             for src in &st.source_topics {
-                if !inner.authorizer.is_allowed(
-                    &conn.principal,
-                    &conn.peer_host,
-                    RESOURCE_TOPIC,
-                    src,
-                    OP_READ,
-                    &meta.acls,
-                ) {
-                    return StreamsGroupHeartbeatResponse {
-                        throttle_time_ms: 0,
-                        error_code: ErrorCode::TopicAuthorizationFailed.code(),
-                        error_message: Some(format!("not authorized to read source topic '{src}'")),
-                        member_id: req.member_id,
-                        member_epoch: req.member_epoch,
-                        heartbeat_interval_ms: 5_000,
-                        ..Default::default()
-                    };
+                if !authorize_topic(inner, conn, &meta, src, OP_READ) {
+                    return streams_hb_error(
+                        ErrorCode::TopicAuthorizationFailed,
+                        format!("not authorized to read source topic '{src}'"),
+                        req.member_id,
+                        req.member_epoch,
+                    );
                 }
             }
         }
@@ -130,35 +241,9 @@ pub async fn handle_streams_group_heartbeat(
                 subtopology_id: st.subtopology_id,
                 source_topics: st.source_topics,
                 source_topic_regex: st.source_topic_regex,
-                state_changelog_topics: st
-                    .state_changelog_topics
-                    .into_iter()
-                    .map(|ti| StreamsTopicInfo {
-                        name: ti.name,
-                        partitions: ti.partitions,
-                        replication_factor: ti.replication_factor,
-                        topic_configs: ti
-                            .topic_configs
-                            .into_iter()
-                            .map(|kv| (kv.key, kv.value))
-                            .collect(),
-                    })
-                    .collect(),
+                state_changelog_topics: from_proto_topic_infos(st.state_changelog_topics),
                 repartition_sink_topics: st.repartition_sink_topics,
-                repartition_source_topics: st
-                    .repartition_source_topics
-                    .into_iter()
-                    .map(|ti| StreamsTopicInfo {
-                        name: ti.name,
-                        partitions: ti.partitions,
-                        replication_factor: ti.replication_factor,
-                        topic_configs: ti
-                            .topic_configs
-                            .into_iter()
-                            .map(|kv| (kv.key, kv.value))
-                            .collect(),
-                    })
-                    .collect(),
+                repartition_source_topics: from_proto_topic_infos(st.repartition_source_topics),
             })
             .collect(),
     });
@@ -167,28 +252,13 @@ pub async fn handle_streams_group_heartbeat(
         host: ep.host,
         port: ep.port,
     });
-    let client_tags = req
-        .client_tags
-        .map(|tags| tags.into_iter().map(|kv| (kv.key, kv.value)).collect::<BTreeMap<_, _>>());
-    let task_offsets = req.task_offsets.map(|v| {
-        v.into_iter()
-            .map(|o| StreamsTaskOffset {
-                subtopology_id: o.subtopology_id,
-                partition: o.partition,
-                offset: o.offset,
-            })
-            .collect()
+    let client_tags = req.client_tags.map(|tags| {
+        tags.into_iter()
+            .map(|kv| (kv.key, kv.value))
+            .collect::<BTreeMap<_, _>>()
     });
-    let task_end_offsets = req.task_end_offsets.map(|v| {
-        v.into_iter()
-            .map(|o| StreamsTaskOffset {
-                subtopology_id: o.subtopology_id,
-                partition: o.partition,
-                offset: o.offset,
-            })
-            .collect()
-    });
-
+    let task_offsets = from_proto_task_offsets(req.task_offsets);
+    let task_end_offsets = from_proto_task_offsets(req.task_end_offsets);
     let owned_active_tasks = req.active_tasks.map(|v| {
         v.into_iter()
             .map(|t| (t.subtopology_id, t.partitions))
@@ -230,36 +300,9 @@ pub async fn handle_streams_group_heartbeat(
 
     let (active_tasks, standby_tasks, warmup_tasks) = match out.assignment {
         Some(a) => (
-            Some(
-                a.active_tasks
-                    .into_iter()
-                    .map(|(subtopology_id, partitions)| ProtoHbTaskIds {
-                        subtopology_id,
-                        partitions,
-                        ..Default::default()
-                    })
-                    .collect(),
-            ),
-            Some(
-                a.standby_tasks
-                    .into_iter()
-                    .map(|(subtopology_id, partitions)| ProtoHbTaskIds {
-                        subtopology_id,
-                        partitions,
-                        ..Default::default()
-                    })
-                    .collect(),
-            ),
-            Some(
-                a.warmup_tasks
-                    .into_iter()
-                    .map(|(subtopology_id, partitions)| ProtoHbTaskIds {
-                        subtopology_id,
-                        partitions,
-                        ..Default::default()
-                    })
-                    .collect(),
-            ),
+            Some(to_proto_hb_task_ids(a.active_tasks)),
+            Some(to_proto_hb_task_ids(a.standby_tasks)),
+            Some(to_proto_hb_task_ids(a.warmup_tasks)),
         ),
         None => (None, None, None),
     };
@@ -272,24 +315,8 @@ pub async fn handle_streams_group_heartbeat(
                     port: e.endpoint.port,
                     ..Default::default()
                 },
-                active_partitions: e
-                    .active_partitions
-                    .into_iter()
-                    .map(|(topic, partitions)| ProtoHbTopicPartition {
-                        topic,
-                        partitions,
-                        ..Default::default()
-                    })
-                    .collect(),
-                standby_partitions: e
-                    .standby_partitions
-                    .into_iter()
-                    .map(|(topic, partitions)| ProtoHbTopicPartition {
-                        topic,
-                        partitions,
-                        ..Default::default()
-                    })
-                    .collect(),
+                active_partitions: to_proto_hb_topic_partitions(e.active_partitions),
+                standby_partitions: to_proto_hb_topic_partitions(e.standby_partitions),
                 ..Default::default()
             })
             .collect()
@@ -352,14 +379,7 @@ pub fn handle_streams_group_describe(
     let mut groups = Vec::with_capacity(req.group_ids.len());
 
     for gid in req.group_ids {
-        if !inner.authorizer.is_allowed(
-            &conn.principal,
-            &conn.peer_host,
-            RESOURCE_GROUP,
-            &gid,
-            OP_DESCRIBE,
-            &meta.acls,
-        ) {
+        if !authorize_group(inner, conn, &meta, &gid, OP_DESCRIBE) {
             groups.push(ProtoDescribedStreamsGroup {
                 error_code: ErrorCode::GroupAuthorizationFailed.code(),
                 error_message: Some("not authorized to describe streams group".into()),
@@ -387,44 +407,12 @@ pub fn handle_streams_group_describe(
                         subtopology_id: st.subtopology_id.clone(),
                         source_topics: st.source_topics.clone(),
                         repartition_sink_topics: st.repartition_sink_topics.clone(),
-                        state_changelog_topics: st
-                            .state_changelog_topics
-                            .iter()
-                            .map(|ti| ProtoDescTopicInfo {
-                                name: ti.name.clone(),
-                                partitions: ti.partitions,
-                                replication_factor: ti.replication_factor,
-                                topic_configs: ti
-                                    .topic_configs
-                                    .iter()
-                                    .map(|(k, v)| ProtoDescKv {
-                                        key: k.clone(),
-                                        value: v.clone(),
-                                        ..Default::default()
-                                    })
-                                    .collect(),
-                                ..Default::default()
-                            })
-                            .collect(),
-                        repartition_source_topics: st
-                            .repartition_source_topics
-                            .iter()
-                            .map(|ti| ProtoDescTopicInfo {
-                                name: ti.name.clone(),
-                                partitions: ti.partitions,
-                                replication_factor: ti.replication_factor,
-                                topic_configs: ti
-                                    .topic_configs
-                                    .iter()
-                                    .map(|(k, v)| ProtoDescKv {
-                                        key: k.clone(),
-                                        value: v.clone(),
-                                        ..Default::default()
-                                    })
-                                    .collect(),
-                                ..Default::default()
-                            })
-                            .collect(),
+                        state_changelog_topics: to_proto_desc_topic_infos(
+                            &st.state_changelog_topics,
+                        ),
+                        repartition_source_topics: to_proto_desc_topic_infos(
+                            &st.repartition_source_topics,
+                        ),
                         ..Default::default()
                     })
                     .collect(),
@@ -433,27 +421,29 @@ pub fn handle_streams_group_describe(
         });
 
         let topology_description = if req.include_topology_description {
-            g.topology_description.as_ref().map(|td| ProtoDescTopologyDescription {
-                subtopologies: td
-                    .subtopologies
-                    .iter()
-                    .map(|st| ProtoDescTopoSubtopology {
-                        subtopology_id: st.subtopology_id.clone(),
-                        nodes: st.nodes.iter().map(to_proto_desc_node).collect(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                global_stores: td
-                    .global_stores
-                    .iter()
-                    .map(|gs| ProtoDescGlobalStore {
-                        source: to_proto_desc_node(&gs.source),
-                        processor: to_proto_desc_node(&gs.processor),
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
-            })
+            g.topology_description
+                .as_ref()
+                .map(|td| ProtoDescTopologyDescription {
+                    subtopologies: td
+                        .subtopologies
+                        .iter()
+                        .map(|st| ProtoDescTopoSubtopology {
+                            subtopology_id: st.subtopology_id.clone(),
+                            nodes: st.nodes.iter().map(to_proto_desc_node).collect(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    global_stores: td
+                        .global_stores
+                        .iter()
+                        .map(|gs| ProtoDescGlobalStore {
+                            source: to_proto_desc_node(&gs.source),
+                            processor: to_proto_desc_node(&gs.processor),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                })
         } else {
             None
         };
@@ -484,92 +474,10 @@ pub fn handle_streams_group_describe(
                         ..Default::default()
                     })
                     .collect(),
-                task_offsets: m
-                    .task_offsets
-                    .iter()
-                    .map(|o| ProtoDescTaskOffset {
-                        subtopology_id: o.subtopology_id.clone(),
-                        partition: o.partition,
-                        offset: o.offset,
-                        ..Default::default()
-                    })
-                    .collect(),
-                task_end_offsets: m
-                    .task_end_offsets
-                    .iter()
-                    .map(|o| ProtoDescTaskOffset {
-                        subtopology_id: o.subtopology_id.clone(),
-                        partition: o.partition,
-                        offset: o.offset,
-                        ..Default::default()
-                    })
-                    .collect(),
-                assignment: ProtoStreamsAssignment {
-                    active_tasks: m
-                        .assignment
-                        .active_tasks
-                        .iter()
-                        .map(|(sid, pids)| ProtoDescTaskIds {
-                            subtopology_id: sid.clone(),
-                            partitions: pids.clone(),
-                            ..Default::default()
-                        })
-                        .collect(),
-                    standby_tasks: m
-                        .assignment
-                        .standby_tasks
-                        .iter()
-                        .map(|(sid, pids)| ProtoDescTaskIds {
-                            subtopology_id: sid.clone(),
-                            partitions: pids.clone(),
-                            ..Default::default()
-                        })
-                        .collect(),
-                    warmup_tasks: m
-                        .assignment
-                        .warmup_tasks
-                        .iter()
-                        .map(|(sid, pids)| ProtoDescTaskIds {
-                            subtopology_id: sid.clone(),
-                            partitions: pids.clone(),
-                            ..Default::default()
-                        })
-                        .collect(),
-                    ..Default::default()
-                },
-                target_assignment: ProtoStreamsAssignment {
-                    active_tasks: m
-                        .target_assignment
-                        .active_tasks
-                        .iter()
-                        .map(|(sid, pids)| ProtoDescTaskIds {
-                            subtopology_id: sid.clone(),
-                            partitions: pids.clone(),
-                            ..Default::default()
-                        })
-                        .collect(),
-                    standby_tasks: m
-                        .target_assignment
-                        .standby_tasks
-                        .iter()
-                        .map(|(sid, pids)| ProtoDescTaskIds {
-                            subtopology_id: sid.clone(),
-                            partitions: pids.clone(),
-                            ..Default::default()
-                        })
-                        .collect(),
-                    warmup_tasks: m
-                        .target_assignment
-                        .warmup_tasks
-                        .iter()
-                        .map(|(sid, pids)| ProtoDescTaskIds {
-                            subtopology_id: sid.clone(),
-                            partitions: pids.clone(),
-                            ..Default::default()
-                        })
-                        .collect(),
-                    ..Default::default()
-                },
+                task_offsets: to_proto_desc_task_offsets(&m.task_offsets),
+                task_end_offsets: to_proto_desc_task_offsets(&m.task_end_offsets),
+                assignment: to_proto_streams_assignment(&m.assignment),
+                target_assignment: to_proto_streams_assignment(&m.target_assignment),
                 is_classic: false,
                 ..Default::default()
             })
@@ -584,7 +492,7 @@ pub fn handle_streams_group_describe(
             assignment_epoch: g.assignment_epoch,
             topology,
             members,
-            authorized_operations: i32::MIN,
+            authorized_operations: AUTHORIZED_OPS_NOT_REQUESTED,
             topology_description,
             topology_description_status: g.topology_description_status,
             assignor_name: Some(g.assignor_name.clone()),
@@ -615,7 +523,7 @@ pub async fn handle_streams_group_topology_description_update(
     conn: &ConnectionContext,
     req: StreamsGroupTopologyDescriptionUpdateRequest,
 ) -> StreamsGroupTopologyDescriptionUpdateResponse {
-    if let Err(ec) = super::ensure_is_coordinator(inner).await {
+    if let Err(ec) = ensure_is_coordinator(inner).await {
         return StreamsGroupTopologyDescriptionUpdateResponse {
             throttle_time_ms: 0,
             error_code: ec.code(),
@@ -625,14 +533,7 @@ pub async fn handle_streams_group_topology_description_update(
     }
     inner.sync_coordinators_if_needed();
     let meta = inner.metadata_cache.load();
-    if !inner.authorizer.is_allowed(
-        &conn.principal,
-        &conn.peer_host,
-        RESOURCE_GROUP,
-        &req.group_id,
-        OP_READ,
-        &meta.acls,
-    ) {
+    if !authorize_group(inner, conn, &meta, &req.group_id, OP_READ) {
         return StreamsGroupTopologyDescriptionUpdateResponse {
             throttle_time_ms: 0,
             error_code: ErrorCode::GroupAuthorizationFailed.code(),
@@ -662,12 +563,10 @@ pub async fn handle_streams_group_topology_description_update(
             .collect(),
     };
 
-    let res = inner.streams_coordinator.write().update_topology_description(
-        &req.group_id,
-        &req.member_id,
-        req.topology_epoch,
-        desc,
-    );
+    let res = inner
+        .streams_coordinator
+        .write()
+        .update_topology_description(&req.group_id, &req.member_id, req.topology_epoch, desc);
     match res {
         Ok(()) => {
             let persist_ec = persist_streams_group(inner, &req.group_id).await;

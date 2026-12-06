@@ -25,7 +25,7 @@
 ## 核心特性
 
 - **单一静态二进制，极简运维**：彻底告别 JVM 调优与 ZooKeeper，单机模式零配置一键启动（`< 100ms` 就绪），自带 `--ephemeral` 临时测试模式，内置 `doctor` 环境自检、Web UI（`:18080`）与 Prometheus `/metrics`。
-- **Schema 驱动的 Kafka 协议兼容**：基于 Apache Kafka 官方 **186 份协议 JSON Schema** 通过 `rk-protocol-gen` 构建期自动生成强类型编解码器，现已落地 **59 个 Kafka API**，完整覆盖 Produce / Fetch（含 **RecordBatch v0/v1/v2** 双向转换）/ Metadata / Classic & **KIP-848** 消费组 / **KIP-932 Share Groups** / 幂等与 **EOS 事务** / 动态配置 / Quotas / Admin 全链路。
+- **Schema 驱动的 Kafka 协议兼容**：基于 Apache Kafka 官方 **200 份协议 JSON Schema** 通过 `rk-protocol-gen` 构建期自动生成强类型编解码器，现已落地 **77 个 Kafka 4.4.0 API**，完整覆盖 Produce / Fetch（含 **RecordBatch v0/v1/v2** 双向转换）/ Metadata / Classic & **KIP-848** 消费组 / **KIP-932 Share Groups** / **KIP-1071 Streams Groups** / 幂等与 **EOS 事务** / 动态配置 / Quotas / Admin 全链路。
 - **开箱即用的多节点高可用**：采用类 KRaft 双平面架构——控制面基于 `openraft` 实现 Raft Quorum、消费组位点与事务状态全量复制与自动选主；数据面实现 Epoch-Fenced ISR 复制、`acks=all` + `min.insync.replicas` 强一致写入、脑裂隔离防护、磁盘 `ENOSPC` 受控降级、Broker 探活自动切主与分区愈合自动 Unfence 追平恢复。
 - **原生 RecordBatch 存储与 KIP-405 分层存储**：直接以 Kafka RecordBatch v2 帧落盘（自动无损兼容 v0/v1 写入与老版 Fetch 降级），支持全 5 种压缩、稀疏索引与消息级时间戳查找、CRC32C 校验与损坏截断恢复、后台 `cleanup.policy=compact` 日志压缩、多盘 JBOD 与 **KIP-405 分层对象存储**（内置零重依赖原生 AWS SigV4 S3 客户端与本地目录后端）。
 - **企业级安全体系**：原生 `rustls` TLS 1.2/1.3 与双向 mTLS、SASL（`PLAIN` / `SCRAM-SHA-256` / `SCRAM-SHA-512` / `OAUTHBEARER` 远程 **OIDC JWKS 公钥动态轮转** / **100% 纯 Rust Kerberos/GSSAPI** 支持标准 MIT `krb5.keytab`）、资源级 ACL 鉴权、Delegation Token 与客户端读写配额限流。
@@ -222,13 +222,13 @@ await producer.send({ topic: "orders", messages: [{ key: "k1", value: "hello rus
 
 ## 当前开发进度
 
-> **项目阶段声明**：当前版本为 **`v0.1.3`（完成三轮 100% Safe Rust 读写热路径优化、Linux 6.8 同机基准反超 Apache Kafka 4.2.2/4.4.0、60.5 GiB 耐久性与崩溃恢复实测，以及全新内置企业级 Web 控制台、官方矢量 Logo 与默认 `:18080` 管理端口的预览版）**，非常适合开发/测试/预发环境评估与协议兼容性验证；在投入大规模关键生产流量前，请务必查阅下文的[已知边界与未覆盖场景](#已知边界与未覆盖场景)以及完整[`docs/testing-report.md`](docs/testing-report.md)。
+> **项目阶段声明**：当前版本为 **`v0.1.9`（在 `v0.1.8` 企业级长稳审计与 77/77 Kafka 4.4.0 API 兼容基线之上，完成全部 14 个 Crate 的企业级开源工程微重构、模块化拆分、依赖清理、测试金字塔重构、CI `rustfmt` 门禁及 20+ 项深层缺陷修复）**，详见 [`docs/engineering-refactor-v0.1.9.md`](docs/engineering-refactor-v0.1.9.md)、[`docs/enterprise-audit-report-v0.1.8.md`](docs/enterprise-audit-report-v0.1.8.md) 与 [`docs/testing-report.md`](docs/testing-report.md)。
 
 | 模块领域 | 当前状态 | 实现详情 |
 | :--- | :---: | :--- |
-| **协议引擎与代码生成 (`rk-protocol-gen` / `rk-protocol`)** | ✅ 已完成 | 解析 186 份 Kafka 官方 JSON Schema；已实现 **59 个 Kafka API**（含 **KIP-932 Share Groups v0/v1**，已通过官方 Kafka 4.1.1 `KafkaShareConsumer` 实测），完整兼容 Kafka `3.9`–`4.4` 及 **RecordBatch v0/v1/v2** 双向转换 |
+| **协议引擎与代码生成 (`rk-protocol-gen` / `rk-protocol`)** | ✅ 已完成 | 解析 200 份 Kafka 官方 JSON Schema；已实现 **77 个 Kafka 4.4.0 API**（含 **KIP-932 Share Groups** 与 **KIP-1071 Streams Groups**），完整兼容 Kafka `3.9`–`4.4` 及 **RecordBatch v0/v1/v2** 双向转换 |
 | **存储引擎与分层存储 (`rk-storage`)** | ✅ 已完成 | 原生 RecordBatch v2 落盘、稀疏偏移/时间戳索引、消息级时间戳定位、5 种压缩、CRC32C 损坏恢复、后台日志压缩（`compact`）、多盘 JBOD、`ENOSPC` 原子回滚、**KIP-405 分层存储（已通过真实 VersityGW S3 重启冷读实测）** |
-| **消费组与共享队列协调器 (`rk-coordinator`)** | ✅ 已完成 | Classic Rebalance、静态成员（`group.instance.id`）、**KIP-848**（`ConsumerGroupHeartbeat v0/v1`）、**KIP-932 Share Groups**（v0/v1 并发抢占/ACK/Release/Reject/超时重投）、位点全量 Raft 复制 |
+| **消费组、共享队列与流组协调器 (`rk-coordinator`)** | ✅ 已完成 | Classic Rebalance、静态成员（`group.instance.id`）、**KIP-848**（`ConsumerGroupHeartbeat`）、**KIP-932 Share Groups**（并发抢占/ACK/Release/Reject/超时重投）、**KIP-1071 Streams Groups**，位点全量 Raft 复制 |
 | **幂等与 EOS 事务 (`rk-coordinator` / `rk-broker`)** | ✅ 已完成 | 幂等序列号去重、单/跨 Topic 原子事务、`SendOffsetsToTransaction`、`read_committed` 隔离、僵尸生产者隔离、跨节点 `WriteTxnMarkers` RPC、**活跃事务状态全量入 Raft 支持硬杀 Controller 无缝恢复** |
 | **控制面 Raft 与数据面复制 (`rk-raft` / `rk-replication`)** | ✅ 已完成 | `openraft` 控制面共识、`ClusterId` 统一复制、Epoch-Fenced ISR/ELR、`last_caught_up_ms` 精准缩容、脑裂防双主、分区愈合自动 Unfence、双阶段硬杀（数据节点 + 活跃 Controller）无缝切主 |
 | **企业安全与配额 (`rk-security`)** | ✅ 已完成 | TLS 1.2/1.3 + 双向 mTLS、SASL（`PLAIN` / `SCRAM-SHA-256/512` / `OAUTHBEARER` **已通过真实 Keycloak 26 OIDC JWKS 实测** / **纯 Rust Kerberos/GSSAPI 已通过真实 MIT `krb5kdc` + JDK JGSS 实测**）、ACL、Delegation Token、读写 Quotas |
@@ -325,11 +325,11 @@ cargo clippy --workspace --all-targets -- -D warnings
          │  TCP / TLS / mTLS (Kafka Wire Protocol)
          ▼
   ┌─────────────────────────────────────────────────────────────────┐
-  │  rk-broker : 连接管理 · SASL/ACL/Quota 拦截 · 59 API 路由分发    │
+  │  rk-broker : 连接管理 · SASL/ACL/Quota 拦截 · 77 API 路由分发    │
   │              Purgatory 长轮询唤醒 · 跨节点 Replication/Txn RPC   │
   ├─────────────────────┬─────────────────────┬─────────────────────┤
   │  rk-protocol        │  rk-coordinator     │  rk-replication     │
-  │  186 Schema 代码生成 │  Classic + KIP-848  │  Leader 水位 / ISR  │
+  │  200 Schema 代码生成 │  Classic + KIP-848  │  Leader 水位 / ISR  │
   │  RecordBatch v2     │  幂等 & EOS 事务    │  ELR & 优雅切主     │
   ├─────────────────────┴─────────────────────┼─────────────────────┤
   │  rk-storage : 分段日志 · 稀疏索引 · 压缩   │  rk-raft / metadata │
@@ -345,7 +345,7 @@ Workspace 包含 14 个内聚 Crate（全部启用 `#![forbid(unsafe_code)]`）�
 | :--- | :--- |
 | `rk-common` | 公共类型、Kafka ErrorCode 映射与统一错误定义 |
 | `rk-config` | 零配置默认推导、硬件画像自适应调优、TOML/ENV 解析与 `doctor` 检查 |
-| `rk-protocol-gen` | 读取 `specs/kafka-3.9/`（186 份官方 JSON Schema）生成强类型 Rust 协议编解码 |
+| `rk-protocol-gen` | 读取 `specs/kafka-3.9/`（200 份官方 JSON Schema）生成强类型 Rust 协议编解码 |
 | `rk-protocol` | Kafka Wire 帧编解码、CRC32C、5 种压缩算法与 RecordBatch v2 读写 |
 | `rk-storage` | 分段日志（Segment）、稀疏偏移/时间戳索引、Log Compaction、损坏恢复与多盘 JBOD |
 | `rk-metadata` | 集群元数据状态机（Broker/Topic/Partition/ACL/Quota/SCRAM/Token/Config） |
@@ -353,7 +353,7 @@ Workspace 包含 14 个内聚 Crate（全部启用 `#![forbid(unsafe_code)]`）�
 | `rk-replication` | 数据面 Leader/Follower 状态机、高水位推进、ISR/ELR 与 Epoch 截断 |
 | `rk-coordinator` | Classic & KIP-848 消费组协调器、位点持久化、幂等生产者与 EOS 事务协调器 |
 | `rk-security` | `rustls` TLS/mTLS、SASL（PLAIN/SCRAM/OAUTHBEARER）、ACL 引擎与令牌桶 Quotas |
-| `rk-broker` | 核心 Broker 运行时、TCP 接入、59 API 分发器、Purgatory 与后台复制/探活任务 |
+| `rk-broker` | 核心 Broker 运行时、TCP 接入、77 API 分发器、Purgatory 与后台复制/探活任务 |
 | `rk-admin-http` | 基于 `axum` 的内置 Web UI、`/healthz` `/readyz` 探针与 Prometheus `/metrics` |
 | `rk-cli` | 内置 CLI 子命令（`start` / `topic` / `group` / `cluster` / `config` / `doctor` / `perf`） |
 | `rk-server` | `rustkafka` 最终静态二进制入口 |
@@ -362,6 +362,8 @@ Workspace 包含 14 个内聚 Crate（全部启用 `#![forbid(unsafe_code)]`）�
 
 ## 文档导航
 
+- [**工程化重构与质量治理报告 (`docs/engineering-refactor-v0.1.9.md`)**](docs/engineering-refactor-v0.1.9.md) — `v0.1.9` 全仓 14 个 Crate 模块化拆分、依赖治理、测试金字塔重构与审计缺陷修复清单
+- [**企业级生产与长稳审计报告 (`docs/enterprise-audit-report-v0.1.8.md`)**](docs/enterprise-audit-report-v0.1.8.md) — `v0.1.8` 零信任逐行源码审核与 P0/P1/P2 全量整改闭环记录
 - [**测试与兼容性验证报告 (`docs/testing-report.md`)**](docs/testing-report.md) — 8 层实测结果（含 Linux 6.8 基准与 60.5 GiB Soak）、覆盖率明细、25 个已修复真实缺陷与诚实缺口清单
 - [**设计与架构总览 (`docs/README.md`)**](docs/README.md) — 项目定位、性能口径校准与核心架构决策（ADR）
 - [**系统总体架构 (`docs/architecture.md`)**](docs/architecture.md) — 分层数据流、并发模型、背压与内存预算设计
@@ -373,12 +375,12 @@ Workspace 包含 14 个内聚 Crate（全部启用 `#![forbid(unsafe_code)]`）�
 
 ## 参与贡献
 
-欢迎提交 Issue、兼容性测试案例或 Pull Request！提交前请确保本地通过以下质量门禁：
+欢迎提交 Issue、兼容性测试案例或 Pull Request！提交前请阅读 [**贡献与工程规范指南 (`CONTRIBUTING.md`)**](CONTRIBUTING.md) 并确保本地通过以下质量门禁：
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
 ```
 
 ---

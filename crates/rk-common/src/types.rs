@@ -50,19 +50,27 @@ pub enum IsolationLevel {
 }
 
 impl IsolationLevel {
-    pub fn from_i8(v: i8) -> Self {
-        match v {
-            1 => Self::ReadCommitted,
-            _ => Self::ReadUncommitted,
-        }
-    }
-
-    pub fn try_from_i8(v: i8) -> Option<Self> {
+    /// Parses a Kafka wire `isolation_level` byte (`0` = ReadUncommitted, `1` = ReadCommitted).
+    pub const fn try_from_i8(v: i8) -> Option<Self> {
         match v {
             0 => Some(Self::ReadUncommitted),
             1 => Some(Self::ReadCommitted),
             _ => None,
         }
+    }
+}
+
+impl TryFrom<i8> for IsolationLevel {
+    type Error = i8;
+
+    fn try_from(v: i8) -> Result<Self, Self::Error> {
+        Self::try_from_i8(v).ok_or(v)
+    }
+}
+
+impl From<IsolationLevel> for i8 {
+    fn from(level: IsolationLevel) -> Self {
+        level as i8
     }
 }
 
@@ -74,7 +82,7 @@ pub enum Acks {
 }
 
 impl Acks {
-    pub fn from_i16(v: i16) -> Option<Self> {
+    pub const fn from_i16(v: i16) -> Option<Self> {
         match v {
             0 => Some(Self::None),
             1 => Some(Self::Leader),
@@ -83,12 +91,26 @@ impl Acks {
         }
     }
 
-    pub fn to_i16(self) -> i16 {
+    pub const fn to_i16(self) -> i16 {
         match self {
             Self::None => 0,
             Self::Leader => 1,
             Self::All => -1,
         }
+    }
+}
+
+impl TryFrom<i16> for Acks {
+    type Error = i16;
+
+    fn try_from(v: i16) -> Result<Self, Self::Error> {
+        Self::from_i16(v).ok_or(v)
+    }
+}
+
+impl From<Acks> for i16 {
+    fn from(acks: Acks) -> Self {
+        acks.to_i16()
     }
 }
 
@@ -110,10 +132,26 @@ mod tests {
             let parsed = Acks::from_i16(raw).expect("valid acks");
             assert_eq!(parsed, expected);
             assert_eq!(parsed.to_i16(), raw);
+            assert_eq!(Acks::try_from(raw), Ok(expected));
+            assert_eq!(i16::from(expected), raw);
         }
         assert!(Acks::from_i16(2).is_none());
-        assert_eq!(IsolationLevel::from_i8(0), IsolationLevel::ReadUncommitted);
-        assert_eq!(IsolationLevel::from_i8(1), IsolationLevel::ReadCommitted);
-        assert_eq!(IsolationLevel::from_i8(99), IsolationLevel::ReadUncommitted);
+        assert_eq!(Acks::try_from(2), Err(2));
+
+        assert_eq!(
+            IsolationLevel::try_from_i8(0),
+            Some(IsolationLevel::ReadUncommitted)
+        );
+        assert_eq!(
+            IsolationLevel::try_from_i8(1),
+            Some(IsolationLevel::ReadCommitted)
+        );
+        assert_eq!(IsolationLevel::try_from_i8(99), None);
+        assert_eq!(
+            IsolationLevel::try_from(1),
+            Ok(IsolationLevel::ReadCommitted)
+        );
+        assert_eq!(IsolationLevel::try_from(99), Err(99));
+        assert_eq!(i8::from(IsolationLevel::ReadCommitted), 1);
     }
 }

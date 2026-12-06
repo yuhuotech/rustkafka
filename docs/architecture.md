@@ -171,29 +171,32 @@ Kafka 集群生产故障中最常见的问题之一是慢消费者或突发大�
 
 ```text
 rustkafka/
-├── Cargo.toml                      # Workspace 根配置、统一依赖版本与 lints
-├── docs/                           # 设计与架构文档
-├── specs/                          # Apache Kafka 官方协议 JSON Schema（版本锁定）
+├── Cargo.toml                      # Workspace 根配置、统一依赖版本与 lints (forbid unsafe_code)
+├── rustfmt.toml                    # 统一格式化配置 (edition 2024, max_width = 100)
+├── CONTRIBUTING.md                 # 工程规范、模块边界、安全约束与本地门禁指南
+├── docs/                           # 设计、架构、测试、审计与工程重构文档
+├── specs/                          # Apache Kafka 官方协议 JSON Schema（200 份，版本锁定）
 ├── crates/
-│   ├── rk-common/                  # 基础类型 (TopicId, NodeId, Offset, ErrorCode, Clock Trait)
-│   ├── rk-protocol-gen/            # 构建期代码生成器：解析 specs/*.json 生成协议编解码代码
-│   ├── rk-protocol/                # 生成的 Kafka 全量请求/响应结构体 + RecordBatch v2 编解码
-│   ├── rk-storage/                 # 分区日志存储引擎 (Segment, Index, Compaction, StorageIo Trait)
-│   ├── rk-raft/                    # 控制面共识抽象与实现 (基于 openraft 封装 + 快照 + RPC)
-│   ├── rk-metadata/                # 集群元数据状态机 (Topics, Partitions, ISR, ACL, Config, Quotas)
-│   ├── rk-replication/             # 数据面副本状态机 (Leader/Follower Fetcher, Epoch Fencing, HW/ELR)
-│   ├── rk-coordinator/             # Consumer Group (Classic + KIP-848) 与 Transaction 协调器状态机
-│   ├── rk-security/                # TLS (rustls), SASL (PLAIN/SCRAM/OAUTH), ACL 鉴权引擎
-│   ├── rk-broker/                  # Broker 核心装配层：连接管理、请求路由、Purgatory、限流背压
-│   ├── rk-admin-http/              # Prometheus 指标、健康检查与嵌入式静态 Web 控制台
-│   ├── rk-config/                  # 傻瓜式配置模型、硬件自动探测调优、TOML/ENV 解析与校验
-│   ├── rk-cli/                     # 统一 CLI 入口 (start, cluster, topic, group, doctor, perf)
+│   ├── rk-common/                  # 基础类型、ErrorCode 宏、系统时钟、原子持久化 fs 原语与受限正则
+│   ├── rk-config/                  # 零配置模型 (schema/loader/redact/validate/doctor) 与硬件画像
+│   ├── rk-protocol-gen/            # 构建期代码生成器 (spec/naming/codegen)：解析 specs/*.json
+│   ├── rk-protocol/                # 生成的 77 API 编解码、wire/frame/compression、record_batch/{header,builder,legacy,control}
+│   ├── rk-storage/                 # 分段日志 log/{write,read,maintenance,compaction_ops,tiered_ops}、FD 缓存与 tiered/{local,s3,sigv4}
+│   ├── rk-metadata/                # 集群元数据状态机 (model/acl/command/cache + apply/* 子模块)
+│   ├── rk-raft/                    # OpenRaft 控制面封装 (types/rpc/log_store/state_machine/chaos/network/node)
+│   ├── rk-replication/             # 数据面副本状态机 (leader/truncation/shutdown, Epoch Fencing, HW/ELR)
+│   ├── rk-coordinator/             # 消费组 group/{classic,kip848,offsets}、事务 transaction/*、Share share/* 与 Streams 状态机
+│   ├── rk-security/                # TLS/mTLS、DER 解析、SASL、jwks/{http,verify}、kerberos/*、ACL 与令牌桶 Quotas
+│   ├── rk-broker/                  # Broker 运行时 (connection/maintenance/tiered/inter_broker_client) 与按领域拆分的 77 API dispatcher/*
+│   ├── rk-admin-http/              # 管理 HTTP 与内置 Web UI (dto/auth + handlers/{health,topics,messages,groups,cluster})
+│   ├── rk-cli/                     # 统一 CLI (args/client + commands/{start,topic,group,cluster,config,perf})
 │   └── rk-server/                  # 最终单一静态二进制入口 `rustkafka`
 └── tests/
     ├── compat/                     # 官方多语言客户端端到端协议兼容测试集
-    ├── simulation/                 # 确定性故障仿真测试 (网络分区、断电撕裂写、脑裂)
     └── benchmarks/                 # 对比 Apache Kafka 的压测脚本与配置
 ```
+
+> **测试金字塔分层（v0.1.9 起全面落实）**：各 Crate 的 `src/` 内仅保留轻量、毫秒级确定性单元测试；涉及磁盘持久化、多节点 Raft/ISR 故障转移、HTTP/CLI 端到端与混沌恢复的重量级集成测试统一拆入各 Crate 独立的 `tests/*.rs` 集成测试目标（如 `rk-broker/tests/` 下按协议/安全/复制/事务/共享队列/分层存储/混沌拆分为 7 个独立测试二进制），在默认 `ulimit -n 256` 环境下也可零句柄耗尽稳定并发通过。
 
 ### 模块依赖拓扑（严格有向无环图 DAG）
 

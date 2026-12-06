@@ -49,7 +49,7 @@ export function Footer({ theme }: FooterProps) {
                 height={28}
               />
               <span className="brand-name">RustKafka</span>
-              <span className="version-pill mono">v0.1.8</span>
+              <span className="version-pill mono">v0.1.9</span>
             </a>
             <p className="footer-tagline">{t.footer.tagline}</p>
             <div className="footer-langs">

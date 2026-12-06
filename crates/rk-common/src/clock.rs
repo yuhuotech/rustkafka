@@ -1,20 +1,36 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Returns current Unix wall-clock timestamp in milliseconds (0 if system clock predates epoch).
+#[inline]
+pub fn system_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Returns current Unix wall-clock timestamp in whole seconds (0 if system clock predates epoch).
+#[inline]
+pub fn system_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// Pluggable clock interface enabling deterministic unit and simulation testing.
 pub trait Clock: Send + Sync + std::fmt::Debug {
     fn now_ms(&self) -> i64;
 }
 
+/// Production wall-clock implementation backed by [`SystemTime::now`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
+        system_now_ms()
     }
 }
 
@@ -53,6 +69,9 @@ mod tests {
     fn system_and_mock_clock() {
         let sys = SystemClock;
         assert!(sys.now_ms() > 1_700_000_000_000);
+        assert!(system_now_ms() > 1_700_000_000_000);
+        assert!(system_now_secs() > 1_700_000_000);
+        assert!((system_now_ms() / 1000 - system_now_secs()).abs() <= 1);
 
         let mock = MockClock::new(1000);
         assert_eq!(mock.now_ms(), 1000);

@@ -9,7 +9,11 @@ const MAX_FETCH_SESSIONS: usize = 1_000;
 const FETCH_SESSION_IDLE_EVICT_MS: i64 = 120_000;
 
 fn next_positive_i32(v: i32) -> i32 {
-    if !(0..i32::MAX).contains(&v) { 1 } else { v + 1 }
+    if !(0..i32::MAX).contains(&v) {
+        1
+    } else {
+        v + 1
+    }
 }
 
 /// Stable topic key supporting both Fetch v7–v12 (name-based) and v13+ (UUID-based).
@@ -262,8 +266,9 @@ impl FetchSessionCache {
             for pdata in tresp.partitions {
                 let has_records = pdata.records.as_ref().is_some_and(|b| !b.is_empty());
                 let has_error = pdata.error_code != ErrorCode::None.code();
-                let include = if let Some(cached) =
-                    sess.partitions.get_mut(&(tkey.clone(), pdata.partition_index))
+                let include = if let Some(cached) = sess
+                    .partitions
+                    .get_mut(&(tkey.clone(), pdata.partition_index))
                 {
                     let changed = !cached.has_returned
                         || has_records
@@ -302,11 +307,7 @@ impl FetchSessionCache {
     }
 
     fn evict_oldest(&mut self) {
-        if let Some((&oldest_id, _)) = self
-            .sessions
-            .iter()
-            .min_by_key(|(_, s)| s.last_used_ms)
-        {
+        if let Some((&oldest_id, _)) = self.sessions.iter().min_by_key(|(_, s)| s.last_used_ms) {
             self.sessions.remove(&oldest_id);
         }
     }
@@ -320,5 +321,130 @@ impl FetchSessionCache {
             }
         }
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_topic(name: &str, part: i32, offset: i64) -> FetchTopic {
+        FetchTopic {
+            topic: name.to_string(),
+            partitions: vec![FetchPartition {
+                partition: part,
+                fetch_offset: offset,
+                partition_max_bytes: 1024,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn sessionless_full_incremental_forget_and_delta_suppression() {
+        let mut cache = FetchSessionCache::new();
+        // Sessionless fetch (-1) never allocates a session
+        let p0 = cache
+            .prepare_fetch(0, -1, vec![mk_topic("t", 0, 0)], &[], 1000)
+            .unwrap();
+        assert_eq!(p0.session_id, 0);
+        assert!(!p0.is_incremental);
+
+        // Full fetch (epoch=0) opens session with id=1, next expected epoch=1
+        let p1 = cache
+            .prepare_fetch(
+                0,
+                0,
+                vec![mk_topic("t", 0, 0), mk_topic("t", 1, 0)],
+                &[],
+                1000,
+            )
+            .unwrap();
+        assert_eq!(p1.session_id, 1);
+        assert!(!p1.is_incremental);
+
+        // Record baseline metadata for both partitions
+        let base_resp = vec![FetchableTopicResponse {
+            topic: "t".into(),
+            partitions: vec![
+                PartitionData {
+                    partition_index: 0,
+                    high_watermark: 10,
+                    last_stable_offset: 10,
+                    log_start_offset: 0,
+                    ..Default::default()
+                },
+                PartitionData {
+                    partition_index: 1,
+                    high_watermark: 5,
+                    last_stable_offset: 5,
+                    log_start_offset: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        let out1 = cache.record_and_filter_responses(p1.session_id, false, base_resp.clone());
+        assert_eq!(out1[0].partitions.len(), 2);
+
+        // Incremental fetch forgetting partition 1, keeping partition 0 unchanged -> filtered to empty
+        let p2 = cache
+            .prepare_fetch(
+                p1.session_id,
+                1,
+                vec![],
+                &[ForgottenTopic {
+                    topic: "t".into(),
+                    partitions: vec![1],
+                    ..Default::default()
+                }],
+                2000,
+            )
+            .unwrap();
+        assert!(p2.is_incremental);
+        assert_eq!(p2.topics.len(), 1);
+        assert_eq!(p2.topics[0].partitions.len(), 1);
+        let unchanged = vec![FetchableTopicResponse {
+            topic: "t".into(),
+            partitions: vec![PartitionData {
+                partition_index: 0,
+                high_watermark: 10,
+                last_stable_offset: 10,
+                log_start_offset: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        assert!(
+            cache
+                .record_and_filter_responses(p1.session_id, true, unchanged)
+                .is_empty()
+        );
+
+        // Wrong epoch rejected; idle eviction removes stale sessions
+        assert_eq!(
+            cache
+                .prepare_fetch(p1.session_id, 99, vec![], &[], 2100)
+                .unwrap_err(),
+            ErrorCode::InvalidFetchSessionEpoch
+        );
+        assert_eq!(
+            cache.evict_expired(2000 + FETCH_SESSION_IDLE_EVICT_MS + 1),
+            1
+        );
+        assert_eq!(
+            cache
+                .prepare_fetch(p1.session_id, 2, vec![], &[], 200_000)
+                .unwrap_err(),
+            ErrorCode::FetchSessionIdNotFound
+        );
+    }
+
+    #[test]
+    fn next_positive_i32_wraps_safely_at_max() {
+        assert_eq!(next_positive_i32(i32::MAX), 1);
+        assert_eq!(next_positive_i32(-5), 1);
+        assert_eq!(next_positive_i32(41), 42);
     }
 }

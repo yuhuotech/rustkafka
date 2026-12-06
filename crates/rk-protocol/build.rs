@@ -1,4 +1,5 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 
 fn main() {
@@ -8,9 +9,22 @@ fn main() {
     let out_file = out_dir.join("generated.rs");
 
     println!("cargo:rerun-if-changed={}", specs_dir.display());
-    println!("cargo:rerun-if-changed=../rk-protocol-gen/src/lib.rs");
+    if let Ok(entries) = fs::read_dir(&specs_dir) {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 
     let count = rk_protocol_gen::generate_from_specs_dir(&specs_dir, &out_file)
         .expect("failed to generate Kafka protocol bindings from specs/kafka-3.9");
-    assert!(count >= 176, "expected full Kafka 3.9 specs, got {count}");
+    assert!(
+        count >= 200,
+        "expected full Kafka 3.9-4.4 specs (>= 200), got {count}"
+    );
 }
