@@ -212,6 +212,20 @@ impl ProducerStateManager {
             .and_then(|e| e.current_txn_first_offset.take())
     }
 
+    /// Returns the open transaction's `first_offset` if `marker_epoch` is eligible to complete
+    /// it (`marker_epoch >= entry.producer_epoch`), without mutating producer state yet.
+    pub fn open_txn_first_offset_for_epoch(
+        &self,
+        producer_id: ProducerId,
+        marker_epoch: ProducerEpoch,
+    ) -> Option<Offset> {
+        let entry = self.producers.get(&producer_id)?;
+        if marker_epoch < entry.producer_epoch {
+            return None;
+        }
+        entry.current_txn_first_offset
+    }
+
     /// Marks an open transaction complete AND updates the tracked `producer_epoch` to at least
     /// `marker_epoch` (clearing stale sequence entries when the epoch advances) so any late
     /// in-flight writes from a fenced zombie producer are rejected immediately.

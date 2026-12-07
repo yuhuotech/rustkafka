@@ -432,31 +432,32 @@ pub(super) async fn write_marker_to_partition(
         }
     }
 
-    let first_offset = inner
-        .producer_states
-        .entry(tp.clone())
-        .or_default()
-        .complete_txn_with_epoch(params.producer_id, params.producer_epoch);
-
-    let mut log = log_arc.write();
-    if !params.is_commit
-        && let Some(first_off) = first_offset
     {
-        let hw = log.high_watermark();
-        log.record_aborted_txn(AbortedTxn {
-            producer_id: params.producer_id,
-            first_offset: first_off,
-            last_offset: next_offset,
-            last_stable_offset: hw,
-        })?;
-    }
+        let mut log = log_arc.write();
+        if !params.is_commit {
+            let first_offset = inner.producer_states.get(tp).and_then(|psm| {
+                psm.open_txn_first_offset_for_epoch(params.producer_id, params.producer_epoch)
+            });
+            if let Some(first_off) = first_offset {
+                let hw = log.high_watermark();
+                log.record_aborted_txn(AbortedTxn {
+                    producer_id: params.producer_id,
+                    first_offset: first_off,
+                    last_offset: next_offset,
+                    last_stable_offset: hw,
+                })?;
+            }
+        }
 
-    let lso = inner
-        .producer_states
-        .get(tp)
-        .map(|psm| psm.compute_lso(log.high_watermark()))
-        .unwrap_or_else(|| log.high_watermark());
-    log.set_last_stable_offset(lso);
+        // Complete the open transaction and advance LSO atomically under `log_arc.write()`
+        // AFTER `.txnindex` is durably recorded so concurrent `Produce`/`Fetch` can never
+        // observe an advanced LSO without the corresponding aborted transaction entry.
+        let mut psm = inner.producer_states.entry(tp.clone()).or_default();
+        let _ = psm.complete_txn_with_epoch(params.producer_id, params.producer_epoch);
+        let lso = psm.compute_lso(log.high_watermark());
+        drop(psm);
+        log.set_last_stable_offset(lso);
+    }
     inner.purgatory.notify_hw_advanced(tp);
     Ok(())
 }

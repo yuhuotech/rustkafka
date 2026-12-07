@@ -174,6 +174,10 @@ pub struct ReplicatedTxnRecord {
     pub pending_group_offsets: BTreeMap<String, Vec<(TopicPartition, ReplicatedOffsetRecord)>>,
     pub txn_start_ms: TimestampMs,
     pub last_update_ms: TimestampMs,
+    /// Strictly monotonic per-transaction version preventing stale Raft snapshots or
+    /// out-of-order concurrent proposals from ever clobbering newer transaction state.
+    #[serde(default)]
+    pub state_version: u64,
 }
 
 /// Durable KIP-932 Share Partition state replicated through Control Plane Raft.

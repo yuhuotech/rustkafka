@@ -1216,3 +1216,105 @@ fn txn_timeout_abort_rollback_and_share_session_persistence() {
     // Offset 1 was Acquired -> exported as Available (wire code 0) upon failover!
     assert_eq!(batches, vec![(1, 1, 0, 1)]);
 }
+
+#[test]
+fn txn_import_replicated_monotonic_state_version_and_prune_safety() {
+    let mut tc = TransactionCoordinator::new(1000);
+    let (pid, ep) = tc
+        .init_producer_id(Some("eos-race"), 30_000, -1, -1, 1000)
+        .unwrap();
+
+    // 1. Newly created Empty txn not yet committed to Raft must NOT be pruned by concurrent sync
+    tc.import_replicated(&BTreeMap::new());
+    assert!(
+        tc.describe("eos-race").is_some(),
+        "unreplicated Empty txn must not be pruned by import_replicated"
+    );
+
+    // 2. Same-millisecond stale Raft snapshot {P0,P1,P2} must NOT clobber newer local {P0,P1,P2,P3}
+    let p0 = TopicPartition::new("soak-eos", 0);
+    let p1 = TopicPartition::new("soak-eos", 1);
+    let p2 = TopicPartition::new("soak-eos", 2);
+    let p3 = TopicPartition::new("soak-eos", 3);
+    tc.add_partitions_to_txn(
+        "eos-race",
+        pid,
+        ep,
+        &[p0.clone(), p1.clone(), p2.clone()],
+        2000,
+    )
+    .unwrap();
+    let stale_p012 = tc.export_replicated("eos-race").unwrap();
+
+    // Add P3 in the exact same millisecond before Raft commits the previous snapshot
+    tc.add_partitions_to_txn("eos-race", pid, ep, std::slice::from_ref(&p3), 2000)
+        .unwrap();
+    tc.import_replicated(&BTreeMap::from([("eos-race".to_string(), stale_p012)]));
+    let after_stale = tc.describe("eos-race").unwrap();
+    assert_eq!(after_stale.state, TxnState::Ongoing);
+    assert_eq!(after_stale.partitions.len(), 4);
+    assert!(
+        after_stale.partitions.contains(&p3),
+        "stale same-ms Raft snapshot wiped newly added P3!"
+    );
+
+    // 3. Same-ms stale CompleteAbort must NOT clobber a brand-new Ongoing txn started at same ms
+    let _ = tc
+        .prepare_end_txn("eos-race", pid, ep, false, 3000)
+        .unwrap();
+    assert!(tc.complete_end_txn_checked("eos-race", pid, ep, false, 3000));
+    let complete_abort_snap = tc.export_replicated("eos-race").unwrap();
+
+    tc.add_partitions_to_txn("eos-race", pid, ep, std::slice::from_ref(&p0), 3000)
+        .unwrap();
+    tc.import_replicated(&BTreeMap::from([(
+        "eos-race".to_string(),
+        complete_abort_snap.clone(),
+    )]));
+    let after_same_ms = tc.describe("eos-race").unwrap();
+    assert_eq!(after_same_ms.state, TxnState::Ongoing);
+    assert!(after_same_ms.partitions.contains(&p0));
+
+    // 4. Standby coordinator adopts higher state_version and prunes only after Raft GC removes synced terminal txn
+    let mut standby = TransactionCoordinator::new(1000);
+    standby.import_replicated(&BTreeMap::from([(
+        "eos-race".to_string(),
+        complete_abort_snap,
+    )]));
+    assert_eq!(
+        standby.describe("eos-race").unwrap().state,
+        TxnState::CompleteAbort
+    );
+    let latest_ongoing = tc.export_replicated("eos-race").unwrap();
+    standby.import_replicated(&BTreeMap::from([("eos-race".to_string(), latest_ongoing)]));
+    assert_eq!(
+        standby.describe("eos-race").unwrap().state,
+        TxnState::Ongoing
+    );
+
+    // Complete on leader, replicate to standby, then simulate Raft GC removing it
+    let _ = tc.prepare_end_txn("eos-race", pid, ep, true, 4000).unwrap();
+    assert!(tc.complete_end_txn_checked("eos-race", pid, ep, true, 4000));
+    let latest_done = tc.export_replicated("eos-race").unwrap();
+    standby.import_replicated(&BTreeMap::from([("eos-race".to_string(), latest_done)]));
+    assert_eq!(
+        standby.describe("eos-race").unwrap().state,
+        TxnState::CompleteCommit
+    );
+    standby.import_replicated(&BTreeMap::new());
+    assert!(
+        standby.describe("eos-race").is_none(),
+        "synced terminal txn removed by Raft GC should be pruned on standby"
+    );
+
+    // 5. ProducerStateManager::open_txn_first_offset_for_epoch peeks without mutating & rejects stale epoch
+    let mut psm = ProducerStateManager::new();
+    psm.record_batch(77, 2, 0, 42, 45, 5000, true);
+    assert_eq!(psm.open_txn_first_offset_for_epoch(77, 1), None);
+    assert_eq!(psm.open_txn_first_offset_for_epoch(77, 2), Some(42));
+    assert_eq!(psm.open_txn_first_offset_for_epoch(77, 3), Some(42));
+    // Peeking must keep LSO pinned until complete_txn_with_epoch is called after .txnindex persists
+    assert_eq!(psm.compute_lso(100), 42);
+    assert_eq!(psm.complete_txn_with_epoch(77, 2), Some(42));
+    assert_eq!(psm.compute_lso(100), 100);
+}

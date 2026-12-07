@@ -370,7 +370,25 @@ fn configs_acls_scram_quotas_tokens_and_pid_blocks() {
         pending_group_offsets: BTreeMap::new(),
         txn_start_ms: 6000,
         last_update_ms: 6000,
+        state_version: 2,
     }));
+    // Out-of-order stale state_version must never clobber newer Raft transaction metadata
+    meta.apply(MetadataCommand::UpsertTransaction(ReplicatedTxnRecord {
+        transactional_id: "tx-json".into(),
+        producer_id: 2001,
+        producer_epoch: 0,
+        txn_timeout_ms: 60_000,
+        state_code: 1,
+        partitions: vec![],
+        pending_group_offsets: BTreeMap::new(),
+        txn_start_ms: 6000,
+        last_update_ms: 6000,
+        state_version: 1,
+    }));
+    assert_eq!(
+        meta.transactions["tx-json"].partitions,
+        vec![TopicPartition::new("orders", 0)]
+    );
     let json = serde_json::to_vec(&meta).expect("ClusterMetadata must serialize cleanly to JSON");
     let restored: ClusterMetadata = serde_json::from_slice(&json).unwrap();
     assert_eq!(restored, meta);
@@ -683,6 +701,7 @@ fn metadata_enterprise_guards_elr_unfence_cancel_and_gc() {
         pending_group_offsets: BTreeMap::new(),
         txn_start_ms: 100,
         last_update_ms: 100,
+        state_version: 1,
     }));
     meta.apply(MetadataCommand::ExpireTransactions { cutoff_ms: 500 });
     assert!(meta.transactions.is_empty());

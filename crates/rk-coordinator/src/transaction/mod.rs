@@ -204,6 +204,7 @@ impl TransactionCoordinator {
                     existing.pending_group_offsets.clear();
                     existing.prev_end_txn_v5 = None;
                     existing.last_update_ms = now_ms;
+                    existing.state_version = existing.state_version.saturating_add(1);
                     return Ok(InitProducerAction::Ready {
                         producer_id: out_pid,
                         producer_epoch: out_epoch,
@@ -225,6 +226,7 @@ impl TransactionCoordinator {
                     existing.state = TxnState::PrepareAbort;
                     existing.prev_end_txn_v5 = None;
                     existing.last_update_ms = now_ms;
+                    existing.state_version = existing.state_version.saturating_add(1);
                     let plan = EndTxnPlan::from_metadata(existing, false, true);
                     return Ok(InitProducerAction::FinishPending {
                         plan,
@@ -267,6 +269,8 @@ impl TransactionCoordinator {
                 pending_group_offsets: BTreeMap::new(),
                 txn_start_ms: now_ms,
                 last_update_ms: now_ms,
+                state_version: 1,
+                synced_raft_version: None,
                 prev_end_txn_v5: None,
             },
         );
@@ -284,6 +288,7 @@ impl TransactionCoordinator {
         {
             meta.state = TxnState::Ongoing;
             meta.producer_epoch = previous_epoch;
+            meta.state_version = meta.state_version.saturating_add(1);
         }
     }
 
@@ -304,6 +309,7 @@ impl TransactionCoordinator {
                 meta.state = TxnState::PrepareAbort;
                 meta.prev_end_txn_v5 = None;
                 meta.last_update_ms = now_ms;
+                meta.state_version = meta.state_version.saturating_add(1);
                 let plan = EndTxnPlan::from_metadata(meta, false, true);
                 expired.push((tid.clone(), prev_epoch, plan));
             }
@@ -413,6 +419,7 @@ impl TransactionCoordinator {
             meta.partitions.insert(tp.clone());
         }
         meta.last_update_ms = now_ms;
+        meta.state_version = meta.state_version.saturating_add(1);
         Ok(())
     }
 
@@ -453,6 +460,7 @@ impl TransactionCoordinator {
         }
         meta.partitions.insert(tp.clone());
         meta.last_update_ms = now_ms;
+        meta.state_version = meta.state_version.saturating_add(1);
         Ok(Some(tid))
     }
 
@@ -494,6 +502,7 @@ impl TransactionCoordinator {
             .entry(group_id.to_string())
             .or_default();
         meta.last_update_ms = now_ms;
+        meta.state_version = meta.state_version.saturating_add(1);
         Ok(())
     }
 
@@ -521,6 +530,7 @@ impl TransactionCoordinator {
             group_map.insert(tp, co);
         }
         meta.last_update_ms = now_ms;
+        meta.state_version = meta.state_version.saturating_add(1);
         Ok(())
     }
 
@@ -593,6 +603,7 @@ impl TransactionCoordinator {
             TxnState::PrepareAbort
         };
         meta.last_update_ms = now_ms;
+        meta.state_version = meta.state_version.saturating_add(1);
         // Keep pending_group_offsets intact in both PrepareCommit AND PrepareAbort until
         // complete_end_txn so a Raft rollback on PrepareAbort never wipes staged offsets.
         Ok(EndTxnPlan::from_metadata(meta, is_commit, true))
@@ -605,21 +616,26 @@ impl TransactionCoordinator {
             && matches!(meta.state, TxnState::PrepareCommit | TxnState::PrepareAbort)
         {
             meta.state = TxnState::Ongoing;
+            meta.state_version = meta.state_version.saturating_add(1);
         }
     }
 
     /// Removes a partition whose Commit/Abort marker has been durably acknowledged so retries
     /// are strictly idempotent and only target remaining partitions.
     pub fn mark_partition_marker_written(&mut self, transactional_id: &str, tp: &TopicPartition) {
-        if let Some(meta) = self.txns.get_mut(transactional_id) {
-            meta.partitions.remove(tp);
+        if let Some(meta) = self.txns.get_mut(transactional_id)
+            && meta.partitions.remove(tp)
+        {
+            meta.state_version = meta.state_version.saturating_add(1);
         }
     }
 
     /// Removes a consumer group's staged transactional offsets once durably committed via Raft.
     pub fn mark_group_offsets_committed(&mut self, transactional_id: &str, group_id: &str) {
-        if let Some(meta) = self.txns.get_mut(transactional_id) {
-            meta.pending_group_offsets.remove(group_id);
+        if let Some(meta) = self.txns.get_mut(transactional_id)
+            && meta.pending_group_offsets.remove(group_id).is_some()
+        {
+            meta.state_version = meta.state_version.saturating_add(1);
         }
     }
 
@@ -638,6 +654,7 @@ impl TransactionCoordinator {
             meta.partitions.clear();
             meta.pending_group_offsets.clear();
             meta.last_update_ms = now_ms;
+            meta.state_version = meta.state_version.saturating_add(1);
         }
     }
 
@@ -669,6 +686,7 @@ impl TransactionCoordinator {
             meta.partitions.clear();
             meta.pending_group_offsets.clear();
             meta.last_update_ms = now_ms;
+            meta.state_version = meta.state_version.saturating_add(1);
             return true;
         }
         false
@@ -712,6 +730,7 @@ impl TransactionCoordinator {
             meta.producer_epoch += 1;
         }
         meta.last_update_ms = now_ms;
+        meta.state_version = meta.state_version.saturating_add(1);
         Some((meta.producer_id, meta.producer_epoch))
     }
 

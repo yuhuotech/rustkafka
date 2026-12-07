@@ -83,6 +83,13 @@ pub struct TxnMetadata {
     pub pending_group_offsets: BTreeMap<String, BTreeMap<TopicPartition, CommittedOffset>>,
     pub txn_start_ms: TimestampMs,
     pub last_update_ms: TimestampMs,
+    /// Strictly monotonic local/replicated mutation counter preventing stale Raft snapshots
+    /// from ever clobbering newer in-memory transaction partitions or state transitions.
+    pub state_version: u64,
+    /// Highest `state_version` observed in Raft metadata for this `transactional_id`.
+    /// Prevents `import_replicated` GC pruning from deleting locally created/bumped idle
+    /// transactions before their `UpsertTransaction` commits to Raft.
+    pub(super) synced_raft_version: Option<u64>,
     /// KIP-890 EndTxn v5 retry cache: stores the prior `(pid, epoch, is_commit)` before the
     /// automatic post-completion epoch bump so duplicate EndTxn retries return idempotently.
     pub prev_end_txn_v5: Option<(ProducerId, ProducerEpoch, bool)>,

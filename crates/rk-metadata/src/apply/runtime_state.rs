@@ -106,6 +106,12 @@ impl ClusterMetadata {
         if txn.producer_id >= self.next_producer_id {
             self.next_producer_id = txn.producer_id.saturating_add(1);
         }
+        if let Some(cur) = self.transactions.get(&txn.transactional_id)
+            && txn.state_version > 0
+            && cur.state_version > txn.state_version
+        {
+            return MetadataApplyResult::Ok;
+        }
         self.transactions.insert(txn.transactional_id.clone(), txn);
         MetadataApplyResult::Ok
     }

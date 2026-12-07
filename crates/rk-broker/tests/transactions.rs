@@ -1499,3 +1499,457 @@ async fn e2e_marker_write_requires_min_isr_replication_before_completing_txn() {
     b2.shutdown().await.unwrap();
     b1.shutdown().await.unwrap();
 }
+
+/// Regression test for the two EOS transaction isolation races:
+/// 1. Concurrent Raft metadata churn (`OffsetCommit` -> `sync_coordinators_if_needed`) must never
+///    clobber newly added partitions in `TransactionCoordinator` before `EndTxn(ABORT)` writes
+///    control markers to every partition.
+/// 2. Concurrent `Produce` + `Fetch(isolation_level=1)` during `EndTxn(ABORT)` must never observe
+///    an advanced LSO before the corresponding `.txnindex` entry is durably recorded.
+#[tokio::test]
+async fn e2e_eos_concurrent_abort_commit_and_metadata_sync_never_leaks_aborted_records() {
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::standalone();
+    cfg.listen_addr = "127.0.0.1:0".into();
+    cfg.cluster_addr = "127.0.0.1:0".into();
+    cfg.http_addr = "127.0.0.1:0".into();
+    cfg.data_dirs = vec![data_dir.path().to_path_buf()];
+
+    let broker = Broker::start(cfg).await.unwrap();
+    let addr = broker.kafka_addr();
+    let mut s = TcpStream::connect(addr).await.unwrap();
+
+    let ResponseBody::CreateTopics(ct) = rpc(
+        &mut s,
+        7,
+        1,
+        &RequestBody::CreateTopics(CreateTopicsRequest {
+            topics: vec![
+                CreatableTopic {
+                    name: "eos-race".into(),
+                    num_partitions: 4,
+                    replication_factor: 1,
+                    ..Default::default()
+                },
+                CreatableTopic {
+                    name: "meta-churn".into(),
+                    num_partitions: 1,
+                    replication_factor: 1,
+                    ..Default::default()
+                },
+            ],
+            timeout_ms: 5000,
+            ..Default::default()
+        }),
+    )
+    .await
+    else {
+        panic!();
+    };
+    for t in &ct.topics {
+        assert_eq!(t.error_code, 0, "CreateTopics failed for {}", t.name);
+    }
+
+    let ResponseBody::InitProducerId(ip) = rpc(
+        &mut s,
+        4,
+        2,
+        &RequestBody::InitProducerId(InitProducerIdRequest {
+            transactional_id: Some("soak-eos-tx".into()),
+            transaction_timeout_ms: 60_000,
+            producer_id: -1,
+            producer_epoch: -1,
+            ..Default::default()
+        }),
+    )
+    .await
+    else {
+        panic!();
+    };
+    assert_eq!(ip.error_code, 0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // Background task 1: rapid OffsetCommit metadata churn triggering sync_coordinators_if_needed()
+    let stop_churn = Arc::clone(&stop);
+    let churn_task = tokio::spawn(async move {
+        let mut sc = TcpStream::connect(addr).await.unwrap();
+        let mut offset = 0_i64;
+        let mut corr = 1_i32;
+        while !stop_churn.load(Ordering::Relaxed) {
+            let _ = rpc(
+                &mut sc,
+                8,
+                corr,
+                &RequestBody::OffsetCommit(OffsetCommitRequest {
+                    group_id: "churn-grp".into(),
+                    generation_id_or_member_epoch: -1,
+                    topics: vec![OffsetCommitRequestTopic {
+                        name: "meta-churn".into(),
+                        partitions: vec![OffsetCommitRequestPartition {
+                            partition_index: 0,
+                            committed_offset: offset,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await;
+            offset += 1;
+            corr = corr.wrapping_add(1);
+        }
+    });
+
+    // Background task 2: concurrent ordinary Produce across all 4 partitions (forces LSO recompute)
+    let stop_bg_prod = Arc::clone(&stop);
+    let bg_prod_task = tokio::spawn(async move {
+        let mut sp = TcpStream::connect(addr).await.unwrap();
+        let mut corr = 1_i32;
+        while !stop_bg_prod.load(Ordering::Relaxed) {
+            let mut pdata = Vec::with_capacity(4);
+            for p in 0..4 {
+                let mut bb = RecordBatchBuilder::new(0, 20_000 + i64::from(corr));
+                bb.push_record(None, Some(Bytes::from_static(b"ORDINARY")));
+                pdata.push(PartitionProduceData {
+                    index: p,
+                    records: Some(bb.build().unwrap()),
+                    ..Default::default()
+                });
+            }
+            let _ = rpc(
+                &mut sp,
+                9,
+                corr,
+                &RequestBody::Produce(ProduceRequest {
+                    acks: -1,
+                    timeout_ms: 5000,
+                    topic_data: vec![TopicProduceData {
+                        name: "eos-race".into(),
+                        partition_data: pdata,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await;
+            corr = corr.wrapping_add(1);
+        }
+    });
+
+    // Background task 3: live read_committed consumer verifying no ABORT record leaks mid-flight
+    let stop_reader = Arc::clone(&stop);
+    let reader_task = tokio::spawn(async move {
+        let mut sr = TcpStream::connect(addr).await.unwrap();
+        let mut next_offsets = [0_i64; 4];
+        let mut active_aborted: [HashSet<i64>; 4] = Default::default();
+        let mut leaked: Vec<String> = Vec::new();
+        let mut corr = 1_i32;
+
+        while !stop_reader.load(Ordering::Relaxed) {
+            let ResponseBody::Fetch(fr) = rpc(
+                &mut sr,
+                11,
+                corr,
+                &RequestBody::Fetch(FetchRequest {
+                    replica_id: -1,
+                    max_wait_ms: 10,
+                    min_bytes: 1,
+                    max_bytes: 262_144,
+                    isolation_level: 1,
+                    topics: vec![FetchTopic {
+                        topic: "eos-race".into(),
+                        partitions: (0..4)
+                            .map(|p| FetchPartition {
+                                partition: p,
+                                fetch_offset: next_offsets[p as usize],
+                                partition_max_bytes: 65_536,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            corr = corr.wrapping_add(1);
+            for pd in &fr.responses[0].partitions {
+                let pi = pd.partition_index as usize;
+                let mut pending_aborted: Vec<(i64, i64)> = pd
+                    .aborted_transactions
+                    .as_ref()
+                    .map(|list| {
+                        list.iter()
+                            .map(|a| (a.first_offset, a.producer_id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                pending_aborted.sort_unstable();
+                let mut ab_idx = 0;
+
+                if let Some(raw) = pd.records.as_ref()
+                    && !raw.is_empty()
+                {
+                    for (hdr, frame) in rk_protocol::split_raw_batches(raw.clone()).unwrap() {
+                        let batch_next = hdr.base_offset + i64::from(hdr.last_offset_delta) + 1;
+                        if batch_next > next_offsets[pi] {
+                            next_offsets[pi] = batch_next;
+                        }
+                        while ab_idx < pending_aborted.len()
+                            && pending_aborted[ab_idx].0 <= hdr.base_offset
+                        {
+                            active_aborted[pi].insert(pending_aborted[ab_idx].1);
+                            ab_idx += 1;
+                        }
+                        if hdr.is_control() {
+                            if rk_protocol::parse_control_batch_is_commit(&frame).unwrap()
+                                == Some(false)
+                            {
+                                active_aborted[pi].remove(&hdr.producer_id);
+                            }
+                            continue;
+                        }
+                        if hdr.is_transactional() && active_aborted[pi].contains(&hdr.producer_id) {
+                            continue;
+                        }
+                        let (_, recs) = decode_batch_records(&frame).unwrap();
+                        for r in recs {
+                            if let Some(v) = r.value
+                                && v.starts_with(b"ABORT-")
+                            {
+                                leaked.push(format!(
+                                    "p={pi} off={} val={}",
+                                    hdr.base_offset,
+                                    String::from_utf8_lossy(&v)
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        leaked
+    });
+
+    // Main EOS workload: 40 rapid multi-partition transactions (20 ABORT + 20 COMMIT),
+    // adding partitions one-by-one to maximize the window between AddPartitionsToTxn and EndTxn.
+    let mut seqs = [0_i32; 4];
+    let mut expected_commits: BTreeMap<i32, HashSet<String>> = BTreeMap::new();
+    let mut corr = 100_i32;
+
+    for round in 0..40_i32 {
+        let is_commit = round % 2 == 1;
+        let tag = if is_commit { "COMMIT" } else { "ABORT" };
+
+        for p in 0..4_i32 {
+            let ResponseBody::AddPartitionsToTxn(ap) = rpc(
+                &mut s,
+                3,
+                corr,
+                &RequestBody::AddPartitionsToTxn(AddPartitionsToTxnRequest {
+                    v3_and_below_transactional_id: "soak-eos-tx".into(),
+                    v3_and_below_producer_id: ip.producer_id,
+                    v3_and_below_producer_epoch: ip.producer_epoch,
+                    v3_and_below_topics: vec![AddPartitionsToTxnTopic {
+                        name: "eos-race".into(),
+                        partitions: vec![p],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            corr += 1;
+            assert_eq!(
+                ap.results_by_topic_v3_and_below[0].results_by_partition[0].partition_error_code,
+                0
+            );
+
+            let val = format!("{tag}-{round}-p{p}");
+            let mut bb = RecordBatchBuilder::new(0, 30_000 + i64::from(round));
+            bb.producer_id = ip.producer_id;
+            bb.producer_epoch = ip.producer_epoch;
+            bb.base_sequence = seqs[p as usize];
+            bb.is_transactional = true;
+            bb.push_record(None, Some(Bytes::from(val.clone())));
+            seqs[p as usize] += 1;
+
+            let ResponseBody::Produce(pr) = rpc(
+                &mut s,
+                9,
+                corr,
+                &RequestBody::Produce(ProduceRequest {
+                    transactional_id: Some("soak-eos-tx".into()),
+                    acks: -1,
+                    timeout_ms: 5000,
+                    topic_data: vec![TopicProduceData {
+                        name: "eos-race".into(),
+                        partition_data: vec![PartitionProduceData {
+                            index: p,
+                            records: Some(bb.build().unwrap()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            corr += 1;
+            assert_eq!(pr.responses[0].partition_responses[0].error_code, 0);
+
+            if is_commit {
+                expected_commits.entry(p).or_default().insert(val);
+            }
+        }
+
+        let ResponseBody::EndTxn(et) = rpc(
+            &mut s,
+            3,
+            corr,
+            &RequestBody::EndTxn(EndTxnRequest {
+                transactional_id: "soak-eos-tx".into(),
+                producer_id: ip.producer_id,
+                producer_epoch: ip.producer_epoch,
+                committed: is_commit,
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!();
+        };
+        corr += 1;
+        assert_eq!(et.error_code, 0);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    churn_task.await.unwrap();
+    bg_prod_task.await.unwrap();
+    let live_leaked = reader_task.await.unwrap();
+    assert!(
+        live_leaked.is_empty(),
+        "live read_committed consumer observed leaked ABORT records: {live_leaked:?}"
+    );
+
+    // Final full read_committed scan from offset 0 across all 4 partitions
+    for p in 0..4_i32 {
+        let mut fetch_off = 0_i64;
+        let mut active_aborted: HashSet<i64> = HashSet::new();
+        let mut seen_commits: HashSet<String> = HashSet::new();
+        let mut leaked: Vec<String> = Vec::new();
+
+        loop {
+            let ResponseBody::Fetch(fr) = rpc(
+                &mut s,
+                11,
+                corr,
+                &RequestBody::Fetch(FetchRequest {
+                    replica_id: -1,
+                    max_wait_ms: 20,
+                    min_bytes: 1,
+                    max_bytes: 262_144,
+                    isolation_level: 1,
+                    topics: vec![FetchTopic {
+                        topic: "eos-race".into(),
+                        partitions: vec![FetchPartition {
+                            partition: p,
+                            fetch_offset: fetch_off,
+                            partition_max_bytes: 262_144,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .await
+            else {
+                panic!();
+            };
+            corr += 1;
+            let pd = &fr.responses[0].partitions[0];
+            assert_eq!(pd.error_code, 0);
+            let mut pending_aborted: Vec<(i64, i64)> = pd
+                .aborted_transactions
+                .as_ref()
+                .map(|list| {
+                    list.iter()
+                        .map(|a| (a.first_offset, a.producer_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            pending_aborted.sort_unstable();
+            let mut ab_idx = 0;
+
+            let Some(raw) = pd.records.as_ref().filter(|b| !b.is_empty()) else {
+                assert!(
+                    fetch_off >= pd.last_stable_offset,
+                    "p={p}: empty fetch before LSO (fetch_off={fetch_off}, lso={})",
+                    pd.last_stable_offset
+                );
+                break;
+            };
+            let prev_off = fetch_off;
+            for (hdr, frame) in rk_protocol::split_raw_batches(raw.clone()).unwrap() {
+                let batch_next = hdr.base_offset + i64::from(hdr.last_offset_delta) + 1;
+                if batch_next > fetch_off {
+                    fetch_off = batch_next;
+                }
+                while ab_idx < pending_aborted.len() && pending_aborted[ab_idx].0 <= hdr.base_offset
+                {
+                    active_aborted.insert(pending_aborted[ab_idx].1);
+                    ab_idx += 1;
+                }
+                if hdr.is_control() {
+                    if rk_protocol::parse_control_batch_is_commit(&frame).unwrap() == Some(false) {
+                        active_aborted.remove(&hdr.producer_id);
+                    }
+                    continue;
+                }
+                if hdr.is_transactional() && active_aborted.contains(&hdr.producer_id) {
+                    continue;
+                }
+                let (_, recs) = decode_batch_records(&frame).unwrap();
+                for r in recs {
+                    if let Some(v) = r.value {
+                        let s_val = String::from_utf8_lossy(&v).into_owned();
+                        if s_val.starts_with("ABORT-") {
+                            leaked.push(s_val);
+                        } else if s_val.starts_with("COMMIT-") {
+                            seen_commits.insert(s_val);
+                        }
+                    }
+                }
+            }
+            if fetch_off == prev_off || fetch_off >= pd.last_stable_offset {
+                break;
+            }
+        }
+        assert!(
+            leaked.is_empty(),
+            "partition {p} leaked ABORT records on full read_committed scan: {leaked:?}"
+        );
+        assert_eq!(
+            seen_commits, expected_commits[&p],
+            "partition {p} missing COMMIT records"
+        );
+    }
+
+    broker.shutdown().await.unwrap();
+}

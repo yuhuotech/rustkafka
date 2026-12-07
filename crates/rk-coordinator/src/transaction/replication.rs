@@ -31,6 +31,7 @@ impl TransactionCoordinator {
             pending_group_offsets,
             txn_start_ms: m.txn_start_ms,
             last_update_ms: m.last_update_ms,
+            state_version: m.state_version,
         })
     }
 
@@ -46,19 +47,32 @@ impl TransactionCoordinator {
             let should_apply = match self.txns.get(tid) {
                 None => true,
                 Some(cur) => {
-                    // Never clobber an active in-memory transaction with an older Raft snapshot
-                    if r.producer_id != cur.producer_id {
-                        r.last_update_ms >= cur.last_update_ms
+                    // Never clobber newer or equal in-memory state with a stale Raft snapshot
+                    // (e.g. a partition just added within the same millisecond before Raft commits,
+                    // or a brand-new Ongoing txn started within the same ms as CompleteCommit/Abort).
+                    if r.state_version > 0 || cur.state_version > 0 {
+                        r.state_version > cur.state_version
+                    } else if r.producer_id != cur.producer_id {
+                        r.last_update_ms > cur.last_update_ms
                     } else if r.producer_epoch != cur.producer_epoch {
                         r.producer_epoch > cur.producer_epoch
+                    } else if r.txn_start_ms != cur.txn_start_ms {
+                        r.txn_start_ms > cur.txn_start_ms
                     } else if r.last_update_ms != cur.last_update_ms {
                         r.last_update_ms > cur.last_update_ms
+                    } else if incoming_state.progression_rank() != cur.state.progression_rank() {
+                        incoming_state.progression_rank() > cur.state.progression_rank()
                     } else {
-                        incoming_state.progression_rank() >= cur.state.progression_rank()
+                        r.partitions.len() > cur.partitions.len()
+                            || r.pending_group_offsets.len() > cur.pending_group_offsets.len()
                     }
                 }
             };
             if !should_apply {
+                if let Some(cur) = self.txns.get_mut(tid) {
+                    cur.synced_raft_version =
+                        Some(cur.synced_raft_version.unwrap_or(0).max(r.state_version));
+                }
                 continue;
             }
             let pending_group_offsets = r
@@ -88,17 +102,24 @@ impl TransactionCoordinator {
                 pending_group_offsets,
                 txn_start_ms: r.txn_start_ms,
                 last_update_ms: r.last_update_ms,
+                state_version: r.state_version,
+                synced_raft_version: Some(r.state_version),
                 prev_end_txn_v5,
             };
             self.pid_to_tid.insert(r.producer_id, tid.clone());
             self.txns.insert(tid.clone(), imported);
         }
 
-        // Prune expired transactions removed via Raft GC (never drop actively in-flight ones)
+        // Prune expired transactions removed via Raft GC (never drop actively in-flight ones
+        // or locally created/updated entries whose latest `state_version` hasn't reached Raft yet)
         let to_prune: Vec<String> = self
             .txns
             .iter()
-            .filter(|(tid, m)| !records.contains_key(*tid) && m.state.is_terminal_or_idle())
+            .filter(|(tid, m)| {
+                !records.contains_key(*tid)
+                    && m.state.is_terminal_or_idle()
+                    && m.synced_raft_version == Some(m.state_version)
+            })
             .map(|(tid, _)| tid.clone())
             .collect();
         for tid in to_prune {
