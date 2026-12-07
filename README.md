@@ -270,26 +270,27 @@ await producer.send({ topic: "orders", messages: [{ key: "k1", value: "hello rus
 
 在腾讯云 CVM（Ubuntu 24.04.5 LTS，Linux 6.8，**4 vCPU Intel Xeon Platinum 8576C**，**7.4 GiB RAM**，ext4 云盘裸写 ~109 MB/s）上，使用官方 Apache Kafka 自带 `kafka-producer-perf-test.sh` / `kafka-consumer-perf-test.sh`（12 分区，`acks=1`，Kafka 4.2.2 & 最新 4.4.0 均分配 `-Xmx3G -Xms3G`）实测结果（完整数据与 macOS 对照见 [`docs/testing-report.md`](docs/testing-report.md)）：
 
-| 实测指标（12 分区，`acks=1`） | RustKafka `v0.1.0` | **RustKafka 优化版（默认 `Periodic` 100ms fsync）** | Apache Kafka `4.2.2`（`-Xmx3G`） | **Apache Kafka `4.4.0`（最新，`-Xmx3G`）** | 优化版 vs Kafka `4.4.0` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **冷启动时间** | 6 ms | **3 ms** | 2,683 ms | 2,446 ms | **快 815×** |
-| **W1 单写 (1M × 1KB)** | 124,008 msg/s (avg 187ms) | **220,459 msg/s (avg 3.20ms, p99 38ms)** | 162,206 msg/s (avg 34.1ms, p99 176ms) | 158,428 msg/s (avg 36.6ms, p99 237ms) | **+39.2% / 延迟低 11.4×** |
-| **W2 低延迟 (200k × 256B, linger=0)** | 138,217 msg/s (avg 269ms) | **209,644 msg/s (avg 8.39ms, p50 5ms)** | 165,563 msg/s (avg 17.8ms, p50 15ms) | 205,550 msg/s (avg 11.7ms, p50 9ms, p99 36ms) | **+2.0% / 均延迟低 28%** |
-| **W3 LZ4 压缩 (1M × 1KB)** | 113,109 msg/s (avg 171ms) | **173,250 msg/s (avg 2.77ms, p99 62ms)** | 141,323 msg/s (avg 29.3ms, p99 430ms) | 117,192 msg/s (avg 77.8ms, p99 752ms) | **+47.8% / p99 低 12.1×** |
-| **W4 4 并发写 (2M × 1KB)** | 114,943 msg/s (avg 652–703ms) | **157,196 msg/s (avg 12.6–15.2ms, p99 158–176ms)** | 136,101 msg/s (avg 351–444ms, p99 1.08–1.45s) | 136,323 msg/s (avg 189–235ms, p99 645–750ms) | **+15.3% / 延迟低 15.2×** |
-| **W5 单消费冷读 (1M × 1KB)** | 360,231 msg/s (fetch 484 MB/s) | **535,045 msg/s (纯 fetch 682.9 MB/s)** | 107,585 msg/s (纯 fetch 197.2 MB/s) | 129,786 msg/s (纯 fetch 291.7 MB/s) | **4.12× 总吞吐 / 2.34× 纯读** |
-| **W6 4 并发消费 (2M × 1KB)** | 253,550 msg/s | **280,308 msg/s (273.7 MB/s)** | 205,318 msg/s (200.5 MB/s) | 199,581 msg/s (194.9 MB/s) | **+40.4%** |
-| **压测后 RSS / 峰值 RSS** | 2,792 MB / 2,892 MB | **440 MB / 448 MB** | 1,624 MB / 1,624 MB | 1,158 MB / 1,158 MB | **内存低 2.63×** |
+| 实测指标（12 分区，`acks=1`） | **RustKafka（默认 `Periodic` 100ms fsync）** | Apache Kafka `4.2.2`（`-Xmx3G`） | **Apache Kafka `4.4.0`（最新，`-Xmx3G`）** | RustKafka vs Kafka `4.4.0` |
+| :--- | :---: | :---: | :---: | :---: |
+| **冷启动时间** | **3 ms** | 2,683 ms | 2,446 ms | **快 815×** |
+| **W1 单写 (1M × 1KB)** | **220,459 msg/s (avg 3.20ms, p99 38ms)** | 162,206 msg/s (avg 34.1ms, p99 176ms) | 158,428 msg/s (avg 36.6ms, p99 237ms) | **+39.2% / 延迟低 11.4×** |
+| **W2 低延迟 (200k × 256B, linger=0)** | **209,644 msg/s (avg 8.39ms, p50 5ms)** | 165,563 msg/s (avg 17.8ms, p50 15ms) | 205,550 msg/s (avg 11.7ms, p50 9ms, p99 36ms) | **+2.0% / 均延迟低 28%** |
+| **W3 LZ4 压缩 (1M × 1KB)** | **173,250 msg/s (avg 2.77ms, p99 62ms)** | 141,323 msg/s (avg 29.3ms, p99 430ms) | 117,192 msg/s (avg 77.8ms, p99 752ms) | **+47.8% / p99 低 12.1×** |
+| **W4 4 并发写 (2M × 1KB)** | **157,196 msg/s (avg 12.6–15.2ms, p99 158–176ms)** | 136,101 msg/s (avg 351–444ms, p99 1.08–1.45s) | 136,323 msg/s (avg 189–235ms, p99 645–750ms) | **+15.3% / 延迟低 15.2×** |
+| **W5 单消费冷读 (1M × 1KB)** | **535,045 msg/s (纯 fetch 682.9 MB/s)** | 107,585 msg/s (纯 fetch 197.2 MB/s) | 129,786 msg/s (纯 fetch 291.7 MB/s) | **4.12× 总吞吐 / 2.34× 纯读** |
+| **W6 4 并发消费 (2M × 1KB)** | **280,308 msg/s (273.7 MB/s)** | 205,318 msg/s (200.5 MB/s) | 199,581 msg/s (194.9 MB/s) | **+40.4%** |
+| **压测后 RSS / 峰值 RSS** | **440 MB / 448 MB** | 1,624 MB / 1,624 MB | 1,158 MB / 1,158 MB | **内存低 2.63×** |
 
 - **5 分钟持续 Soak 耐久性**：70,000 msg/s 持续写入 2,100 万条（20.5 GiB）+ 双消费组实时消费 4,100 万条（40.0 GiB），高频 32 MB 切段（~640 次）与 256 MB/分区自动保留删除（~540 次）下，RSS 全程锁定 **353–378 MB**（峰值止步 **388 MB**），Open FDs 稳在 **300–346**，写入均延迟恒定 **2.1 ms（p99 34–35 ms）**，零内存/句柄泄漏。
 - **真实崩溃恢复**：`strict-sync + acks=all + SIGKILL` **5,000/5,000（0 丢数）**；默认 `periodic` 写入飞行中 `SIGKILL` **9,941/9,941（100% 恢复、0 损坏）**；`SIGTERM` 优雅停机 **1 ms** 并完整恢复 **20,000/20,000**。
 
 ### 4. 已知边界与未覆盖场景
 
-此前列出的高可用混沌边界、5 项前沿协议、三大真实外部基础设施联调（VersityGW S3 / MIT `krb5kdc` / Keycloak 26 OIDC）、官方 Kafka 4.1.1 `KafkaShareConsumer`、四大重型计算生态（Kafka Streams EOS v2 / 分布式 Kafka Connect / Apache Flink EOS 2PC / Apache Spark Structured Streaming），以及 **Linux 6.8 云主机性能对比、5 分钟 60.5 GiB 持续 Soak 与 `SIGKILL` 崩溃恢复**均已真实跑通。当前仅余两项超大规模物理集群边界（详见 [`docs/testing-report.md#7-未覆盖场景与已知限制透明声明`](docs/testing-report.md#7-未覆盖场景与已知限制透明声明)）：
+当前已知边界与待补测项如下（详见 [`docs/testing-report.md#7-未覆盖场景与已知限制透明声明`](docs/testing-report.md#7-未覆盖场景与已知限制透明声明) 与 [`docs/enterprise-audit-report-v0.1.8.md`](docs/enterprise-audit-report-v0.1.8.md)）：
 
-- **Linux 6.x 物理裸机 `io_uring` 与多机 OpenMessaging Benchmark**：当前 Linux 实测在 4 vCPU 云服务器（POSIX `pread`/`writev` 后端）完成，物理裸机上的 `io_uring` / `sendfile` 与多压测机万兆极限报告待物理集群产出。
-- **多物理机 7×24 小时超长周期 Soak 与跨机房网络抖动**：多台独立物理机 24–72 小时跨机房网络抖动浸泡建议在生产预发集群补跑（Kerberos 当前内置主流 `aes128/256-cts-hmac-sha1-96` + `QOP=auth`，建议生产配合 TLS 并按目标 AD/云 S3 环境做上线前联调）。
+- **Linux 6.x 物理裸机 `io_uring` 与多机 OpenMessaging Benchmark**：当前 Linux 实测在 4 vCPU 云服务器（POSIX `pread`/`writev` 后端）完成，物理裸机上的 `io_uring` / `sendfile` 与多压测机万兆极限报告尚未产出。
+- **多物理机 7×24 小时超长周期 Soak 与真实断电验证**：多台独立物理机 24–72 小时跨机房网络抖动浸泡与真实物理断电签收，建议在目标生产预发集群补跑。
+- **迁移方式与 Kerberos 套件范围**：控制面基于 `openraft`，不支持原位混入 Apache Kafka KRaft Quorum（迁移需采用蓝绿双集群方案）；内置纯 Rust Kerberos 支持主流 `aes128/256-cts-hmac-sha1-96` + `QOP=auth`，生产环境建议配合 TLS 并按目标 AD / 云 S3 环境做上线前联调。
 
 ### 5. 一键复现全部测试
 
