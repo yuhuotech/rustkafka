@@ -27,7 +27,8 @@ impl Drop for ResetFlag {
 /// 2. ~1s coordinator sync, transaction timeout/recovery, and off-thread log compaction.
 /// 3. ~5s group/share/streams/fetch-session expiry and topic-aware retention enforcement.
 /// 4. ~30s off-thread local consumer-offsets backup snapshot.
-/// 5. ~60s 24/7 TTL GC for idle producers, completed transactions, idle groups, and Raft metadata.
+/// 5. ~60s 24/7 TTL GC for idle producers, completed transactions, idle groups, Raft metadata,
+///    and mimalloc arena purge re-arm safeguard.
 pub(crate) fn spawn_maintenance_loop(
     inner: Arc<BrokerInner>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -318,5 +319,43 @@ async fn run_metadata_ttl_gc(inner: &BrokerInner) {
             .raft
             .propose_if_leader(MetadataCommand::ExpireDelegationTokens { now_ms })
             .await;
+    }
+
+    let _ = tokio::task::spawn_blocking(rearm_allocator_arena_purge).await;
+}
+
+/// Guards against an upstream `mimalloc v3` `subproc->purge_expire` race where an arena keeps
+/// a non-zero `arena->purge_expire` while `subproc->purge_expire` is cleared to `0`, disarming
+/// delayed OS page purging indefinitely on fixed worker thread pools.
+///
+/// Spawning and joining a short-lived OS thread that performs a minimal non-elidable heap
+/// allocation triggers mimalloc's thread-exit hook (`_mi_thread_done` ->
+/// `_mi_theap_collect_abandon` -> `mi_arenas_try_purge(force=false, visit_all=true)`), which
+/// sweeps and re-arms only arenas whose purge delay has actually expired — without requiring
+/// `unsafe` FFI or forcibly evicting hot unexpired pages.
+pub(crate) fn rearm_allocator_arena_purge() {
+    let Ok(handle) = std::thread::Builder::new()
+        .name("rk-alloc-rearm".into())
+        .spawn(|| {
+            let cap = std::hint::black_box(64usize);
+            let mut probe = Vec::<u8>::with_capacity(cap);
+            probe.push(std::hint::black_box(1u8));
+            let _ = std::hint::black_box(probe[0]);
+        })
+    else {
+        return;
+    };
+    let _ = handle.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rearm_allocator_arena_purge;
+
+    #[test]
+    fn rearm_allocator_arena_purge_completes_cleanly() {
+        for _ in 0..4 {
+            rearm_allocator_arena_purge();
+        }
     }
 }

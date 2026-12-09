@@ -86,7 +86,7 @@ rcgen = "0.13"
 # HTTP, CLI & observability
 axum = "0.8"
 clap = { version = "4.5", features = ["derive", "env"] }
-mimalloc = "0.1"
+mimalloc = { version = "0.1", features = ["no_thp"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 thiserror = "2.0"
